@@ -15,7 +15,6 @@ pub(super) fn title_bar(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
     icon_texture: &egui::TextureHandle,
-    app: &mut App,
 ) {
     egui::Panel::top("title_bar")
         .exact_size(TITLE_BAR_HEIGHT)
@@ -61,7 +60,8 @@ pub(super) fn title_bar(
                     icons::close(painter, rect, stroke);
                 },
             ) {
-                app.hide_to_tray(ctx);
+                // Linux 没有系统托盘：关闭窗口就是退出程序（见 `main.rs` 顶部说明）。
+                ctx.send_viewport_cmd(ViewportCommand::Close);
             }
             if title_bar_button(
                 ui,
@@ -104,7 +104,7 @@ pub(super) fn title_bar(
                 );
                 // 用 `is_pointer_button_down_on`（按下当帧就 StartDrag），不要用
                 // `drag_started`——后者要等越过拖拽阈值，系统 mouseDown 已过去，
-                // macOS 上会拖不动窗口（见 about_dialog.rs 同款说明）。
+                // 部分合成器上会拖不动窗口。
                 if drag_resp.is_pointer_button_down_on() {
                     ctx.send_viewport_cmd(ViewportCommand::StartDrag);
                 }

@@ -353,10 +353,6 @@ fn general_tab(ui: &mut egui::Ui, app: &mut App) {
             row_divider(ui);
             ui.add_space(14.0);
             autostart_row(ui, app);
-            ui.add_space(14.0);
-            row_divider(ui);
-            ui.add_space(14.0);
-            context_menu_row(ui, app);
         });
 }
 
@@ -530,20 +526,7 @@ fn row_divider(ui: &mut egui::Ui) {
     widgets::row_divider(ui);
 }
 
-/// 一行设置项：checkbox + 标题 + 说明文字。`enabled=false` 时整行变灰且 checkbox
-/// 不可交互（当前平台不支持这个功能——目前只有右键菜单的非 Windows 分支），但
-/// 布局跟正常行完全一致，不会因为"不可用"而错位。返回是否被用户切换（切换后
-/// `checked` 已经是新值，调用者决定是否要落地这次变化）。
-fn toggle_row(
-    ui: &mut egui::Ui,
-    checked: &mut bool,
-    title: &str,
-    description: &str,
-    enabled: bool,
-) -> bool {
-    widgets::toggle_setting_row(ui, checked, title, description, enabled)
-}
-
+/// 开机自启动开关：写/删 XDG autostart 条目（见 `autostart.rs`）。
 fn autostart_row(ui: &mut egui::Ui, app: &mut App) {
     let cached = *app
         .core
@@ -551,11 +534,12 @@ fn autostart_row(ui: &mut egui::Ui, app: &mut App) {
         .autostart_enabled
         .get_or_insert_with(crate::autostart::is_enabled);
     let mut checked = cached;
-    let changed = toggle_row(
+    // Linux 没有系统托盘：自启动是「登录后直接显示主窗口」，不能写成「最小化到托盘」。
+    let changed = widgets::toggle_setting_row(
         ui,
         &mut checked,
         "Start CLV3000 automatically at login",
-        "Launches minimized to the tray when system log in (starting with --tray-only).",
+        "Starts CLV3000 automatically when you log in.",
         true,
     );
     if changed {
@@ -564,44 +548,6 @@ fn autostart_row(ui: &mut egui::Ui, app: &mut App) {
             Err(e) => app.toast(e),
         }
     }
-}
-
-#[cfg(windows)]
-fn context_menu_row(ui: &mut egui::Ui, app: &mut App) {
-    let cached = *app
-        .core
-        .settings
-        .context_menu_enabled
-        .get_or_insert_with(crate::context_menu::is_enabled);
-    let mut checked = cached;
-    let changed = toggle_row(
-        ui,
-        &mut checked,
-        "Add \"Scan with CLV3000\" to the right-click menu",
-        "Right-click a file or folder in File Explorer and choose \"Scan with CLV3000\" to scan it directly.",
-        true,
-    );
-    if changed {
-        match crate::context_menu::set_enabled(checked) {
-            Ok(()) => app.core.settings.context_menu_enabled = Some(checked),
-            Err(e) => app.toast(e),
-        }
-    }
-}
-
-/// 非 Windows：这一行永远关闭且不可交互，只是让"General"分组卡片里始终能看到
-/// 这项功能存在（灰态说明"暂不支持"），而不是干脆从卡片里消失——跟隔离区/忽略
-/// 列表的"空态文案"是同一个设计意图：告诉用户这里本来有什么，而不是留一片空白。
-#[cfg(not(windows))]
-fn context_menu_row(ui: &mut egui::Ui, _app: &mut App) {
-    let mut dummy = false;
-    toggle_row(
-        ui,
-        &mut dummy,
-        "Add \"Scan with CLV3000\" to the right-click menu",
-        "Not available on this platform yet.",
-        false,
-    );
 }
 
 #[cfg(test)]

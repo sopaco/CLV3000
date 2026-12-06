@@ -5,14 +5,7 @@
 //! 自己在后台线程里跑它们——三处的 `pub fn run` 各自重复了这句提示，是故意的：
 //! 每个调用点独立提醒，比只在这里写一遍、要求读者记住并跨文件回溯更不容易被忽略。
 
-// authenticode 预筛在 Windows（WinVerifyTrust）与 macOS（codesign）上都有真实实现，
-// 由文件级 `#![cfg(any(windows, target_os = "macos"))]` 控制编译；Linux 等其它目标
-// 不编译（mock 引擎也不引用它）。这里无条件声明，保证 engine 的 `use` 始终成立。
-pub mod authenticode;
-// 文件基因缓存（blake3 纯 Rust，跨平台）。Windows 与 macOS 的真实引擎都复用它做
-// "内容哈希 → 上次结果" 的加速；非 Windows 的 mock 引擎不引用，故按目标平台门控，
-// 避免主机构建出 never-used 警告。
-#[cfg(any(windows, target_os = "macos"))]
+// 文件基因缓存（blake3 纯 Rust）。真实引擎复用它做"内容哈希 → 上次结果"的加速。
 pub mod cache;
 pub mod engine;
 pub mod full_scan;
@@ -79,8 +72,6 @@ pub enum ScanEvent {
         cancelled: bool,
     },
     /// 引擎不可用 / 启动失败等错误，不会中断已经展示的部分结果。
-    /// mock 引擎（非 Windows 和 MacOS的 开发预览）不会产生这个事件，所以该 target 上会报 dead_code。
-    #[allow(dead_code)]
     Error(String),
 }
 
@@ -91,85 +82,84 @@ pub fn new_cancel_flag() -> CancelFlag {
     std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))
 }
 
-/// 判断文件是否是 Mach-O（含 fat/universal 二进制）：读文件头 4 字节比魔数。
-/// macOS 上 `full_scan::real_macos::walk`（磁盘遍历时筛出可执行文件）和
-/// `authenticode::macos`（预筛时判断是否该跑 codesign）都要用这同一个判定，
-/// 之前两处各自重复实现了一份完全相同的逐字节读取逻辑——共用一份，且能避免
-/// walk 阶段判过一次之后、预筛阶段又对同一个文件重新 open+read 一次文件头。
-#[cfg(target_os = "macos")]
-pub fn is_macho_file(path: &std::path::Path) -> bool {
+/// 判断文件是否是"值得扫描的 ELF"。
+///
+/// Linux 没有 `.exe` 扩展名概念，可执行程序、共享库、PIE 二进制都是 ELF，
+/// 只能靠文件头魔数识别（`\x7fELF`）。但仅有魔数不够：ELF 还包含两类
+/// **不该收**的文件：
+/// - `ET_REL` (1)：`.o` 目标文件。构建目录里动辄几十万个，无法独立运行，
+///   是"扫描了大量非可执行程序"的主要噪声来源。
+/// - `ET_CORE` (4)：core dump。不是程序，体积还可能极大。
+///
+/// 保留 `ET_EXEC` (2) 与 `ET_DYN` (3)——后者在 Linux 上既表示共享库
+/// （`libfoo.so`，可被注入/劫持，属于威胁面）也表示 PIE 可执行程序，
+/// 二者都该扫。
+///
+/// 同时兼作 `full_scan::real_linux`（walk 收集）与后续预筛的公共判定，
+/// 避免两处重复实现同一段逐字节读取逻辑。
+pub fn is_collectable_elf(path: &std::path::Path) -> bool {
     use std::io::Read;
     let mut f = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(_) => return false,
     };
-    let mut magic = [0u8; 4];
-    if f.read_exact(&mut magic).is_err() {
-        return false;
-    }
-    matches!(
-        magic,
-        [0xFE, 0xED, 0xFA, 0xCE] | // MH_MAGIC（32 位）
-        [0xCE, 0xFA, 0xED, 0xFE] | // MH_CIGAM
-        [0xFE, 0xED, 0xFA, 0xCF] | // MH_MAGIC_64
-        [0xCF, 0xFA, 0xED, 0xFE] | // MH_CIGAM_64
-        [0xCA, 0xFE, 0xBA, 0xBE] | // FAT_MAGIC（universal）
-        [0xBE, 0xBA, 0xFE, 0xCA]   // FAT_CIGAM
-    )
-}
-
-/// 全盘扫描收集阶段用来替代 `is_macho_file` 的判定：在确认是 Mach-O 的基础上，
-/// 再多读 12 字节拿到 `filetype` 字段，只保留"会被实际加载执行"的类型，直接丢弃
-/// 纯构建中间产物 `.o`（MH_OBJECT）。
-///
-/// 为什么需要它：macOS 全盘扫描收集的是"所有 Mach-O"，但 `.o` 目标文件数量极其
-/// 庞大（Xcode `DerivedData`、Homebrew 构建、`node-gyp`、Rust `target/` 等目录里
-/// 动辄几十上百万个），它们无法独立运行、不是用户关心的"可执行程序"，正是"扫描了
-/// 大量非可执行程序"的主要噪声来源。若只靠 `is_macho_file`（只看魔数），这些 `.o`
-/// 也会被收进待扫列表并喂给引擎，纯属浪费。
-///
-/// 保留的类型（`COLLECT_MACHO_FILETYPES`，可调）：
-/// - `MH_EXECUTE` (0x2)：真正可执行程序
-/// - `MH_DYLIB`   (0x6)：动态库（可被注入/劫持，威胁相关）
-/// - `MH_BUNDLE`  (0x8)：可加载包（`.bundle` / `.kext` 等）
-///
-/// fat / universal 二进制（App、绝大多数 dylib、可执行都长这样）一律保留，不解析
-/// 内部 slice——它们几乎不会是 `.o`。若只想扫"可执行程序"，把列表改成只留 `0x2`
-/// 即可（代价是跳过动态库，会损失一部分威胁覆盖）。
-#[cfg(target_os = "macos")]
-pub fn is_collectable_macho(path: &std::path::Path) -> bool {
-    use std::io::Read;
-    let mut f = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(_) => return false,
-    };
-    let mut hdr = [0u8; 16];
+    // e_ident[16] + e_type(2) 位于前 18 字节，这里多读 2 字节无妨。
+    let mut hdr = [0u8; 20];
     let n = match f.read(&mut hdr) {
         Ok(n) => n,
         Err(_) => return false,
     };
-    if n < 4 {
+    if n < 4 || hdr[..4] != *b"\x7fELF" {
         return false;
     }
-    let magic = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
-    match magic {
-        // fat / universal（含 64 位 fat）：App、绝大多数 dylib、可执行都长这样，保留。
-        0xCAFEBABE | 0xBEBAFECA | 0xCAFEBABF | 0xBFBAFECA => true,
-        // thin 32/64 位：读 `filetype`（偏移 12，4 字节，大端）。
-        0xFEEDFACE | 0xCEFAEDFE | 0xFEEDFACF | 0xCFAEDFE => {
-            if n < 16 {
-                return true; // 读不全就保守保留，避免出现漏判。
-            }
-            let filetype = u32::from_be_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
-            COLLECT_MACHO_FILETYPES.contains(&filetype)
-        }
-        _ => false,
+    // 读不到完整头（极小的/被截断的文件）时保守保留：宁可交给 ClamAV 判，
+    // 也不要因为读不全就漏掉。
+    if n < 18 {
+        return true;
     }
+    // EI_DATA：1 = 小端，2 = 大端；其它值非法。
+    let little_endian = match hdr[5] {
+        1 => true,
+        2 => false,
+        _ => return false,
+    };
+    let e_type = if little_endian {
+        u16::from_le_bytes([hdr[16], hdr[17]])
+    } else {
+        u16::from_be_bytes([hdr[16], hdr[17]])
+    };
+    // 2 = ET_EXEC，3 = ET_DYN（共享库 / PIE 可执行）。
+    matches!(e_type, 2 | 3)
 }
 
-/// 全盘扫描默认收集的 Mach-O `filetype`（见 `is_collectable_macho`）。
-#[cfg(target_os = "macos")]
-const COLLECT_MACHO_FILETYPES: &[u32] = &[0x2, 0x6, 0x8];
+/// 还原 `/proc/self/mounts` 与 `/proc/<pid>/maps` 里的八进制转义（`\040` = 空格、
+/// `\011` = 制表符、`\012` = 换行、`\134` = 反斜杠）。不还原的话，带空格的挂载点
+/// 或库路径（U 盘卷标、部分用户目录常常带空格）会拼出一个不存在的路径。
+pub(crate) fn decode_proc_escapes(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        // 只把 `\NNN`（三位八进制）当转义。先确认后三个字节都是 ASCII 八进制数字，
+        // 再取值——直接对 `&s[i+1..i+4]` 切片在后续字节是多字节 UTF-8 时会切在
+        // 字符边界中间而 panic。
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && (b'0'..=b'7').contains(&bytes[i + 1])
+            && (b'0'..=b'7').contains(&bytes[i + 2])
+            && (b'0'..=b'7').contains(&bytes[i + 3])
+        {
+            out.push(
+                (bytes[i + 1] - b'0') * 64 + (bytes[i + 2] - b'0') * 8 + (bytes[i + 3] - b'0'),
+            );
+            i += 4;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
 
 /// 逐行读取：`InvalidData`（单行坏 UTF-8）跳过继续；其它 IO 错误停止。
 /// 比 `flatten`/`filter_map` 安全——不会在持续 IO 失败时死循环；比 `map_while` 宽容——
@@ -189,4 +179,25 @@ pub(crate) fn collect_lines_skip_invalid_utf8<R: Read>(reader: R) -> Vec<String>
     let mut lines = Vec::new();
     for_each_line_skip_invalid_utf8(reader, |l| lines.push(l));
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_proc_escapes_handles_octal_and_utf8() {
+        assert_eq!(decode_proc_escapes(r"/mnt/my\040disk"), "/mnt/my disk");
+        assert_eq!(decode_proc_escapes(r"a\134b"), r"a\b");
+        // 多字节 UTF-8 不受影响（不会在字符边界中间切片）。
+        assert_eq!(decode_proc_escapes("空 格"), "空 格");
+        // 不完整的转义原样保留。
+        assert_eq!(decode_proc_escapes(r"a\04"), r"a\04");
+    }
+
+    #[test]
+    fn current_exe_is_collectable_elf() {
+        let exe = std::env::current_exe().expect("current_exe");
+        assert!(is_collectable_elf(&exe), "当前测试可执行文件应是 ELF");
+    }
 }

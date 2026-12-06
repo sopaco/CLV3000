@@ -3,8 +3,8 @@
 mod app_shell;
 mod chrome;
 mod core;
+mod events;
 mod freshclam;
-mod lifecycle_view;
 mod pages;
 mod settings;
 mod util;
@@ -15,8 +15,9 @@ mod ui_preview;
 pub use app_shell::App;
 
 /// 关于独占窗口的尺寸（关于窗的 UI 测试要用它还原真实窗口大小）。
+/// Linux 版本没有可达的关于入口，因此只在测试构建里保留。
 #[cfg(test)]
-pub(crate) use lifecycle_view::ABOUT_WINDOW_SIZE;
+pub(crate) const ABOUT_WINDOW_SIZE: [f32; 2] = [480.0, 512.0];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Page {

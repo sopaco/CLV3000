@@ -1,8 +1,10 @@
-//! 极简本地时间工具：Windows 下只依赖 `windows` crate 的 `GetLocalTime`，不引入 chrono
-//! 之类的重量级依赖。非 Windows（macOS/Linux 开发机预览用）没有这个 API，改用
-//! `SystemTime` + 一个不依赖任何 crate 的公历换算算法，注意这条路径算出来的是 **UTC**
-//! 时间（没有查时区表），只用来在预览时让"今天/X月X日"这类文案有真实数据可看，
-//! 不追求跟真实本地时间分秒不差。
+//! 极简本地时间工具：用 `libc::localtime_r` 拿本地时间（含夏令时），与 `date`
+//! 命令看到的一致。定时扫描按「周几 + 几点」触发，用 UTC 会让非 UTC 时区的用户
+//! 在自己设定的时间之外被唤醒，这不是预览问题而是真 bug。
+//!
+//! 注意区分：`localtime_r` 是线程安全版本（可重入，写调用方提供的 `tm`），
+//! 不要用 `localtime`（返回进程内静态缓冲区，多线程下会串数据——扫描线程和 UI
+//! 线程都会调 `Timestamp::now()`）。
 
 use serde::{Deserialize, Serialize};
 
@@ -16,20 +18,20 @@ pub struct Timestamp {
 }
 
 impl Timestamp {
-    /// 取当前时间。
+    /// 取当前本地时间。
     pub fn now() -> Self {
         imp::now()
     }
 
-    /// 星期几（0 = 周一 … 6 = 周日）。定时扫描按"周内天 + 固定时刻"设定，
+    /// 星期几（0 = 周一 … 6 = 周日）。定时扫描按「周内天 + 固定时刻」设定，
     /// 需要把日期换算成星期几——用 Howard Hinnant 的 days_from_civil 算法
-    /// （1970-01-01 是周四，往前推 3 天对齐"周一=0"）。
+    /// （1970-01-01 是周四，往前推 3 天对齐「周一=0」）。
     pub fn weekday(&self) -> u8 {
         let days = days_from_civil(self.year as i64, self.month as i64, self.day as i64);
         ((days + 3).rem_euclid(7)) as u8
     }
 
-    /// 渲染成"今天 09:12" / "8月8日 09:12" 这种展示文案，`today` 用于判断是否是当天。
+    /// 渲染成「Today 09:12」/「08/08 09:12」这种展示文案，`today` 用于判断是否是当天。
     pub fn display_relative_to(&self, today: &Timestamp) -> String {
         if self.year == today.year && self.month == today.month && self.day == today.day {
             format!("Today {:02}:{:02}", self.hour, self.minute)
@@ -53,58 +55,33 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-#[cfg(windows)]
 mod imp {
     use super::Timestamp;
-    use windows::Win32::System::SystemInformation::GetLocalTime;
 
     pub fn now() -> Timestamp {
-        // SAFETY: GetLocalTime 只是把当前本地时间写进一个 SYSTEMTIME 输出参数，无其它前置条件。
-        let st = unsafe { GetLocalTime() };
-        Timestamp {
-            year: st.wYear,
-            month: st.wMonth,
-            day: st.wDay,
-            hour: st.wHour,
-            minute: st.wMinute,
+        // SAFETY: `localtime_r` 是线程安全版本，只写我们提供的 `tm`；
+        // `libc::time` 传空指针表示「把当前时间写进返回值」，不会解引用空指针。
+        unsafe {
+            let now: libc::time_t = libc::time(std::ptr::null_mut());
+            let mut tm: libc::tm = std::mem::zeroed();
+            if libc::localtime_r(&now, &mut tm).is_null() {
+                // 理论上不会失败（失败只会发生在时区数据损坏时）。退化成
+                // 「1970-01-01 00:00」，宁可显示一个明显不对的时间也不 panic。
+                return Timestamp {
+                    year: 1970,
+                    month: 1,
+                    day: 1,
+                    hour: 0,
+                    minute: 0,
+                };
+            }
+            Timestamp {
+                year: (tm.tm_year + 1900) as u16,
+                month: (tm.tm_mon + 1) as u16,
+                day: tm.tm_mday as u16,
+                hour: tm.tm_hour as u16,
+                minute: tm.tm_min as u16,
+            }
         }
-    }
-}
-
-#[cfg(not(windows))]
-mod imp {
-    use super::Timestamp;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    pub fn now() -> Timestamp {
-        let secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0) as i64;
-        let days = secs.div_euclid(86_400);
-        let secs_of_day = secs.rem_euclid(86_400);
-        let (year, month, day) = civil_from_days(days);
-        Timestamp {
-            year: year as u16,
-            month: month as u16,
-            day: day as u16,
-            hour: (secs_of_day / 3600) as u16,
-            minute: ((secs_of_day % 3600) / 60) as u16,
-        }
-    }
-
-    /// Howard Hinnant 的公历日期换算算法（days-since-1970-01-01 -> 年/月/日），
-    /// 公开算法，不依赖任何日期库：http://howardhinnant.github.io/date_algorithms.html
-    fn civil_from_days(z: i64) -> (i64, u32, u32) {
-        let z = z + 719_468;
-        let era = z.div_euclid(146_097);
-        let doe = z.rem_euclid(146_097); // [0, 146096]
-        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
-        let y = yoe + era * 400;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
-        let mp = (5 * doy + 2) / 153; // [0, 11]
-        let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
-        let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
-        (y + i64::from(m <= 2), m as u32, d as u32)
     }
 }

@@ -71,8 +71,8 @@ fn hero_card(ui: &mut egui::Ui, app: &mut App) {
     let quick_running = app.core.quick.is_running();
     let full_running = app.core.full.is_running();
     let running = quick_running || full_running;
-    let first_run = app.core.config.last_quick_scan.is_none()
-        && app.core.config.last_full_scan.is_none();
+    let first_run =
+        app.core.config.last_quick_scan.is_none() && app.core.config.last_full_scan.is_none();
 
     let flavor = if running {
         HeroFlavor::Running { full: full_running }
@@ -121,7 +121,11 @@ fn hero_card(ui: &mut egui::Ui, app: &mut App) {
         HeroFlavor::Secure => {
             // 副标题只给"结论"，不给"时间"——上次扫描的具体时间在下面 FULL SCAN
             // 信息卡里已经有一份，英雄卡再写一遍就是同一件事说两次。
-            (colors::GREEN, "System Status: Secure".to_string(), "No threats in your last scan".to_string())
+            (
+                colors::GREEN,
+                "System Status: Secure".to_string(),
+                "No threats in your last scan".to_string(),
+            )
         }
     };
 
@@ -295,9 +299,15 @@ fn hero_actions_spec(running: bool, first_run: bool) -> HeroActions {
     }
     // 首次使用：主行动是 Full Scan（先建立保护基线）；之后主行动回到 Quick Scan。
     let (primary, secondary) = if first_run {
-        (("Full Scan", Page::FullScan), ("Quick Scan", Page::QuickScan))
+        (
+            ("Full Scan", Page::FullScan),
+            ("Quick Scan", Page::QuickScan),
+        )
     } else {
-        (("Quick Scan", Page::QuickScan), ("Full Scan", Page::FullScan))
+        (
+            ("Quick Scan", Page::QuickScan),
+            ("Full Scan", Page::FullScan),
+        )
     };
     HeroActions {
         primary,
@@ -417,10 +427,7 @@ fn stat_cards(ui: &mut egui::Ui, app: &mut App, today: &Timestamp) {
             // 说明行控制在 ~13 字以内：信息卡内文宽只有 ~156px，写长了会被
             // 中间省略成 "Running processe…t a minute" 这种半截话。
             None => match page {
-                Page::QuickScan => (
-                    "Fast first check".to_string(),
-                    "About a minute".to_string(),
-                ),
+                Page::QuickScan => ("Fast first check".to_string(), "About a minute".to_string()),
                 Page::FullScan => (
                     "Build your baseline".to_string(),
                     "About 5–15 min".to_string(),
@@ -560,7 +567,6 @@ mod tests {
     //! db_version 预置 Some 跳过 clamscan -V 子进程（AGENTS.md 禁止 harness 起子进程）。
 
     use super::*;
-    use crate::lifecycle::InitialMode;
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
 
@@ -573,7 +579,7 @@ mod tests {
             .build_ui_state(
                 |ui, app| {
                     let app = app.get_or_insert_with(|| {
-                        let mut app = App::new(ui.ctx(), None, InitialMode::ShowWindow);
+                        let mut app = App::new(ui.ctx(), None);
                         app.core.config = crate::config::AppConfig::default();
                         app.core.virus_db.db_version = Some("ClamAV 1.4.4/28088".to_string());
                         app
@@ -612,7 +618,7 @@ mod tests {
             .build_ui_state(
                 |ui, app| {
                     let app = app.get_or_insert_with(|| {
-                        let mut app = App::new(ui.ctx(), None, InitialMode::ShowWindow);
+                        let mut app = App::new(ui.ctx(), None);
                         app.core.config = crate::config::AppConfig::default();
                         app.core.virus_db.db_version = Some("ClamAV 1.4.4/28088".to_string());
                         app

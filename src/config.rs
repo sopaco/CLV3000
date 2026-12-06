@@ -1,5 +1,5 @@
 //! 持久化配置：上次扫描摘要、已忽略的威胁条目。
-//! 存放在 `%APPDATA%\CLV3000\config.toml`。
+//! 存放在 `~/.config/CLV3000/config.toml`（见 `paths::config_file_path`）。
 
 use crate::localtime::Timestamp;
 use crate::paths;

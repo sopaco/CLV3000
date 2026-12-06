@@ -5,11 +5,16 @@ use std::process::Command;
 
 #[derive(Debug, Clone)]
 pub struct ClamAvInfo {
+    /// 仅「关于」视图使用；Linux 版关于视图只在测试构建里存在，因此生产构建不保留该字段。
+    #[cfg(test)]
     pub engine: String,
+    #[cfg(test)]
     pub database: String,
 }
 
 impl ClamAvInfo {
+    /// 采集引擎 + 病毒库信息。仅「关于」视图使用，而 Linux 版关于视图只在测试构建里存在。
+    #[cfg(test)]
     pub fn gather() -> Self {
         Self {
             engine: query_engine_version(),
@@ -23,9 +28,10 @@ impl ClamAvInfo {
     }
 }
 
+#[cfg(test)]
 fn query_engine_version() -> String {
     if !paths::clamscan_available() {
-        return "Not found (clamscan.exe missing)".to_string();
+        return "Not found (ClamAV engine missing)".to_string();
     }
     match run_clamscan_version_flag() {
         Ok(text) => parse_engine_from_clamscan_v(&text).unwrap_or_else(|| first_line(&text)),
@@ -44,41 +50,16 @@ fn query_database_version() -> String {
 }
 
 /// `clamscan -V` 典型输出：`ClamAV 1.0.6/28901/Mon Jan  1 12:00:00 2024`
-#[cfg(windows)]
-fn run_clamscan_version_flag() -> Result<String, String> {
-    use std::os::windows::process::CommandExt;
-
-    let output = Command::new(paths::clamscan_path())
-        .arg("-V")
-        .creation_flags(0x0800_0000)
-        .output()
-        .map_err(|e| e.to_string())?;
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    if !stdout.is_empty() {
-        Ok(stdout)
-    } else if !stderr.is_empty() {
-        Ok(stderr)
-    } else if output.status.success() {
-        Ok(String::new())
-    } else {
-        Err(format!("exit {}", output.status))
-    }
-}
-
-#[cfg(target_os = "macos")]
 fn run_clamscan_version_flag() -> Result<String, String> {
     let mut cmd = Command::new(paths::clamscan_path());
     cmd.arg("-V");
-    // macOS 上 ClamAV 的默认库目录通常是空的（手动安装时库在 ~/.clamav），
-    // 不指定 -d 的话 `clamscan -V` 只打印引擎版本、不带 daily 库编号与日期；
-    // 显式传入解析到的库目录，让版本号里带上库信息（如 `1.5.4/28088/...`）。
+    // ClamAV 的默认库目录常常是空的（系统里没库、或库在 `/var/lib/clamav`、
+    // `~/.clamav` 这类非默认位置），不指定 -d 的话 `clamscan -V` 只打印引擎版本、
+    // 不带 daily 库编号与日期；显式传入解析到的库目录，让版本号里带上库信息。
     if let Some(db) = paths::resolved_clamav_database_dir() {
         cmd.arg("-d").arg(db);
     }
-    let output = cmd
-        .output()
-        .map_err(|e| e.to_string())?;
+    let output = cmd.output().map_err(|e| e.to_string())?;
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     if !stdout.is_empty() {
@@ -92,11 +73,7 @@ fn run_clamscan_version_flag() -> Result<String, String> {
     }
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
-fn run_clamscan_version_flag() -> Result<String, String> {
-    Ok("ClamAV 0.7.0 (dev preview)/10001/Thu Jan  1 00:00:00 2031".to_string())
-}
-
+#[cfg(test)]
 fn parse_engine_from_clamscan_v(line: &str) -> Option<String> {
     let head = line.split('/').next()?.trim();
     head.strip_prefix("ClamAV")
@@ -117,6 +94,7 @@ fn parse_database_from_clamscan_v(line: &str) -> Option<String> {
     }
 }
 
+#[cfg(test)]
 fn first_line(text: &str) -> String {
     text.lines().next().unwrap_or(text).trim().to_string()
 }

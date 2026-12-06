@@ -44,18 +44,6 @@ pub(crate) struct ScanPageState {
     pub(crate) engine_scanning_path: Option<String>,
     /// 威胁列表弹窗是否打开（弹窗渲染见 `pages/scan.rs::threats_modal`）。
     pub(crate) threats_modal_open: bool,
-    #[allow(dead_code)]
-    pub(crate) pending_force_quarantine: Option<PendingForceQuarantine>,
-    #[allow(dead_code)]
-    force_quarantine_rx: Option<Receiver<Result<crate::config::QuarantineEntry, String>>>,
-    #[allow(dead_code)]
-    force_quarantine_path: Option<PathBuf>,
-}
-
-#[allow(dead_code)]
-pub(crate) struct PendingForceQuarantine {
-    pub(crate) path: PathBuf,
-    pub(crate) virus_name: String,
 }
 
 /// `apply_scan_event` 的可变视图：把 `ScanPageState` 里会被事件更新的字段
@@ -186,9 +174,6 @@ impl ScanPageState {
             walk_files_found: 0,
             engine_scanning_path: None,
             threats_modal_open: false,
-            pending_force_quarantine: None,
-            force_quarantine_rx: None,
-            force_quarantine_path: None,
         }
     }
 
@@ -265,58 +250,6 @@ impl ScanPageState {
         if let Some(c) = &self.cancel {
             c.store(true, Ordering::SeqCst);
         }
-    }
-
-    #[cfg(windows)]
-    pub(crate) fn start_force_quarantine(
-        &mut self,
-        ctx: &eframe::egui::Context,
-        pending: PendingForceQuarantine,
-    ) {
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.force_quarantine_rx = Some(rx);
-        self.force_quarantine_path = Some(pending.path.clone());
-        self.pending_force_quarantine = None;
-        let path = pending.path.clone();
-        let virus_name = pending.virus_name.clone();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let result = crate::quarantine::force_quarantine_file(&path, &virus_name);
-            let _ = tx.send(result);
-            ctx.request_repaint();
-        });
-    }
-
-    #[cfg(windows)]
-    pub(crate) fn poll_force_quarantine(
-        &mut self,
-    ) -> Option<Result<(crate::config::QuarantineEntry, PathBuf), String>> {
-        let rx = self.force_quarantine_rx.as_ref()?;
-        match rx.try_recv() {
-            Ok(Ok(entry)) => {
-                let path = self.force_quarantine_path.take();
-                self.force_quarantine_rx = None;
-                Some(Ok((entry, path.unwrap_or_default())))
-            }
-            Ok(Err(e)) => {
-                self.force_quarantine_rx = None;
-                self.force_quarantine_path = None;
-                Some(Err(e))
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => None,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.force_quarantine_rx = None;
-                self.force_quarantine_path = None;
-                Some(Err(
-                    "Force quarantine thread stopped unexpectedly".to_string()
-                ))
-            }
-        }
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn is_force_quarantining(&self) -> bool {
-        self.force_quarantine_rx.is_some()
     }
 
     pub(super) fn poll(&mut self, config: &AppConfig) -> Option<(usize, Duration, bool)> {

@@ -13,7 +13,6 @@ use super::Page;
 use super::app_shell::App;
 use crate::app::core::{ScanPageState, ScanPhase, SettingsTab};
 use crate::config::{AppConfig, IgnoredEntry, QuarantineEntry, ScanRecord};
-use crate::lifecycle::InitialMode;
 use crate::localtime::Timestamp;
 use crate::scan::{ScanKind, Threat};
 use crate::sysmon::ResourceSample;
@@ -62,9 +61,7 @@ fn past_timestamp(hour: u16, minute: u16) -> Timestamp {
 fn threats(count: usize) -> Vec<Threat> {
     (0..count)
         .map(|i| Threat {
-            path: PathBuf::from(format!(
-                r"C:\Users\saw\Downloads\Crack-Tool-v{i}\keygen.exe"
-            )),
+            path: PathBuf::from(format!(r"/home/saw/Downloads/Crack-Tool-v{i}/keygen")),
             virus_name: "Win.Trojan.Xpack-5".to_string(),
         })
         .collect()
@@ -82,8 +79,7 @@ fn render_ui_preview() {
         .renderer(software_renderer::SoftwareRenderer::default())
         .build_ui_state(
             |ui, app| {
-                let app =
-                    app.get_or_insert_with(|| App::new(ui.ctx(), None, InitialMode::ShowWindow));
+                let app = app.get_or_insert_with(|| App::new(ui.ctx(), None));
                 app.run_ui(ui);
             },
             None,
@@ -178,7 +174,7 @@ fn render_ui_preview() {
         app.core.quick.phase = ScanPhase::Scanning {
             total: Some(342),
             scanned: 128,
-            current_path: r"C:\Users\saw\AppData\Local\Temp\setup_helper.dll".to_string(),
+            current_path: r"/tmp/setup_helper.so".to_string(),
         };
         app.core.quick.started_at = Some(Instant::now() - Duration::from_secs(47));
         app.core.quick.threats = threats(1);
@@ -254,20 +250,20 @@ fn render_ui_preview() {
         app.core.settings.tab = SettingsTab::QuarantineIgnore;
         app.core.config.quarantined = vec![
             QuarantineEntry {
-                original_path: r"C:\Users\saw\Downloads\crack.exe".to_string(),
+                original_path: r"/home/saw/Downloads/crack".to_string(),
                 virus_name: "Win.Trojan.Xpack-5".to_string(),
                 quarantined_at: past_timestamp(9, 12),
                 stored_name: "q_0001.bin".to_string(),
             },
             QuarantineEntry {
-                original_path: r"C:\Users\saw\AppData\Roaming\svchost32.exe".to_string(),
+                original_path: r"/home/saw/.local/bin/svchost32".to_string(),
                 virus_name: "Trojan.Agent.Generic.4d".to_string(),
                 quarantined_at: past_timestamp(10, 3),
                 stored_name: "q_0002.bin".to_string(),
             },
         ];
         app.core.config.ignored = vec![IgnoredEntry {
-            path: r"C:\Tools\eicar.com".to_string(),
+            path: r"/home/saw/Tools/eicar.com".to_string(),
             virus_name: "Eicar-Test-Signature".to_string(),
         }];
     });
@@ -314,7 +310,7 @@ fn render_ui_preview() {
         app.core.quick.phase = ScanPhase::Scanning {
             total: Some(342),
             scanned: 128,
-            current_path: r"C:\Users\saw\AppData\Local\Temp\setup_helper.dll".to_string(),
+            current_path: r"/tmp/setup_helper.so".to_string(),
         };
         app.core.quick.started_at = Some(Instant::now() - Duration::from_secs(47));
     });
@@ -987,9 +983,7 @@ mod analysis {
                 }
             }
         }
-        println!(
-            "  卡片列最右像素 x={right}（应 ≈867，超出说明宽度预算漏算 item_spacing）"
-        );
+        println!("  卡片列最右像素 x={right}（应 ≈867，超出说明宽度预算漏算 item_spacing）");
     }
 
     /// 弹窗居中探针：找红色像素的包围盒，对比屏幕中心。

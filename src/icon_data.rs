@@ -5,7 +5,7 @@
 //! - `icon_app.png`：带"CLV3000"字样、圆角方块背景的完整品牌图标，细节多，
 //!   用在"关于"页这种可以画大一点的地方（源图约 512×504）。
 //! - `icon_tray.png`：去掉文字/背景的简化版（纯盾牌+闪电），线条粗一点，缩到
-//!   16~32px 的托盘/任务栏尺寸也认得清楚，用在窗口图标和系统托盘。
+//!   16~32px 的窗口/任务栏尺寸也认得清楚，用作窗口图标和标题栏图标。
 //!
 //! `shield_rgba` 是没有正式图标之前手绘的占位方案，现在只当解码失败时的兜底。
 
@@ -26,10 +26,7 @@ pub fn physical_pixels(logical: f32, pixels_per_point: f32) -> u32 {
 ///
 /// 在 Retina 等高分屏上会加载比逻辑尺寸更大的纹理，避免 GPU 二次放大导致发糊；
 /// 缩放使用 Lanczos3，比托盘小图用的 Triangle 更锐利。
-pub fn load_app_icon_for_display(
-    logical_size: f32,
-    pixels_per_point: f32,
-) -> (Vec<u8>, u32, u32) {
+pub fn load_app_icon_for_display(logical_size: f32, pixels_per_point: f32) -> (Vec<u8>, u32, u32) {
     let target = physical_pixels(logical_size, pixels_per_point).min(APP_ICON_SOURCE_MAX);
     decode_and_resize(APP_ICON_PNG, target, FilterType::Lanczos3)
 }

@@ -7,14 +7,11 @@
 //! - 取消扫描：一个"看门狗"线程检测到取消标记后直接 kill 子进程，stdout 管道关闭后读取循环自然退出。
 //!
 //! 平台差异只在"怎么叫起 clamscan"这一段，扫描编排逻辑（临时文件、stdout 解析、
-//! 看门狗、基因缓存、签名预筛）是完全共享的：
-//! - Windows 调 `clamscan.exe`，并加 `CREATE_NO_WINDOW` 避免弹出黑框，`--scan-pe=yes`。
-//! - macOS 调 `clamscan`（系统安装 / 随包内置 / PATH 兜底），无 `creation_flags`，`--scan-pe=no`
-//!   （macOS 没有 PE，Mach-O 由 ClamAV 单独解析，不受此开关影响）。
+//! 看门狗、基因缓存）是完全共享的。Linux 上：
+//! - 调 `clamscan`（系统安装 / 随包内置 / PATH 兜底），`--scan-elf=yes`（**必须开**，
+//!   Linux 的可执行文件就是 ELF）、`--scan-pe=no`（Linux 没有 PE）。
 //! - 病毒库目录通过 `paths::resolved_clamav_database_dir()` 显式传给 `--database=`，
 //!   优先用内置/系统安装/用户级 `~/.clamav`，不依赖 clamscan 编译期默认目录。
-//! - 其它（Linux 等开发机预览）：`mock` 用同样的 `Vec<PathBuf> -> ScanEvent` 接口
-//!   模拟扫描过程，方便在开发机上直接看 UI/交互效果。
 
 use super::{CancelFlag, PathSource, ScanEvent};
 use std::sync::mpsc::Sender;
@@ -23,15 +20,10 @@ use std::sync::mpsc::Sender;
 ///
 /// 这个函数是阻塞的，调用者需要自己在后台线程里跑它。
 pub fn run(source: PathSource, tx: Sender<ScanEvent>, cancel: CancelFlag) {
-    #[cfg(any(windows, target_os = "macos"))]
     real::run(source, tx, cancel);
-    #[cfg(not(any(windows, target_os = "macos")))]
-    mock::run(source, tx, cancel);
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 mod real {
-    use super::super::authenticode;
     use super::super::cache;
     use super::super::{CancelFlag, PathSource, ScanEvent};
     use crate::paths;
@@ -54,14 +46,6 @@ mod real {
 
     /// `run_clamscan_batch` 的返回值：本批扫描数、更新后的缓存、可选的 stderr 输出。
     type ClamscanOutcome = (usize, cache::ScanCache, Option<String>);
-
-    // `creation_flags` 只在 Windows 上有意义；非 Windows 构建不需要这个 trait，门控掉避免 unused import。
-    #[cfg(windows)]
-    use std::os::windows::process::CommandExt;
-
-    /// 不弹出黑色命令行窗口（仅 Windows 有意义）。
-    #[cfg(windows)]
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     /// 大于这个体积的文件不进缓存（避免无谓地哈希大文件）；它们仍会被 ClamAV 正常扫描。
     const CACHE_SKIP_SIZE: u64 = 64 * 1024 * 1024;
@@ -111,7 +95,9 @@ mod real {
         // 解析真实可用的病毒库目录：缓存以"所用库目录 + 版本"为身份，库变了自动失效。
         // 没有可用库目录时退回内置路径（此时扫描多半会因 clamscan 找不到库而报错，属正常拦截）。
         let resolved_db = paths::resolved_clamav_database_dir();
-        let effective_db = resolved_db.clone().unwrap_or_else(paths::clamav_database_dir);
+        let effective_db = resolved_db
+            .clone()
+            .unwrap_or_else(paths::clamav_database_dir);
         // 缓存不可用不会阻断扫描：open 内部失败会退化为空缓存，insert 失败也会静默忽略。
         let mut cache = cache::ScanCache::open(&cache_path, &effective_db);
 
@@ -194,8 +180,8 @@ mod real {
     }
 
     /// 预筛单个文件：先查文件基因缓存（含 `quick_hash` 快速路径，见
-    /// `cache::quick_hash` 的安全权衡说明），再查可信签名；两者都没命中就交给
-    /// clamscan（`NeedsScan`）。
+    /// `cache::quick_hash` 的安全权衡说明），命中就直接判定，否则交给 clamscan
+    /// （`NeedsScan`）。
     enum PrescanOutcome {
         /// 缓存/签名已判定，已经发出 `FileScanned`，不需要 clamscan 再扫一遍。
         Resolved,
@@ -216,8 +202,6 @@ mod real {
             mtime_ns: i128,
             hash: String,
         },
-        /// 内容哈希级判定：可信签名直接判为 clean。
-        Verdict { hash: String, result: String },
     }
 
     fn prescan_one(
@@ -273,28 +257,18 @@ mod real {
             return PrescanOutcome::Resolved;
         }
 
-        // WinVerifyTrust / codesign 都是"每次调用独立状态，不依赖全局可变数据"的
-        // 只读校验 API，多个 worker 线程各自并发调用是安全的（跟 clamscan 那段
-        // 单进程串行完全不同，预筛这里天然是可并行的 I/O + 校验工作）。
-        if authenticode::is_trusted_signed(p) {
-            let _ = tx.send(ScanEvent::FileScanned {
-                path: path_str,
-                infected: None,
-            });
-            writes.push(CacheWrite::Verdict {
-                hash: hash.clone(),
-                result: "clean".to_string(),
-            });
-            return PrescanOutcome::Resolved;
-        }
-
         PrescanOutcome::NeedsScan { hash: Some(hash) }
     }
 
     /// 一个分片（顺序执行时是整份列表，并行时是一个 worker 的那一块）跑完后的
     /// 原始结果：待 clamscan 扫的路径 + 路径→哈希映射（结果回写缓存用）+ 已经
     /// 就地判完（缓存命中/签名可信）的文件数 + 这个分片本地攢下的新缓存记录。
-    type PrescanChunkRaw = (Vec<PathBuf>, HashMap<String, String>, usize, Vec<CacheWrite>);
+    type PrescanChunkRaw = (
+        Vec<PathBuf>,
+        HashMap<String, String>,
+        usize,
+        Vec<CacheWrite>,
+    );
     /// `prescan()` 对外的返回类型：`CacheWrite` 已经在 `prescan()` 内部合并写回
     /// 真正的 `ScanCache`，调用方不需要再看到它。
     type PrescanChunkResult = (Vec<PathBuf>, HashMap<String, String>, usize);
@@ -374,8 +348,7 @@ mod real {
             prescan_chunk(paths, &snapshot, tx, cancel)
         } else {
             let chunk_size = paths.len().div_ceil(worker_count).max(1);
-            let results: Mutex<Vec<PrescanChunkRaw>> =
-                Mutex::new(Vec::with_capacity(worker_count));
+            let results: Mutex<Vec<PrescanChunkRaw>> = Mutex::new(Vec::with_capacity(worker_count));
 
             std::thread::scope(|scope| {
                 for chunk in paths.chunks(chunk_size) {
@@ -410,11 +383,13 @@ mod real {
         // 单线程把所有 worker（或顺序路径自己）攢下的新记录写回真正的 `cache`。
         for w in writes {
             match w {
-                CacheWrite::PathHash { path, size, mtime_ns, hash } => {
+                CacheWrite::PathHash {
+                    path,
+                    size,
+                    mtime_ns,
+                    hash,
+                } => {
                     cache.remember_path_hash(&path, size, mtime_ns, &hash);
-                }
-                CacheWrite::Verdict { hash, result } => {
-                    cache.insert(&hash, &result);
                 }
             }
         }
@@ -438,8 +413,8 @@ mod real {
 
         let _ = tx.send(ScanEvent::EngineLoading { remaining: pending });
 
-        let temp_path = std::env::temp_dir()
-            .join(format!("clv3000_scanlist_{}.txt", std::process::id()));
+        let temp_path =
+            std::env::temp_dir().join(format!("clv3000_scanlist_{}.txt", std::process::id()));
         if let Err(e) = write_path_list(&temp_path, &to_scan) {
             let _ = tx.send(ScanEvent::Error(format!("Failed to write scan list: {e}")));
             return (scanned, cache, None);
@@ -454,15 +429,15 @@ mod real {
             cmd.arg(format!("--database={}", db.display()));
         }
         apply_scan_flags(&mut cmd);
-        #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
                 let _ = std::fs::remove_file(&temp_path);
-                let _ = tx.send(ScanEvent::Error(format!("Failed to start scan engine: {e}")));
+                let _ = tx.send(ScanEvent::Error(format!(
+                    "Failed to start scan engine: {e}"
+                )));
                 return (scanned, cache, None);
             }
         };
@@ -472,7 +447,9 @@ mod real {
             None => {
                 let _ = child.kill();
                 let _ = std::fs::remove_file(&temp_path);
-                let _ = tx.send(ScanEvent::Error("Failed to read scan engine stdout".to_string()));
+                let _ = tx.send(ScanEvent::Error(
+                    "Failed to read scan engine stdout".to_string(),
+                ));
                 return (scanned, cache, None);
             }
         };
@@ -496,7 +473,9 @@ mod real {
         });
 
         let stderr_thread = std::thread::spawn(move || -> String {
-            let Some(stderr) = stderr else { return String::new() };
+            let Some(stderr) = stderr else {
+                return String::new();
+            };
             super::super::collect_lines_skip_invalid_utf8(stderr).join("\n")
         });
 
@@ -625,11 +604,13 @@ mod real {
         }
     }
 
-    /// 速度优化相关的扫描开关。跳过与可执行文件无关的格式，并对 PE 解析按平台微调。
+    /// 速度优化相关的扫描开关。跳过与可执行文件无关的格式，并对 ELF 解析微调。
     fn apply_scan_flags(cmd: &mut Command) {
+        // ELF 解析：Linux 的可执行文件/共享库就是 ELF，必须开。
+        cmd.arg("--scan-elf=yes");
+
         // 关闭 bytecode（单文件耗时杀手：JIT 编译+模拟执行，最多 5s）与 PUA 签名匹配。
-        cmd.arg("--scan-elf=no") // 不扫 ELF：这里只处理 Windows/macOS，PE/Mach-O 由各自解析器处理，与 ELF 无关
-            .arg("--scan-archive=no") // 目标是独立可执行文件，非自解压包
+        cmd.arg("--scan-archive=no") // 目标是独立可执行文件，非自解压包
             .arg("--scan-mail=no")
             .arg("--scan-pdf=no")
             .arg("--scan-html=no")
@@ -648,11 +629,8 @@ mod real {
             .arg("--max-scansize=200M")
             .arg("--max-scantime=5000"); // 单文件扫描超时上限 5 秒，超时则判为干净（避免个别文件拖垮整体）
 
-        // PE 解析：Windows 目标就是 PE，开启；macOS 没有 PE，关掉省一次解析开销
-        // （Mach-O 由 ClamAV 单独的解析器处理，不受 --scan-pe 开关影响）。
-        #[cfg(windows)]
-        cmd.arg("--scan-pe=yes");
-        #[cfg(target_os = "macos")]
+        // Linux 没有 PE，关掉省一次解析开销（ELF 由 ClamAV 的 ELF 解析器处理，
+        // 不受 --scan-pe 开关影响）。
         cmd.arg("--scan-pe=no");
     }
 
@@ -763,8 +741,7 @@ mod real {
             // 缓存（跟 `run_clamscan_batch` 里"OK → clean"的逻辑一致）。
             {
                 let mut cache = cache::ScanCache::open(&cache_path, &db_dir);
-                let (to_scan, hash_by_path, scanned) =
-                    prescan(&paths, &tx, &cancel, &mut cache);
+                let (to_scan, hash_by_path, scanned) = prescan(&paths, &tx, &cancel, &mut cache);
                 assert_eq!(to_scan.len(), N);
                 assert_eq!(scanned, 0);
                 for p in &to_scan {
@@ -778,83 +755,16 @@ mod real {
             // 应该全部被就地判定为 clean，不再进 to_scan。
             {
                 let mut cache = cache::ScanCache::open(&cache_path, &db_dir);
-                let (to_scan, _hash_by_path, scanned) =
-                    prescan(&paths, &tx, &cancel, &mut cache);
-                assert_eq!(to_scan.len(), 0, "第二轮缓存应该全部命中，不需要再交给 clamscan");
+                let (to_scan, _hash_by_path, scanned) = prescan(&paths, &tx, &cancel, &mut cache);
+                assert_eq!(
+                    to_scan.len(),
+                    0,
+                    "第二轮缓存应该全部命中，不需要再交给 clamscan"
+                );
                 assert_eq!(scanned, N);
             }
 
             let _ = std::fs::remove_dir_all(&dir);
         }
-    }
-}
-
-/// 开发预览用的假扫描引擎：不碰真实文件，只是按小延迟消费路径列表，
-/// 模拟"逐个文件扫完"的节奏，方便在 Linux 等开发机上看 UI 动起来的效果。
-#[cfg(not(any(windows, target_os = "macos")))]
-mod mock {
-    use super::super::{CancelFlag, PathSource, ScanEvent};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::mpsc::Sender;
-    use std::time::{Duration, Instant};
-
-    /// 每跑一次就翻一次面：让"重新扫描"能交替看到"未发现威胁"和"发现威胁"两种结果页样式。
-    static RUN_COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-    /// mock 引擎只在非 Windows/macOS 目标上编译——同一目标上 `full_scan.rs` 的
-    /// 真实 walk 实现（会产出 `PathSource::File`）也不会编译，所以这里实际只
-    /// 会收到 `InMemory`；`File` 分支给个保守的空列表兜底，不 panic。
-    pub fn run(source: PathSource, tx: Sender<ScanEvent>, cancel: CancelFlag) {
-        let paths = match source {
-            PathSource::InMemory(paths) => paths,
-            PathSource::File { .. } => Vec::new(),
-        };
-        let start = Instant::now();
-        let should_flag = RUN_COUNTER.fetch_add(1, Ordering::Relaxed).is_multiple_of(2);
-
-        let mut scanned = 0usize;
-        let mut flagged = false;
-        let mut last_path: Option<String> = None;
-
-        for path in paths {
-            if cancel.load(Ordering::SeqCst) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(2));
-
-            let path_str = path.display().to_string();
-            let looks_suspicious = path_str.to_lowercase().contains("downloads");
-            let infected = if should_flag && !flagged && looks_suspicious {
-                flagged = true;
-                Some("Trojan.GenericKD.12345".to_string())
-            } else {
-                None
-            };
-
-            scanned += 1;
-            last_path = Some(path_str.clone());
-            let _ = tx.send(ScanEvent::FileScanned {
-                path: path_str,
-                infected,
-            });
-        }
-
-        // 保险：如果这一轮该出威胁但生成的假路径里没有命中"downloads"关键字，
-        // 就把最后一个文件补记成威胁，保证"发现威胁"这条 UI 分支总能被看到。
-        if should_flag && !flagged
-            && let Some(path) = last_path
-        {
-            let _ = tx.send(ScanEvent::FileScanned {
-                path,
-                infected: Some("Trojan.GenericKD.12345".to_string()),
-            });
-        }
-
-        let cancelled = cancel.load(Ordering::SeqCst);
-        let _ = tx.send(ScanEvent::Finished {
-            scanned,
-            elapsed: start.elapsed(),
-            cancelled,
-        });
     }
 }

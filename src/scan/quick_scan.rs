@@ -4,13 +4,8 @@
 //! 权限说明：部分系统/受保护进程在普通用户权限下打不开或枚举不到模块，
 //! 这里直接跳过并计入统计，不会阻塞整体流程——不是 bug。
 //!
-//! 平台实现：
-//! - Windows：用 `Toolhelp32` 拍进程/模块快照（`real_windows`）。
-//! - macOS：用已依赖的 `sysinfo` 枚举进程并取主可执行文件路径（`real_macos`）。
-//!   进程主 exe 即"正在运行的二进制"，是闪电扫描最该查的对象；逐进程 dylib
-//!   枚举需要用 `libproc`，留作后续增强。
-//! - 其它（Linux 等开发机预览）：`mock` 用程序生成的假进程/模块列表替代，
-//!   数量级贴近真实机器，方便直接看 UI 效果。
+//! 平台实现（Linux）：直接读 `/proc`——`/proc/<pid>/exe` 取主可执行文件，
+//! `/proc/<pid>/maps` 取已加载的共享库。不需要额外依赖，也不受 sysinfo 版本差异影响。
 
 use super::engine;
 use super::{CancelFlag, PathSource, ScanEvent};
@@ -20,12 +15,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::Sender;
 use std::time::Instant;
 
-#[cfg(windows)]
-use real_windows::{modules_of_process, snapshot_pids};
-#[cfg(target_os = "macos")]
-use real_macos::{modules_of_process, snapshot_pids};
-#[cfg(not(any(windows, target_os = "macos")))]
-use mock::{modules_of_process, snapshot_pids};
+use real_linux::{modules_of_process, snapshot_pids};
 
 /// 阻塞执行，调用者需要自己 spawn 一个线程来跑它。
 ///
@@ -92,165 +82,101 @@ pub fn run(tx: Sender<ScanEvent>, cancel: CancelFlag) {
     engine::run(PathSource::InMemory(ordered_paths), tx, cancel);
 }
 
-#[cfg(windows)]
-mod real_windows {
-    use std::path::PathBuf;
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, Process32FirstW, Process32NextW,
-        MODULEENTRY32W, PROCESSENTRY32W, TH32CS_SNAPMODULE, TH32CS_SNAPMODULE32,
-        TH32CS_SNAPPROCESS,
-    };
+/// Linux：直接读 `/proc`。
+///
+/// 主可执行文件 `/proc/<pid>/exe` 是一个指向真实二进制的符号链接；已加载的
+/// 共享库从 `/proc/<pid>/maps` 里取（每行第 6 列是映射文件的绝对路径，其中
+/// 包含被注入/`LD_PRELOAD` 进来的 `.so`，正是闪电扫描该关注的对象）。
+///
+/// 权限：其它用户 / 受保护进程的 `/proc/<pid>/exe` 与 `maps` 会 `EACCES`，
+/// 直接跳过（计入统计，不阻塞流程）。
+mod real_linux {
+    use std::path::{Path, PathBuf};
 
-    /// 拍一次全进程快照，只取 PID 列表（后面每个进程单独开模块快照）。
+    /// 枚举所有 PID：读 `/proc` 下的数字目录名。不需要先刷一遍全进程表，
+    /// 也不依赖 sysinfo 的进程枚举细节。
     pub fn snapshot_pids() -> Vec<u32> {
-        let mut pids = Vec::new();
-        let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
-            return pids;
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return Vec::new();
         };
-
-        let mut entry = PROCESSENTRY32W {
-            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        unsafe {
-            if Process32FirstW(snapshot, &mut entry).is_ok() {
-                loop {
-                    pids.push(entry.th32ProcessID);
-                    if Process32NextW(snapshot, &mut entry).is_err() {
-                        break;
-                    }
-                }
-            }
-            let _ = CloseHandle(snapshot);
-        }
+        let mut pids: Vec<u32> = entries
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()))
+            .collect();
+        pids.sort_unstable();
         pids
     }
 
-    /// 枚举某个进程加载的所有模块（含它自己的 exe），拿不到就返回空列表。
+    /// 取某进程的主可执行文件 + 已加载的共享库，去重由调用方负责。
     pub fn modules_of_process(pid: u32) -> Vec<PathBuf> {
         let mut paths = Vec::new();
-        let flags = TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32;
-        let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(flags, pid) }) else {
-            return paths; // 权限不足或进程已退出，跳过
-        };
 
-        let mut entry = MODULEENTRY32W {
-            dwSize: std::mem::size_of::<MODULEENTRY32W>() as u32,
-            ..Default::default()
-        };
-        unsafe {
-            if Module32FirstW(snapshot, &mut entry).is_ok() {
-                loop {
-                    if let Some(path) = wide_to_path(&entry.szExePath) {
-                        paths.push(path);
-                    }
-                    if Module32NextW(snapshot, &mut entry).is_err() {
-                        break;
-                    }
+        // 主可执行文件。
+        if let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe")) {
+            if is_scannable(&exe) {
+                paths.push(exe);
+            }
+        }
+
+        // 已加载的共享库。
+        if let Ok(maps) = std::fs::read_to_string(format!("/proc/{pid}/maps")) {
+            for line in maps.lines() {
+                // 形如：
+                // 7f8a..-7f8b.. r-xp 00000000 08:02 123456 /usr/lib/libc.so.6
+                let Some(raw) = line.split_whitespace().nth(5) else {
+                    continue;
+                };
+                // 只收绝对路径；`[vdso]`、`[stack]`、匿名映射（无文件名）会被这里滤掉。
+                if !raw.starts_with('/') {
+                    continue;
+                }
+                let path = PathBuf::from(super::super::decode_proc_escapes(raw));
+                if is_scannable(&path) {
+                    paths.push(path);
                 }
             }
-            let _ = CloseHandle(snapshot);
         }
+
         paths
     }
 
-    fn wide_to_path(buf: &[u16]) -> Option<PathBuf> {
-        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        if end == 0 {
-            return None;
+    /// 过滤掉没有实体文件的伪路径：
+    /// - `... (deleted)`：文件已被删除/替换（升级软件后很常见），路径已不存在；
+    /// - `memfd:` / `/memfd:`：匿名内存文件，无路径可扫；
+    /// - `/dev/` 下的映射：设备/伪文件，不归文件扫描管。
+    fn is_scannable(path: &Path) -> bool {
+        let s = path.to_string_lossy();
+        if s.is_empty()
+            || s.contains(" (deleted)")
+            || s.starts_with("memfd:")
+            || s.starts_with("/memfd:")
+            || s.starts_with("/dev/")
+        {
+            return false;
         }
-        Some(PathBuf::from(String::from_utf16_lossy(&buf[..end])))
+        true
     }
 }
 
-/// macOS：用 sysinfo 枚举进程。一次 refresh 后的快照缓存在模块级 Mutex 里，
-/// 供本线程内后续 `modules_of_process` 复用，避免每个进程都重新 refresh 全进程表。
-#[cfg(target_os = "macos")]
-mod real_macos {
-    use std::path::PathBuf;
-    use std::sync::Mutex;
+#[cfg(test)]
+mod tests {
+    //! 永久保留的 Linux `/proc` 枚举冒烟测试：不 spawn 子进程、不写盘，
+    //! 验证当前测试进程本身能被闪电扫描枚举到。
 
-    use sysinfo::{Pid, System};
+    use super::real_linux::{modules_of_process, snapshot_pids};
 
-    static SNAPSHOT: Mutex<Option<System>> = Mutex::new(None);
+    #[test]
+    fn proc_enumeration_finds_current_process() {
+        let pids = snapshot_pids();
+        assert!(!pids.is_empty(), "/proc 下应至少枚举出一个 PID");
+        let me = std::process::id();
+        assert!(pids.contains(&me), "枚举结果应包含当前进程 PID {me}");
 
-    pub fn snapshot_pids() -> Vec<u32> {
-        let mut sys = System::new();
-        sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
-        let pids: Vec<u32> = sys.processes().keys().map(|p| p.as_u32()).collect();
-        *SNAPSHOT.lock().unwrap() = Some(sys);
-        pids
-    }
-
-    /// 取某进程的主可执行文件路径。拿不到（已退出 / 无权限 / 无 exe）就返回空列表。
-    pub fn modules_of_process(pid: u32) -> Vec<PathBuf> {
-        let sys = SNAPSHOT.lock().unwrap();
-        let target = Pid::from_u32(pid);
-        match sys.as_ref().and_then(|s| s.process(target)) {
-            Some(proc) => match proc.exe() {
-                Some(path) if !path.as_os_str().is_empty() => vec![path.to_path_buf()],
-                _ => Vec::new(),
-            },
-            None => Vec::new(),
-        }
-    }
-}
-
-/// 开发预览用的假进程/模块数据源，数量级贴近真实机器上闪电扫描能看到的规模。
-#[cfg(not(any(windows, target_os = "macos")))]
-mod mock {
-    use std::path::PathBuf;
-
-    /// 系统里几乎每个进程都会加载的一批"公共 DLL"，去重后基本只剩这些——
-    /// 用来让"文件数"明显小于"进程数 x 每进程模块数"，效果上和真机一致。
-    const COMMON_MODULES: &[&str] = &[
-        r"C:\Windows\System32\ntdll.dll",
-        r"C:\Windows\System32\kernel32.dll",
-        r"C:\Windows\System32\kernelbase.dll",
-        r"C:\Windows\System32\ucrtbase.dll",
-        r"C:\Windows\System32\combase.dll",
-        r"C:\Windows\System32\rpcrt4.dll",
-        r"C:\Windows\System32\advapi32.dll",
-        r"C:\Windows\System32\sechost.dll",
-        r"C:\Windows\System32\msvcrt.dll",
-        r"C:\Windows\System32\gdi32.dll",
-        r"C:\Windows\System32\user32.dll",
-        r"C:\Windows\System32\win32u.dll",
-        r"C:\Windows\System32\shell32.dll",
-        r"C:\Windows\System32\shlwapi.dll",
-        r"C:\Windows\System32\ws2_32.dll",
-    ];
-
-    /// 假装系统里跑着 342 个进程——和设计稿上的数字对上。
-    pub fn snapshot_pids() -> Vec<u32> {
-        (1..=342u32).collect()
-    }
-
-    /// 每个进程"加载"公共 DLL + 几个只属于它自己的假模块，去重后总数会落在
-    /// 大几百到一千出头的量级（342 个进程 x 平均 3~4 个专属路径）。
-    /// 顺带 sleep 一小会，让"枚举中"的进度条肉眼可见地跑起来，不是一帧闪过去。
-    pub fn modules_of_process(pid: u32) -> Vec<PathBuf> {
-        std::thread::sleep(std::time::Duration::from_millis(1));
-
-        let mut paths: Vec<PathBuf> = COMMON_MODULES.iter().map(PathBuf::from).collect();
-        paths.push(PathBuf::from(r"C:\Windows\System32\svchost.exe"));
-
-        // pid 7 特意"加载"一个看起来不太正经的模块，方便预览威胁卡片 UI。
-        if pid == 7 {
-            paths.push(PathBuf::from(
-                r"C:\Users\Alice\Downloads\RemoteHelper\injector.dll",
-            ));
-        }
-
-        let unique_count = 2 + (pid % 3);
-        for i in 0..unique_count {
-            paths.push(PathBuf::from(format!(
-                r"C:\Program Files\App{}\module{}.dll",
-                pid % 50,
-                i
-            )));
-        }
-        paths
+        let modules = modules_of_process(me);
+        let exe = std::fs::read_link("/proc/self/exe").expect("应能读取 /proc/self/exe");
+        assert!(
+            modules.iter().any(|p| p == &exe),
+            "当前进程主可执行文件 {exe:?} 应出现在模块列表中，实际: {modules:?}"
+        );
     }
 }

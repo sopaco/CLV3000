@@ -11,14 +11,12 @@
 //! - 每条记录带 TTL（默认 30 天），过期的在每次压缩落盘时物理删除；加载超大旧缓存时也会先裁剪。
 //! - 每次扫描结束 `save()` 都会把内存索引整体重写落盘（compact）；条目超 `MAX_ENTRIES` 时额外触发 LRU 淘汰。
 //!
-//! 存放位置：由 `paths::app_data_dir()` 决定——Windows 为
-//! `%APPDATA%\CLV3000\scan_cache.tsv`，macOS 为
-//! `~/Library/Application Support/CLV3000\scan_cache.tsv`（Linux 为假引擎占位目录）。
+//! 存放位置：由 `paths::app_data_dir()` 决定——Linux 为
+//! `~/.config/CLV3000/scan_cache.tsv`。
 //!
 //! 第二张表 `scan_cache_paths.tsv`（同目录）：路径 → 上次的 `(size, mtime, 内容
 //! 哈希)`，命中时跳过重新读整个文件算哈希（见 `quick_hash`）。这是**启发式
-//! 加速**而非安全保证——细节和权衡见 `quick_hash` 的文档注释，与 `authenticode.rs`
-//! 的可信签名预筛是同一类取舍。
+//! 加速**而非安全保证——细节和权衡见 `quick_hash` 的文档注释。
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};

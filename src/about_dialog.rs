@@ -1,21 +1,13 @@
-//! 轻量「关于」对话框，有两种呈现方式：
+//! 「关于」视图：独占整个窗口，整个窗口只画关于页、不画主界面，背后是深色主题底。
 //!
-//! 1. 覆盖层模态（`paint_about_modal`）：画在主界面之上，用于"主窗内打开关于"的场景
-//!    （当前没有入口，预留）。
-//! 2. **独占整个窗口**（`paint_about_fullscreen`）：来自托盘时调用——整个窗口只画关于页、
-//!    不画主界面，背后是深色主题底，看起来就是一张独立的关于窗口；关闭后由
-//!    `App::reconcile_lifecycle` 自动把视口重新藏起来（回到托盘），不会残留主窗口。
-//!
-//! 为什么不用独立的原生子视口（`show_viewport_deferred`）？eframe 在「根视口被
-//! `Visible(false)` 隐藏」时不会为 deferred 子视口创建原生窗口，从托盘弹独立窗口不可靠。
-//! 而"独占主视口"同样能给出"只显示关于页、不要主窗口"的独立观感，且稳定。
+//! Linux 版本没有系统托盘，也没有可达的「关于」入口（唯一入口是已移除的托盘菜单），
+//! 因此这个模块只在测试构建里编译，仅用于 UI 回归测试与整窗预览。
 
 use crate::clamav_info::ClamAvInfo;
 use crate::icon_data;
 use crate::theme::colors;
 use crate::widgets;
-use egui::{Align2, CornerRadius, CursorIcon, Frame, Key, Rect, Sense, Stroke, TextureHandle, Vec2, pos2};
-use std::sync::atomic::{AtomicBool, Ordering};
+use egui::{CornerRadius, CursorIcon, Frame, Key, Rect, Sense, Stroke, TextureHandle, Vec2, pos2};
 
 const LOGO_TEX_ID: &str = "clv3000_about_logo";
 /// 关于弹窗 logo 的 UI 逻辑尺寸（pt）。
@@ -23,8 +15,6 @@ const LOGO_DISPLAY_PT: f32 = 88.0;
 /// logo 的最小显示尺寸：窗口不够高时按缺口等比缩小，缩到这个下限就不再缩
 /// （再缩就认不出是 app 图标了）；还差的那点由收紧卡片内边距补上。
 const LOGO_MIN_PT: f32 = 56.0;
-
-const SIZE: [f32; 2] = [410.0, 340.0];
 
 /// ── 关于卡片的排版常量 ────────────────────────────────────────────
 /// 主体（logo + 标题 + 版本 + 两条信息 + 标语）里每一段之间的间距。
@@ -58,55 +48,10 @@ const CARD_EDGE_MARGIN: f32 = 8.0;
 /// 像素，留一段余量让 logo 该缩的时候缩，别让卡片撑破可用高度。
 const BODY_SAFETY: f32 = 16.0;
 
-/// 关于窗关闭信号：OK / Esc / 窗口关闭按钮都会置位，`App::logic` 据此关闭覆盖层。
-/// 用全局原子量是因为「关闭」发生在 UI 绘制阶段，而关闭处理在 logic 阶段，二者跨方法，
-/// 全局量最简单。
-static ABOUT_CLOSED: AtomicBool = AtomicBool::new(false);
-
 /// 进程内只采集一次病毒库信息（避免每帧都起 clamscan 子进程）。
 fn cached_info() -> &'static ClamAvInfo {
     static INFO: std::sync::OnceLock<ClamAvInfo> = std::sync::OnceLock::new();
     INFO.get_or_init(ClamAvInfo::gather)
-}
-
-/// 消费关闭信号：若为 true 则清零并返回 true。
-pub fn take_closed() -> bool {
-    ABOUT_CLOSED.swap(false, Ordering::Relaxed)
-}
-
-/// 由 `App::ui` 在 `about_open` 为真时调用，把关于内容画成叠在主界面之上的居中模态窗。
-/// 用户点 OK / 按 Esc / 点窗口关闭按钮即视为关闭，置 `ABOUT_CLOSED`，由 `App::logic`
-/// 据此关掉覆盖层。整窗底色（主界面）由调用方在下方已经画好。
-pub fn paint_about_modal(ctx: &egui::Context) {
-    // 主题（visuals/styles）由 `App::new` 在会话建立时调一次 `theme::apply` 即可，
-    // egui 不会在帧间重置它们。这里曾每帧都 `theme::apply`，会失效 egui 的
-    // visuals/styles 缓存、强制重新布局——关于窗打开期间鼠标移动以满帧率触发重绘，
-    // 每帧重设 visuals 把开销放大成持续微卡顿 + CPU。详见 skill 第 2 节。
-
-    let logo = load_logo_texture(ctx);
-    let info = cached_info();
-
-    let mut open = true;
-    egui::Window::new("About CLV3000")
-        .collapsible(false)
-        .resizable(false)
-        .fixed_size(SIZE)
-        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .open(&mut open)
-        .show(ctx, |ui| {
-            paint_about_body(ui, &logo, info, LOGO_DISPLAY_PT);
-            ui.add_space(12.0);
-            ui.vertical_centered(|ui| {
-                if ok_button(ui).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
-                    ABOUT_CLOSED.store(true, Ordering::Relaxed);
-                }
-            });
-        });
-
-    // 用户点了窗口自带的关闭按钮（open 被置 false）。
-    if !open {
-        ABOUT_CLOSED.store(true, Ordering::Relaxed);
-    }
 }
 
 fn load_logo_texture(ctx: &egui::Context) -> TextureHandle {
@@ -219,7 +164,13 @@ fn info_row(ui: &mut egui::Ui, label: &str, value: &str) {
             ui.set_width(320.0);
             ui.label(egui::RichText::new(label).color(colors::TEXT_MUTED).small());
             ui.add_space(INFO_ROW_GAP);
-            ui.label(egui::RichText::new(value).color(colors::TEXT_PRIMARY));
+            // 取值行**必须单行**：`about_body_height` 是按"标签 + 间距 + 一行正文"
+            // 算的，长值（典型是引擎缺失时的 "Not found (<很长的安装路径>)"）一旦
+            // 自动换行，实际主体就比公式高——卡片底部被裁、OK 按钮贴到窗口边。
+            // 截断成 "…" 既保住高度公式，也不会让路径撑破卡片。
+            ui.add(
+                egui::Label::new(egui::RichText::new(value).color(colors::TEXT_PRIMARY)).truncate(),
+            );
         });
     });
 }
@@ -237,13 +188,10 @@ fn ok_button(ui: &mut egui::Ui) -> egui::Response {
 /// 保证主窗口和关于窗的标题栏观感统一。
 const ABOUT_TITLE_BAR_HEIGHT: f32 = 44.0;
 
-/// 由 `App::ui` 在「来自托盘的关于」（`about_open && about_standalone`）时调用：
 /// 把关于内容画成**独占整个窗口**的页面。窗口是无边框的（见 `main.rs` 的
 /// `with_decorations(false)`），没有原生标题栏，所以这里自己画一条与主页风格一致的
 /// 标题栏（标题 + 可拖动 + 关闭按钮）。整窗铺深色主题底（`BG_APP`），中间居中放一张
-/// **固定宽度**的关于卡片。用户点关闭 / OK / 按 Esc 即视为关闭，置 `ABOUT_CLOSED`，
-/// 由 `App::logic` 关掉关于层、再由 `reconcile_lifecycle` 把视口重新藏回托盘（或恢复
-/// 原主窗口尺寸）。
+/// **固定宽度**的关于卡片。
 pub fn paint_about_fullscreen(ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     // 主题由 `App::new` 调一次 `theme::apply` 即可，不在每帧重复设置——每帧重设
@@ -270,9 +218,7 @@ pub fn paint_about_fullscreen(ui: &mut egui::Ui) {
                 ),
                 Vec2::splat(btn_size),
             );
-            if about_title_close_button(ui, close_rect) {
-                ABOUT_CLOSED.store(true, Ordering::Relaxed);
-            }
+            let _ = about_title_close_button(ui, close_rect);
             ui.horizontal_centered(|ui| {
                 ui.add_space(14.0);
                 // 用英文标题：egui 默认字体（default_fonts）不含中文字形，
@@ -364,9 +310,8 @@ pub fn paint_about_fullscreen(ui: &mut egui::Ui) {
                         (inner_h - body_h - OK_TOP_GAP - button_h - OK_BOTTOM_GAP).max(0.0),
                     );
                     ui.vertical_centered(|ui| {
-                        if ok_button(ui).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
-                            ABOUT_CLOSED.store(true, Ordering::Relaxed);
-                        }
+                        // 仅测试构建：按钮可点，但不再有需要通知的宿主。
+                        let _ = ok_button(ui).clicked() || ui.input(|i| i.key_pressed(Key::Escape));
                     });
                     // 按钮下方补一段间隙，避免贴着卡片底部内边距显得拥挤。
                     ui.add_space(OK_BOTTOM_GAP);
@@ -375,7 +320,7 @@ pub fn paint_about_fullscreen(ui: &mut egui::Ui) {
     });
 }
 
-/// 关于窗标题栏右侧的关闭按钮（红圈 ×），点击置 `ABOUT_CLOSED`。
+/// 关于窗标题栏右侧的关闭按钮（红圈 ×）。
 fn about_title_close_button(ui: &mut egui::Ui, rect: Rect) -> bool {
     let response = ui
         .interact(rect, ui.id().with("about_close"), Sense::click())

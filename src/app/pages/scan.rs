@@ -399,87 +399,6 @@ fn scan_page(
     if state.threats_modal_open {
         threats_modal(ui.ctx(), state, config, toasts);
     }
-
-    #[cfg(windows)]
-    {
-        if state.pending_force_quarantine.is_some() {
-            let path_display = state
-                .pending_force_quarantine
-                .as_ref()
-                .unwrap()
-                .path
-                .display()
-                .to_string();
-            let mut confirmed = false;
-            let mut cancelled = false;
-            // Foreground 层：保证强制隔离确认框始终盖在威胁列表弹窗（Middle 层）之上。
-            // 固定最小宽度 + 窗内可用宽像素截断：窗口不再被 56 字符的
-            // 长路径撑宽（原来窄屏溢出、不同威胁弹出的窗口宽度参差）。
-            egui::Window::new("Force Quarantine")
-                .collapsible(false)
-                .resizable(false)
-                .min_width(440.0)
-                .order(egui::Order::Foreground)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ui.ctx(), |ui| {
-                    ui.add_space(4.0);
-                    ui.label("The file is currently in use.");
-                    ui.add_space(2.0);
-                    let path_line = widgets::truncate_middle_to_px(
-                        ui,
-                        &path_display,
-                        12.5,
-                        ui.available_width(),
-                    );
-                    ui.label(
-                        egui::RichText::new(path_line)
-                            .color(colors::TEXT_SECONDARY)
-                            .small(),
-                    );
-                    ui.add_space(8.0);
-                    ui.label("Do you want to force quarantine?");
-                    ui.add_space(10.0);
-                    // 按钮行居中：原来用 add_space(80) 硬偏移，窗口 440 宽时
-                    // 按钮偏左、不在对话框中轴上（用户反馈“未居中对齐”）。
-                    ui.vertical_centered(|ui| {
-                        ui.horizontal(|ui| {
-                            if ui.button("Force Quarantine").clicked() {
-                                confirmed = true;
-                            }
-                            ui.add_space(8.0);
-                            if ui.button("Cancel").clicked() {
-                                cancelled = true;
-                            }
-                        });
-                    });
-                });
-            if confirmed {
-                let pending = state.pending_force_quarantine.take().unwrap();
-                state.start_force_quarantine(ui.ctx(), pending);
-                toasts.push(Toast::new("Force quarantining…"));
-            } else if cancelled {
-                state.pending_force_quarantine = None;
-            }
-        }
-
-        if let Some(result) = state.poll_force_quarantine() {
-            match result {
-                Ok((entry, path)) => {
-                    config.add_quarantined(entry);
-                    state.threats.retain(|t| t.path != path);
-                    toasts.push(Toast::new("File moved to quarantine"));
-                }
-                Err(e) => {
-                    toasts.push(Toast::new(e));
-                }
-            }
-        }
-
-        if state.is_force_quarantining() {
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(100));
-        }
-    }
 }
 
 /// 扫描覆盖清单：三行"图标 + 说明"，回答"这次扫描到底扫什么"。
@@ -491,7 +410,10 @@ fn coverage_rows(kind: ScanKind) -> Vec<widgets::CoverageRow> {
     match kind {
         ScanKind::Quick => vec![
             ("Every running process on this PC", icons::process_window),
-            ("The libraries and drivers each one loaded", icons::library_chip),
+            (
+                "The libraries and drivers each one loaded",
+                icons::library_chip,
+            ),
             (
                 "Each executable file, checked against the virus database",
                 |p, r, s| icons::shield(p, r, s, None),
@@ -502,7 +424,10 @@ fn coverage_rows(kind: ScanKind) -> Vec<widgets::CoverageRow> {
                 "Every executable file on all local fixed disks",
                 icons::computer,
             ),
-            ("Programs, libraries and drivers in every folder", icons::folder),
+            (
+                "Programs, libraries and drivers in every folder",
+                icons::folder,
+            ),
             (
                 "Removable drives too, when you enable them in Settings",
                 icons::disk,
@@ -770,22 +695,7 @@ fn threats_modal(
                 toasts.push(Toast::new("File moved to quarantine"));
             }
             Err(e) => {
-                #[cfg(windows)]
-                {
-                    if state.pending_force_quarantine.is_none() && !state.is_force_quarantining() {
-                        state.pending_force_quarantine =
-                            Some(super::super::core::PendingForceQuarantine {
-                                path: t.path.clone(),
-                                virus_name: t.virus_name.clone(),
-                            });
-                    } else {
-                        toasts.push(Toast::new(e));
-                    }
-                }
-                #[cfg(not(windows))]
-                {
-                    toasts.push(Toast::new(e));
-                }
+                toasts.push(Toast::new(e));
             }
         }
     }
@@ -947,11 +857,7 @@ mod tests {
             .build_ui_state(
                 |ui, app| {
                     let app = app.get_or_insert_with(|| {
-                        let mut app = crate::app::App::new(
-                            ui.ctx(),
-                            None,
-                            crate::lifecycle::InitialMode::ShowWindow,
-                        );
+                        let mut app = crate::app::App::new(ui.ctx(), None);
                         app.core.config = crate::config::AppConfig::default();
                         app
                     });
@@ -990,7 +896,9 @@ mod tests {
         }
         harness.run();
         assert!(
-            harness.query_by_label("Your first quick scan usually takes under a minute").is_none(),
+            harness
+                .query_by_label("Your first quick scan usually takes under a minute")
+                .is_none(),
             "有扫描记录后不应再显示首次扫描提示"
         );
         let bullet = harness.get_by_label("Every running process on this PC");
