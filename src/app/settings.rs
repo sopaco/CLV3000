@@ -153,29 +153,30 @@ fn quarantine_ignore_tab(ui: &mut egui::Ui, app: &mut App) {
     });
 
     // 动作统一在渲染结束后落地（渲染闭包里同时借用 app 的两个字段会打架）。
-    let Some((i, action)) = pending_action else {
-        return;
-    };
-    // 索引在应用动作之前重新按需读取一次（列表在动作发生前不会被并发修改），
-    // clone 出这条记录再操作，避免一边借用 `app.core.config.quarantined` 一边
-    // 又要 `&mut app.core.config` 调 `remove_quarantined`。
-    let entry = app.core.config.quarantined[i].clone();
-    match action {
-        RowAction::Restore => match crate::quarantine::restore_file(&entry) {
-            Ok(()) => {
-                app.core.config.remove_quarantined(&entry.stored_name);
-                app.toast("File restored to its original location");
-            }
-            Err(e) => app.toast(e),
-        },
-        RowAction::Delete => match crate::quarantine::delete_permanently(&entry) {
-            Ok(()) => {
-                app.core.config.remove_quarantined(&entry.stored_name);
-                app.toast("Quarantined file deleted");
-            }
-            Err(e) => app.toast(e),
-        },
-        RowAction::None => {}
+    // 两个列表的待处理动作必须**各自独立**判断：原来用 `let Some(...) = pending_action
+    // else { return }` 提前返回，导致「Ignored」列的 Remove 只要同帧没有隔离区
+    // 动作就永远不生效（点了没反应）。
+    if let Some((i, action)) = pending_action {
+        // clone 出这条记录再操作，避免一边借用 `app.core.config.quarantined` 一边
+        // 又要 `&mut app.core.config` 调 `remove_quarantined`。
+        let entry = app.core.config.quarantined[i].clone();
+        match action {
+            RowAction::Restore => match crate::quarantine::restore_file(&entry) {
+                Ok(()) => {
+                    app.core.config.remove_quarantined(&entry.stored_name);
+                    app.toast("File restored to its original location");
+                }
+                Err(e) => app.toast(e),
+            },
+            RowAction::Delete => match crate::quarantine::delete_permanently(&entry) {
+                Ok(()) => {
+                    app.core.config.remove_quarantined(&entry.stored_name);
+                    app.toast("Quarantined file deleted");
+                }
+                Err(e) => app.toast(e),
+            },
+            RowAction::None => {}
+        }
     }
     if let Some(i) = pending_remove {
         let entry = app.core.config.ignored[i].clone();
@@ -348,15 +349,19 @@ fn general_tab(ui: &mut egui::Ui, app: &mut App) {
             // 吃满列宽（同 quarantine/ignored 行卡；原来的 CARD_WIDTH=560 固定宽
             // 在宽窗口下右侧留一大条空白，跟其它页满宽的卡片不搭）。
             ui.set_min_width(ui.available_width());
+            autostart_row(ui, app);
+            ui.add_space(14.0);
+            row_divider(ui);
+            ui.add_space(14.0);
             auto_scan_rows(ui, app);
             ui.add_space(14.0);
             row_divider(ui);
             ui.add_space(14.0);
-            autostart_row(ui, app);
+            removable_drives_row(ui, app);
         });
 }
 
-/// 自动扫描三件套：开机扫描 / 定时扫描（周内天 + 固定时刻）/ 病毒库更新后扫描。
+/// 自动扫描两件套：开机扫描 / 定时扫描（周内天 + 固定时刻）。
 fn auto_scan_rows(ui: &mut egui::Ui, app: &mut App) {
     let mut boot = app.core.config.auto_scan_on_boot;
     if widgets::toggle_setting_row(
@@ -379,7 +384,7 @@ fn auto_scan_rows(ui: &mut egui::Ui, app: &mut App) {
         ui,
         &mut schedule_on,
         "Scheduled scan",
-        "Runs automatically on the days and time you pick",
+        "Runs on the days and time you pick — CLV3000 must be open at that time",
         true,
     ) {
         app.core.config.scheduled_scan = if schedule_on {
@@ -395,22 +400,6 @@ fn auto_scan_rows(ui: &mut egui::Ui, app: &mut App) {
         && schedule_editor(ui, &mut sched)
     {
         app.core.config.scheduled_scan = Some(sched);
-        app.core.config.save();
-    }
-
-    ui.add_space(14.0);
-    row_divider(ui);
-    ui.add_space(14.0);
-
-    let mut after_update = app.core.config.auto_scan_after_update;
-    if widgets::toggle_setting_row(
-        ui,
-        &mut after_update,
-        "Scan after database update",
-        "Runs a quick scan when new virus definitions are installed",
-        true,
-    ) {
-        app.core.config.auto_scan_after_update = after_update;
         app.core.config.save();
     }
 }
@@ -516,7 +505,34 @@ fn schedule_editor(ui: &mut egui::Ui, sched: &mut crate::config::ScheduleConfig)
                 }
             });
         });
+    // 一天都没选时计划永远不触发（`ScheduleConfig::is_valid` 会拒绝）。开关看着
+    // 是开着的却什么都不做，必须就地说明，而不是让用户等一个不会发生的扫描。
+    if sched.days_mask == 0 {
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new("Select at least one day, or this scan never runs.")
+                .color(colors::AMBER)
+                .small(),
+        );
+    }
     changed
+}
+
+/// 全盘扫描是否包含可移动盘（U 盘等）。扫描页的覆盖清单里承诺了「在设置里
+/// 开启」，但之前设置页根本没有这个开关——config 字段存在、引擎也支持，
+/// 却没有任何入口能把它打开。
+fn removable_drives_row(ui: &mut egui::Ui, app: &mut App) {
+    let mut include = app.core.config.scan_removable_drives;
+    if widgets::toggle_setting_row(
+        ui,
+        &mut include,
+        "Include removable drives",
+        "Full scans also cover USB sticks and other removable media",
+        true,
+    ) {
+        app.core.config.scan_removable_drives = include;
+        app.core.config.save();
+    }
 }
 
 /// 行间细分割线：跟卡片描边同色（`BORDER`），比 egui 默认 `ui.separator()` 更淡，

@@ -16,43 +16,49 @@ pub fn clamav_dir() -> PathBuf {
     exe_dir().join("clamav")
 }
 
-/// 内置便携版 ClamAV 里的 `clamscan` 可执行文件。优先用随包内置的
-/// `clamav/clamscan`，其次系统安装位置，最后退回 PATH 上的 `clamscan`。
-#[allow(dead_code)]
+/// `clamscan` 可执行文件。
+///
+/// 优先级（2026-12 用户要求「发现并使用 apt 安装的 ClamAV」）：
+/// 1. 发行版包管理器的 `/usr/bin/clamscan`（Debian/Ubuntu/Arch/Fedora 的
+///    `clamav` 包都装在这里）；
+/// 2. 随包内置的 `<exe>/clamav/clamscan`（便携/USB 应急场景）；
+/// 3. 手动 `./configure --prefix=/usr/local/clamav` 编译安装的布局；
+/// 4. 退回 PATH 上的 `clamscan`（从 .desktop 启动时 PATH 往往比 shell 里短，
+///    所以前三条都用绝对路径优先）。
 pub fn clamscan_path() -> PathBuf {
+    let apt = PathBuf::from("/usr/bin/clamscan");
+    if apt.is_file() {
+        return apt;
+    }
     let bundled = clamav_dir().join("clamscan");
     if bundled.is_file() {
         return bundled;
     }
-    // 手动 `./configure --prefix=/usr/local/clamav` 编译安装的经典布局。
-    let system = PathBuf::from("/usr/local/clamav/bin/clamscan");
-    if system.is_file() {
-        return system;
-    }
-    // 发行版包管理器的位置：Debian/Ubuntu/Arch/Fedora 的 `clamav` 包都装在
-    // `/usr/bin/clamscan`。识别到就用绝对路径，省得依赖启动器的 PATH
-    // （从 .desktop 自启动时 PATH 往往比 shell 里短）。
-    let distro = PathBuf::from("/usr/bin/clamscan");
-    if distro.is_file() {
-        return distro;
+    let manual = PathBuf::from("/usr/local/clamav/bin/clamscan");
+    if manual.is_file() {
+        return manual;
     }
     PathBuf::from("clamscan")
 }
 
-/// 内置便携版 ClamAV 里的 `freshclam` 可执行文件。规则同 `clamscan_path`。
-#[allow(dead_code)]
+/// `freshclam` 可执行文件。优先级同 [`clamscan_path`]，额外覆盖发行版把
+/// `freshclam` 装在 `/usr/sbin` 的布局。
 pub fn freshclam_path() -> PathBuf {
+    let apt = PathBuf::from("/usr/bin/freshclam");
+    if apt.is_file() {
+        return apt;
+    }
+    let apt_sbin = PathBuf::from("/usr/sbin/freshclam");
+    if apt_sbin.is_file() {
+        return apt_sbin;
+    }
     let bundled = clamav_dir().join("freshclam");
     if bundled.is_file() {
         return bundled;
     }
-    let system = PathBuf::from("/usr/local/clamav/bin/freshclam");
-    if system.is_file() {
-        return system;
-    }
-    let distro = PathBuf::from("/usr/bin/freshclam");
-    if distro.is_file() {
-        return distro;
+    let manual = PathBuf::from("/usr/local/clamav/bin/freshclam");
+    if manual.is_file() {
+        return manual;
     }
     PathBuf::from("freshclam")
 }
@@ -77,11 +83,12 @@ pub fn clamav_database_dir() -> PathBuf {
 
 /// 解析出「真实可用」的病毒库目录，供 `engine` 调 `clamscan` 时显式传 `--database=`。
 ///
-/// 候选（按顺序）：
-/// 1. 随包内置的 `<exe>/clamav/database`。
-/// 2. Debian/Ubuntu 的 `/var/lib/clamav`（发行版包默认库目录）。
-/// 3. 源码安装的 `/usr/local/share/clamav`。
-/// 4. 用户级目录 `~/.clamav` —— 开发机 / 免 sudo 方案（`freshclam --datadir` 指到那里）。
+/// 候选顺序取决于实际选中的引擎（与 [`clamscan_path`] 的优先级保持一致）：
+///
+/// - **apt 安装的 `clamscan`**：`/var/lib/clamav`（发行版包默认库目录）→
+///   `/usr/local/share/clamav` → 随包内置 `<exe>/clamav/database` → `~/.clamav`。
+/// - **随包内置 / 手动安装**：`<exe>/clamav/database` → `/var/lib/clamav` →
+///   `/usr/local/share/clamav` → `~/.clamav`。
 ///
 /// 解析规则：优先返回「含真实签名文件（.cvd/.cld/.cud）」的目录。原因：开发机上
 /// `<exe>/clamav/database` 常常是个空目录占位（打包时才有真实库），不能因为它存在就
@@ -90,9 +97,15 @@ pub fn clamav_database_dir() -> PathBuf {
 /// 都不存在时返回 `None`，此时 `engine` 不传 `--database=`，交给 clamscan 用其自身默认目录。
 pub fn resolved_clamav_database_dir() -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
-    candidates.push(clamav_database_dir());
-    candidates.push(PathBuf::from("/var/lib/clamav"));
-    candidates.push(PathBuf::from("/usr/local/share/clamav"));
+    if crate::system_setup::is_apt_managed(&clamscan_path()) {
+        candidates.push(PathBuf::from("/var/lib/clamav"));
+        candidates.push(PathBuf::from("/usr/local/share/clamav"));
+        candidates.push(clamav_database_dir());
+    } else {
+        candidates.push(clamav_database_dir());
+        candidates.push(PathBuf::from("/var/lib/clamav"));
+        candidates.push(PathBuf::from("/usr/local/share/clamav"));
+    }
     // 用户级目录（免 sudo：`freshclam --datadir=~/.clamav`）
     if let Some(home) = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()) {
         candidates.push(home.join(".clamav"));
@@ -123,31 +136,42 @@ fn has_signature_files(dir: &std::path::Path) -> bool {
 
 /// `freshclam` 必须读一个配置文件（含 `DatabaseMirror`/`DatabaseDirectory`，
 /// 且不能有官方示例的 `Example` 行），否则直接报 "Can't open/parse the config file"。
-/// 系统默认位置在手动安装时往往不存在，所以这里优先用与病毒库同目录的
-/// `<库目录>/freshclam.conf`（开发机免 sudo 方案），其次系统默认位置，再其次
-/// 随包内置 `<exe>/clamav/freshclam.conf`。都没有则返回 None。
+///
+/// apt 安装的 `freshclam` 优先用发行版配置：Debian/Ubuntu 在 `/etc/clamav/`，
+/// Arch/Fedora 在 `/etc/`。随包内置 / 用户级方案则优先与病毒库同目录的
+/// `<库目录>/freshclam.conf`（免 sudo），再退回系统位置与随包配置。
 pub fn freshclam_config_path() -> Option<PathBuf> {
+    let apt = crate::system_setup::is_apt_managed(&freshclam_path());
+    let etc_dirs = [
+        PathBuf::from("/etc/clamav/freshclam.conf"),
+        PathBuf::from("/etc/freshclam.conf"),
+    ];
     let mut candidates: Vec<PathBuf> = Vec::new();
+    if apt {
+        candidates.extend(etc_dirs.iter().cloned());
+    }
     if let Some(db) = resolved_clamav_database_dir() {
         candidates.push(db.join("freshclam.conf"));
     }
-    // Debian/Ubuntu 的 clamav 包把配置放在 /etc/clamav/，Arch/Fedora 直接放 /etc/。
-    candidates.push(PathBuf::from("/etc/clamav/freshclam.conf"));
-    candidates.push(PathBuf::from("/etc/freshclam.conf"));
+    if !apt {
+        candidates.extend(etc_dirs.iter().cloned());
+    }
     candidates.push(clamav_dir().join("freshclam.conf"));
     candidates.into_iter().find(|p| p.is_file())
 }
 
 /// 真实检查 `clamscan` 可执行文件（或 PATH 上的命令）是否存在。
+/// 只有绝对路径才用 `is_file`，否则走 PATH 查找——避免把当前目录里的同名
+/// 文件误判成已安装的引擎。
 pub fn clamscan_available() -> bool {
     let p = clamscan_path();
-    p.is_file() || command_exists("clamscan")
+    (p.is_absolute() && p.is_file()) || command_exists("clamscan")
 }
 
 /// 同 `clamscan_available`：真查文件 / PATH。
 pub fn freshclam_available() -> bool {
     let p = freshclam_path();
-    p.is_file() || command_exists("freshclam")
+    (p.is_absolute() && p.is_file()) || command_exists("freshclam")
 }
 
 /// 应用数据（配置）目录：`~/.config/CLV3000/`。

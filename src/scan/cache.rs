@@ -141,8 +141,12 @@ impl ScanCache {
                 if parts.len() < 4 {
                     return;
                 }
-                let Ok(ts) = parts[2].parse::<i64>() else { return };
-                let Ok(dbrev) = parts[3].parse::<u64>() else { return };
+                let Ok(ts) = parts[2].parse::<i64>() else {
+                    return;
+                };
+                let Ok(dbrev) = parts[3].parse::<u64>() else {
+                    return;
+                };
                 // 兼容旧缓存文件（4 列，无 last_used 列）：用 ts 兜底。
                 let last_used = if parts.len() >= 5 {
                     parts[4].parse::<i64>().unwrap_or(ts)
@@ -189,12 +193,23 @@ impl ScanCache {
                 if parts.len() < 5 {
                     return;
                 }
-                let Ok(size) = parts[1].parse::<u64>() else { return };
-                let Ok(mtime_ns) = parts[2].parse::<i128>() else { return };
-                let Ok(last_used) = parts[3].parse::<i64>() else { return };
+                let Ok(size) = parts[1].parse::<u64>() else {
+                    return;
+                };
+                let Ok(mtime_ns) = parts[2].parse::<i128>() else {
+                    return;
+                };
+                let Ok(last_used) = parts[3].parse::<i64>() else {
+                    return;
+                };
                 path_index.insert(
                     parts[4].to_string(),
-                    PathStamp { size, mtime_ns, hash: parts[0].to_string(), last_used },
+                    PathStamp {
+                        size,
+                        mtime_ns,
+                        hash: parts[0].to_string(),
+                        last_used,
+                    },
                 );
             });
         }
@@ -259,7 +274,12 @@ impl ScanCache {
         let ts = now_secs();
         self.path_index.insert(
             path_key.to_string(),
-            PathStamp { size, mtime_ns, hash: hash.to_string(), last_used: ts },
+            PathStamp {
+                size,
+                mtime_ns,
+                hash: hash.to_string(),
+                last_used: ts,
+            },
         );
         if self.path_index.len() > MAX_PATH_ENTRIES {
             let mut order: Vec<(i64, String)> = self
@@ -323,7 +343,12 @@ impl ScanCache {
         let ts = now_secs();
         self.index.insert(
             hash.to_string(),
-            Record { result: result.to_string(), ts, dbrev: self.current_rev, last_used: ts },
+            Record {
+                result: result.to_string(),
+                ts,
+                dbrev: self.current_rev,
+                last_used: ts,
+            },
         );
         self.evict_if_needed();
     }
@@ -336,8 +361,11 @@ impl ScanCache {
         let now = now_secs();
         self.index.retain(|_, r| now - r.ts <= TTL_SECS);
         if self.index.len() > TARGET_ENTRIES {
-            let mut order: Vec<(i64, String)> =
-                self.index.iter().map(|(h, r)| (r.last_used, h.clone())).collect();
+            let mut order: Vec<(i64, String)> = self
+                .index
+                .iter()
+                .map(|(h, r)| (r.last_used, h.clone()))
+                .collect();
             order.sort_by_key(|(t, _)| *t);
             let drop = order.len() - TARGET_ENTRIES;
             for (i, (_, h)) in order.into_iter().enumerate() {
@@ -431,7 +459,11 @@ impl ScanCache {
                 if now - s.last_used > TTL_SECS {
                     continue;
                 }
-                let _ = writeln!(f, "{}\t{}\t{}\t{}\t{}", s.hash, s.size, s.mtime_ns, s.last_used, p);
+                let _ = writeln!(
+                    f,
+                    "{}\t{}\t{}\t{}\t{}",
+                    s.hash, s.size, s.mtime_ns, s.last_used, p
+                );
                 kept += 1;
             }
             let _ = f.flush();
@@ -484,7 +516,11 @@ fn db_revision(db_dir: &Path) -> std::io::Result<u64> {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+        let name = p
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
         entries.push((name, m.len(), mtime_ns));
     }
     entries.sort();
@@ -586,7 +622,11 @@ mod tests {
 
         {
             let mut cache = ScanCache::open(&path, &db);
-            assert_eq!(cache.quick_hash("/fake/a.exe", 100, 111), None, "从没记过，必须 miss");
+            assert_eq!(
+                cache.quick_hash("/fake/a.exe", 100, 111),
+                None,
+                "从没记过，必须 miss"
+            );
             cache.remember_path_hash("/fake/a.exe", 100, 111, "deadbeef");
             assert_eq!(
                 cache.quick_hash("/fake/a.exe", 100, 111),

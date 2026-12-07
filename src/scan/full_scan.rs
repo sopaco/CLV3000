@@ -217,23 +217,39 @@ mod real_linux {
         cancel: &CancelFlag,
         last_reported: &mut usize,
     ) -> bool {
-        let walker = WalkDir::new(root)
+        use std::os::unix::fs::MetadataExt;
+
+        // 根目录所在设备号。`same_file_system(true)` 让 walkdir 只下降同设备的
+        // 目录，跨设备目录（`/proc`、`/sys`、`/dev`、`/run`、其它磁盘、网络盘）
+        // 根本不会被压栈。剪枝时必须先确认目录确实与根同设备（即已被 walkdir
+        // 压栈），否则 `skip_current_dir()` 弹出的是父目录，会直接终止整棵遍历。
+        let root_dev = std::fs::metadata(root).map(|m| m.dev()).ok();
+
+        let mut walker = WalkDir::new(root)
             .follow_links(false)
             // 停在根目录所在的文件系统内：`/proc`、`/sys`、`/dev`、`/run` 以及
             // 网络挂载、其它本地磁盘挂载点都不会被下降进去（那些挂载点由
             // `local_drive_roots` 单独给出根，各自遍历一次，不重复也不遗漏）。
             .same_file_system(true)
-            .into_iter()
-            .filter_entry(|e| {
-                // 版本控制目录：海量松散对象且不含成品可执行文件，整棵剪掉。
-                if e.file_type().is_dir() && e.file_name() == std::ffi::OsStr::new(".git") {
-                    return false;
-                }
-                !is_excluded(e.path())
-            });
-        for entry in walker.filter_map(|e| e.ok()) {
+            .into_iter();
+        while let Some(entry) = walker.next() {
             if cancel.load(Ordering::SeqCst) {
                 return false;
+            }
+            let Ok(entry) = entry else {
+                continue;
+            };
+            if entry.file_type().is_dir() {
+                // 版本控制目录与排除表里的目录整棵剪掉。**必须**走
+                // `should_prune_dir` 的同设备判定——历史上的全盘扫描 0 文件
+                // 就是这里用 `filter_entry` 造成的：根目录 readdir 顺序是
+                // `/snap`、`/media`、`/dev`…，`/dev` 是别的文件系统、没被
+                // 压栈，`filter_entry` 对它的 `skip_current_dir()` 弹掉了根
+                // 目录，遍历立刻结束，一个文件都没收到。
+                if entry.depth() > 0 && should_prune_dir(&entry, root_dev) {
+                    walker.skip_current_dir();
+                }
+                continue;
             }
             if !entry.file_type().is_file() {
                 continue;
@@ -253,6 +269,20 @@ mod real_linux {
             report_walk_progress(tx, writer.count, last_reported);
         }
         true
+    }
+
+    /// 是否应整棵剪掉这个目录（`.git` 或排除表命中的目录）。
+    ///
+    /// 除了名字命中，还必须确认目录与根同设备——`same_file_system(true)` 下
+    /// walkdir 不会把跨设备目录压栈，此时调用 `skip_current_dir()` 会误弹父目录
+    /// 并提前终止遍历（见 `walk_root` 的注释）。同设备的判定与 walkdir 内部
+    /// 「是否压栈」的判定一致，因此这里返回 true 时弹栈弹的一定是它自己。
+    fn should_prune_dir(entry: &walkdir::DirEntry, root_dev: Option<u64>) -> bool {
+        if entry.file_name() != std::ffi::OsStr::new(".git") && !is_excluded(entry.path()) {
+            return false;
+        }
+        use std::os::unix::fs::MetadataExt;
+        root_dev.is_some_and(|dev| entry.metadata().map(|m| m.dev() == dev).unwrap_or(false))
     }
 
     /// 遍历所有本地根，返回 (临时文件路径, 条数)。
@@ -328,7 +358,7 @@ mod real_linux {
         false
     }
 
-    /// 不应纳入全盘扫描的子树，配合 `filter_entry` 整棵剪掉。
+    /// 不应纳入全盘扫描的子树，配合 `should_prune_dir` 整棵剪掉。
     /// `same_file_system(true)` 已经挡住了绝大多数伪文件系统，这里再显式列出
     /// 一遍是为了防御"伪文件系统恰好与根同设备"的极端情况，以及剪掉那些虽然
     /// 在根文件系统内、但只会拖慢收集且几乎不含用户可执行文件的目录。
@@ -400,5 +430,49 @@ mod real_linux {
             roots.push(PathBuf::from(mountpoint));
         }
         roots
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// 回归测试：全盘扫描「一转眼就完成、扫了 0 个文件」。
+        ///
+        /// 原因：`same_file_system(true)` 下 walkdir 不会把跨设备目录压栈；旧实现用
+        /// `filter_entry` 对这些目录调用 `skip_current_dir()`，弹出的是父目录，遍历
+        /// 提前结束。根目录 readdir 顺序是 `/snap`、`/media`、`/dev`…，`/dev` 是
+        /// devtmpfs，于是扫到它整个 walk 就停了，一个文件都收不到。
+        ///
+        /// `should_prune_dir` 必须用设备号把「跨设备、未被压栈」的目录排除在剪枝之外。
+        #[test]
+        fn should_not_prune_dir_on_other_device() {
+            use std::os::unix::fs::MetadataExt;
+
+            let dir =
+                std::env::temp_dir().join(format!("clv3000_prune_test_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("repo").join(".git")).unwrap();
+
+            let root_dev = std::fs::metadata(&dir).unwrap().dev();
+            let entries: Vec<_> = WalkDir::new(&dir)
+                .into_iter()
+                .filter_map(|e| e.ok())
+                .collect();
+            let git_entry = entries
+                .iter()
+                .find(|e| e.file_name() == std::ffi::OsStr::new(".git"))
+                .expect("应遍历到 .git 目录");
+
+            assert!(
+                should_prune_dir(git_entry, Some(root_dev)),
+                "同设备的 .git 目录应整棵剪枝"
+            );
+            assert!(
+                !should_prune_dir(git_entry, Some(root_dev.wrapping_add(1))),
+                "跨设备目录不会被 walkdir 压栈，绝不能对它调用 skip_current_dir"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

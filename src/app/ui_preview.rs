@@ -244,6 +244,17 @@ fn render_ui_preview() {
     let img = save(&mut harness, "10-virus-db");
     analysis::ascii_preview("10-virus-db", &img);
 
+    // 10b. 病毒库页 · apt 安装引导（确认步骤：命令预览 + 主/次操作）
+    with_app(&mut harness, |app| {
+        app.core.page = Page::VirusDb;
+        app.core.virus_db.open_install();
+    });
+    settle(&mut harness);
+    let img = save(&mut harness, "10b-virus-db-install");
+    analysis::ascii_preview("10b-virus-db-install", &img);
+    analysis::probe_modal_center(&img);
+    with_app(&mut harness, |app| app.core.virus_db.close_install());
+
     // 11. 设置页 · 隔离区/忽略列表（各造两条，看卡片样式）
     with_app(&mut harness, |app| {
         app.core.page = Page::Settings;
@@ -276,7 +287,6 @@ fn render_ui_preview() {
     with_app(&mut harness, |app| {
         app.core.settings.tab = SettingsTab::General;
         app.core.config.auto_scan_on_boot = true;
-        app.core.config.auto_scan_after_update = true;
         app.core.config.scheduled_scan = Some(crate::config::ScheduleConfig {
             days_mask: 0b0100_1010,
             hour: 9,

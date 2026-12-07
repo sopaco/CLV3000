@@ -1,6 +1,6 @@
-//! 自动扫描调度：开机快速扫描、按周内天定时扫描、病毒库更新后自动扫描。
+//! 自动扫描调度：开机快速扫描、按周内天定时扫描。
 //!
-//! 三种触发共用一套"到点了就发起一次扫描"的逻辑，区别只在**怎么判定到点**。
+//! 两种触发共用一套"到点了就发起一次扫描"的逻辑，区别只在**怎么判定到点**。
 //! 判定都发生在 `AppCore::poll_background`（每帧调用一次）里，内部有节流，
 //! 不会每帧去问系统时间。
 
@@ -22,7 +22,6 @@ const GRACE_MINUTES: i32 = 5;
 pub(crate) enum AutoScanKind {
     Boot,
     Scheduled,
-    AfterUpdate,
 }
 
 impl AutoScanKind {
@@ -30,7 +29,6 @@ impl AutoScanKind {
         match self {
             AutoScanKind::Boot => "Startup scan",
             AutoScanKind::Scheduled => "Scheduled scan",
-            AutoScanKind::AfterUpdate => "Scan after update",
         }
     }
 }

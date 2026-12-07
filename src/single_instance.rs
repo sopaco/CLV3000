@@ -14,6 +14,7 @@ use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const SOCK_NAME: &str = "clv3000.sock";
 /// Unix socket 上区分 `--show` 与 `--scan-path` 的魔数标记（不是合法路径）。
@@ -21,6 +22,9 @@ const SHOW_MARKER: &str = "__CLV3000_SHOW__";
 
 /// 绑定成功后的监听 socket，长期保活。
 static LISTENER: OnceLock<UnixListener> = OnceLock::new();
+/// 本进程是否拥有 `clv3000.sock`（`acquire()` 绑定成功）。正常退出时据此清理，
+/// 避免误删别的实例的 socket（开发调试的 `CLV3000_ALLOW_MULTIPLE_INSTANCES`）。
+static OWNS_SOCKET: AtomicBool = AtomicBool::new(false);
 
 fn sock_path() -> std::path::PathBuf {
     crate::paths::app_data_dir().join(SOCK_NAME)
@@ -40,6 +44,7 @@ pub fn acquire() -> bool {
     match UnixListener::bind(&sock) {
         Ok(listener) => {
             let _ = LISTENER.set(listener);
+            OWNS_SOCKET.store(true, Ordering::SeqCst);
             true
         }
         Err(_) => {
@@ -52,11 +57,23 @@ pub fn acquire() -> bool {
             match UnixListener::bind(&sock) {
                 Ok(listener) => {
                     let _ = LISTENER.set(listener);
+                    OWNS_SOCKET.store(true, Ordering::SeqCst);
                     true
                 }
                 Err(_) => false,
             }
         }
+    }
+}
+
+/// 主实例正常退出时删除 socket 文件。`main` 在 `run_native` 返回后调用。
+///
+/// 不删的话每次重开都要走一遍「bind 失败 → connect 探测 → 判定僵尸 → 删除重绑」；
+/// 功能上没错，但在慢速磁盘/网络家目录上这段探测会明显拖慢启动，而且残留文件
+/// 会让「到底还有没有实例在跑」这件事变得更难判断。
+pub fn cleanup() {
+    if OWNS_SOCKET.swap(false, Ordering::SeqCst) {
+        let _ = std::fs::remove_file(sock_path());
     }
 }
 

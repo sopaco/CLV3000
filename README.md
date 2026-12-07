@@ -97,10 +97,12 @@ cargo run --release
 Place the executable and the optional `clamav/` directory in the same folder, then run it from
 a terminal or your application menu.
 
-If the engine is missing, CLV3000 will not crash — the scan page reports "scan engine not found".
+If the engine is missing, CLV3000 will not crash — the Virus Database page shows an apt-based
+setup guide that can install `clamav` and `clamav-freshclam` with `pkexec` authorization.
 
-Signature databases are looked up in: the bundled `<exe>/clamav/database`, then `/var/lib/clamav`
-and `/usr/local/share/clamav`, then `~/.clamav`.
+Signature databases are looked up based on the engine in use: an apt-installed `clamscan` prefers
+`/var/lib/clamav`, while a bundled/manual engine prefers `<exe>/clamav/database`; both fall back to
+`/usr/local/share/clamav` and `~/.clamav`.
 
 ## Build from Source
 
@@ -120,6 +122,26 @@ cargo build --release
 ```
 
 Output: `target/release/clv3000`.
+
+### Build a Debian/Ubuntu `.deb`
+
+The packaging script builds the release binary and produces a self-contained package under `dist/`
+(the app itself; ClamAV is a `Recommends`, not bundled):
+
+```bash
+./packaging/build-deb.sh                # cargo build --release --locked, then dpkg-deb
+./packaging/build-deb.sh --no-build     # reuse target/release/clv3000
+./packaging/build-deb.sh -o /tmp/out    # custom output directory
+```
+
+Output: `dist/clv3000_<version>-1_<arch>.deb`. Install with:
+
+```bash
+sudo apt install ./dist/clv3000_<version>-1_<arch>.deb
+```
+
+Overridable environment variables include `DEB_ARCH`, `DEB_REVISION`, `DEB_MAINTAINER`,
+`DEB_HOMEPAGE`, `VERSION` and `CARGO_TARGET_DIR`.
 
 ## Command-line
 

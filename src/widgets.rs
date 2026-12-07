@@ -146,11 +146,7 @@ fn primary_button_named_inner(
         .add(egui::epaint::TextShape::new(text_pos, galley, text_color));
     let interact = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     interact.widget_info(|| {
-        egui::WidgetInfo::labeled(
-            egui::WidgetType::Button,
-            true,
-            accessible_label.to_owned(),
-        )
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, accessible_label.to_owned())
     });
     let fill = if interact.hovered() {
         colors::ACCENT_ACTION_HOVER
@@ -184,7 +180,9 @@ pub fn primary_button_body_width(ui: &Ui, label: &str) -> f32 {
 /// 量出 `action_button` **本体**占多宽（同 `primary_button_body_width`：
 /// 不含外侧 item_spacing）。
 pub fn action_button_width(ui: &Ui, label: &str) -> f32 {
-    ACTION_BTN_H_PAD * 2.0 + ACTION_BTN_ICON_SIZE + ACTION_BTN_ICON_GAP
+    ACTION_BTN_H_PAD * 2.0
+        + ACTION_BTN_ICON_SIZE
+        + ACTION_BTN_ICON_GAP
         + measure_text_width(ui, label, 14.0)
 }
 
@@ -235,13 +233,8 @@ pub fn toggle_chip(ui: &mut Ui, label: &str, accessible: &str, selected: bool) -
             colors::TEXT_SECONDARY,
         )
     };
-    let shape = egui::epaint::RectShape::new(
-        rect,
-        RADIUS,
-        fill,
-        stroke,
-        egui::epaint::StrokeKind::Inside,
-    );
+    let shape =
+        egui::epaint::RectShape::new(rect, RADIUS, fill, stroke, egui::epaint::StrokeKind::Inside);
     ui.painter().set(bg_idx, egui::Shape::Rect(shape));
     let text_pos = rect.center() - text_size / 2.0;
     ui.painter()
@@ -292,18 +285,15 @@ pub fn stat_card(
 
     // 卡皮先占位后回填，保证它排在文字**下面**（直接 add 形状会盖住文字）。
     let bg_idx = ui.painter().add(egui::Shape::Noop);
-    let (card_rect, response) =
-        ui.allocate_exact_size(Vec2::new(width, card_h), Sense::click());
+    let (card_rect, response) = ui.allocate_exact_size(Vec2::new(width, card_h), Sense::click());
     let painter = ui.painter();
 
     let x = card_rect.left() + PAD;
     let mut y = card_rect.top() + PAD;
 
     // 标签行：图标 + 标签文字（同一行，垂直居中对齐）
-    let icon_rect = egui::Rect::from_min_size(
-        egui::pos2(x, y + (row_h - ICON) / 2.0),
-        Vec2::splat(ICON),
-    );
+    let icon_rect =
+        egui::Rect::from_min_size(egui::pos2(x, y + (row_h - ICON) / 2.0), Vec2::splat(ICON));
     (icon)(painter, icon_rect, Stroke::new(1.4, colors::TEXT_SECONDARY));
     painter.text(
         egui::pos2(x + ICON + ICON_GAP, y + row_h / 2.0),
@@ -315,13 +305,9 @@ pub fn stat_card(
     y += row_h + ROW_GAP;
 
     // 主值：伪粗体（同 `bold_label` 的做法——同一段文字横向错开 0.6px 描两遍）
-    let galley = ui.ctx().fonts_mut(|f| {
-        f.layout_no_wrap(
-            value_text,
-            egui::FontId::proportional(16.0),
-            value_color,
-        )
-    });
+    let galley = ui
+        .ctx()
+        .fonts_mut(|f| f.layout_no_wrap(value_text, egui::FontId::proportional(16.0), value_color));
     painter.galley(egui::pos2(x, y), galley.clone(), value_color);
     painter.galley(egui::pos2(x + 0.6, y), galley, value_color);
     y += value_h + VALUE_GAP;
@@ -377,7 +363,11 @@ pub fn toggle_checkbox(ui: &mut Ui, checked: &mut bool, enabled: bool, label: &s
 
     let (rect, response) = ui.allocate_exact_size(
         Vec2::splat(BOX),
-        if enabled { Sense::click() } else { Sense::hover() },
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
     );
     let interact = if enabled {
         response.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -488,8 +478,7 @@ pub fn toggle_setting_row(
 /// 卡片内部的行间细分割线：跟卡片描边同色（`BORDER`），比 egui 默认
 /// `ui.separator()` 更淡，只在卡片内部区分"两组内容"。
 pub fn row_divider(ui: &mut Ui) {
-    let (rect, _) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
     ui.painter().hline(
         rect.x_range(),
         rect.center().y,
@@ -528,7 +517,11 @@ pub fn coverage_card(ui: &mut Ui, rows: &[CoverageRow]) {
                 ui.horizontal(|ui| {
                     let (icon_resp, painter) =
                         ui.allocate_painter(Vec2::splat(20.0), Sense::hover());
-                    (icon)(&painter, icon_resp.rect, Stroke::new(1.6, colors::ACCENT_BLUE));
+                    (icon)(
+                        &painter,
+                        icon_resp.rect,
+                        Stroke::new(1.6, colors::ACCENT_BLUE),
+                    );
                     ui.add_space(14.0);
                     ui.label(RichText::new(*text).color(colors::TEXT_PRIMARY));
                 });
@@ -1329,4 +1322,3 @@ mod tests {
         assert!(*harness.state(), "primary_button 点击应返回 true");
     }
 }
-

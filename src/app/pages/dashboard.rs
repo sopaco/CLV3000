@@ -239,28 +239,34 @@ fn hero_actions(ui: &mut egui::Ui, app: &mut App, spec: &HeroActions) {
         }
         return;
     }
-    let primary_icon: fn(&egui::Painter, egui::Rect, Stroke) = match primary_page {
-        Page::FullScan => icons::computer,
-        _ => |p, r, s| icons::bolt(p, r, s.color),
-    };
-    if primary_button_named_sized(ui, primary_label, &primary_accessible, primary_icon, col_w) {
-        start_from_dashboard(app, primary_page);
+    // 显示顺序固定（Quick 在上、Full 在下），主次形态独立决定：首次使用时
+    // Full Scan 仍是实底主操作，但排在描边的 Quick Scan 下面。
+    let mut buttons: [Option<(&str, Page, bool)>; 2] = [None, None];
+    if spec.secondary_on_top {
+        buttons[0] = spec.secondary.map(|(label, page)| (label, page, false));
+        buttons[1] = Some((primary_label, primary_page, true));
+    } else {
+        buttons[0] = Some((primary_label, primary_page, true));
+        buttons[1] = spec.secondary.map(|(label, page)| (label, page, false));
     }
-    if let Some((secondary_label, secondary_page)) = spec.secondary {
-        ui.add_space(12.0);
-        let secondary_accessible = format!("Start {secondary_label}");
-        let secondary_icon: fn(&egui::Painter, egui::Rect, Stroke) = match secondary_page {
+    let mut first = true;
+    for (label, page, is_primary) in buttons.into_iter().flatten() {
+        if !first {
+            ui.add_space(12.0);
+        }
+        first = false;
+        let accessible = format!("Start {label}");
+        let icon: fn(&egui::Painter, egui::Rect, Stroke) = match page {
             Page::FullScan => icons::computer,
             _ => |p, r, s| icons::bolt(p, r, s.color),
         };
-        if action_button_named_sized(
-            ui,
-            secondary_label,
-            &secondary_accessible,
-            secondary_icon,
-            col_w,
-        ) {
-            start_from_dashboard(app, secondary_page);
+        let clicked = if is_primary {
+            primary_button_named_sized(ui, label, &accessible, icon, col_w)
+        } else {
+            action_button_named_sized(ui, label, &accessible, icon, col_w)
+        };
+        if clicked {
+            start_from_dashboard(app, page);
         }
     }
 }
@@ -285,6 +291,9 @@ fn start_from_dashboard(app: &mut App, page: Page) {
 struct HeroActions {
     primary: (&'static str, Page),
     secondary: Option<(&'static str, Page)>,
+    /// 次操作是否排在主操作上面。按钮显示顺序恒为 Quick Scan 在上、Full Scan
+    /// 在下——首次使用以 Full Scan 为主操作时，就在上面先画描边的 Quick Scan。
+    secondary_on_top: bool,
     /// 扫描进行中时只有一个"View Progress"按钮，它是次要操作（描边），不是主操作。
     primary_is_secondary: bool,
 }
@@ -294,10 +303,12 @@ fn hero_actions_spec(running: bool, first_run: bool) -> HeroActions {
         return HeroActions {
             primary: ("View Progress", Page::QuickScan),
             secondary: None,
+            secondary_on_top: false,
             primary_is_secondary: true,
         };
     }
     // 首次使用：主行动是 Full Scan（先建立保护基线）；之后主行动回到 Quick Scan。
+    // 主次会随首次使用状态变化，但显示顺序固定：Quick 在上、Full 在下。
     let (primary, secondary) = if first_run {
         (
             ("Full Scan", Page::FullScan),
@@ -312,6 +323,7 @@ fn hero_actions_spec(running: bool, first_run: bool) -> HeroActions {
     HeroActions {
         primary,
         secondary: Some(secondary),
+        secondary_on_top: first_run,
         primary_is_secondary: false,
     }
 }
@@ -639,5 +651,52 @@ mod tests {
             full.width(),
             (quick.width() - full.width()).abs()
         );
+    }
+
+    /// 动作列按钮的垂直顺序必须恒定：Quick Scan 在上、Full Scan 在下。
+    ///
+    /// 2026-12 用户反馈首次使用（"Start with a full scan"）时 Full Scan 排在上面，
+    /// 扫描过一次后又变成 Quick Scan 排在上面，位置来回跳。主次（实底/描边）可以
+    /// 随首次使用状态变化，但显示顺序不能变。
+    #[test]
+    fn dashboard_quick_scan_is_always_above_full_scan() {
+        fn assert_order(first_run: bool) {
+            let mut harness = Harness::builder()
+                .with_size(egui::Vec2::new(900.0, 600.0))
+                .with_max_steps(10)
+                .build_ui_state(
+                    move |ui, app| {
+                        let app = app.get_or_insert_with(|| {
+                            let mut app = App::new(ui.ctx(), None);
+                            app.core.config = crate::config::AppConfig::default();
+                            if !first_run {
+                                app.core.config.last_quick_scan = Some(crate::config::ScanRecord {
+                                    time: Timestamp::now(),
+                                    threats_found: 0,
+                                    scanned_count: 1,
+                                });
+                            }
+                            app.core.virus_db.db_version = Some("ClamAV 1.4.4/28088".to_string());
+                            app
+                        });
+                        let ctx = ui.ctx().clone();
+                        dashboard_page(ui, &ctx, app);
+                    },
+                    None,
+                );
+            harness.run();
+
+            let quick = harness.get_by_label("Start Quick Scan").rect();
+            let full = harness.get_by_label("Start Full Scan").rect();
+            assert!(
+                quick.top() < full.top(),
+                "Quick Scan 必须在 Full Scan 之上（first_run={first_run}）：quick.top={:.1}, full.top={:.1}",
+                quick.top(),
+                full.top()
+            );
+        }
+
+        assert_order(true);
+        assert_order(false);
     }
 }

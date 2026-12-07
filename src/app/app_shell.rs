@@ -129,6 +129,10 @@ impl App {
         if scanning {
             ctx.request_repaint_after(Duration::from_millis(if visible { 250 } else { 500 }));
         }
+        // 安装进行中持续重绘，及时把 apt 的日志刷到弹窗里。
+        if self.core.virus_db.is_installing() {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
     }
 
     /// 帧绘制（纯绘制，不碰 eframe 类型），可在 egui_kittest 里驱动。

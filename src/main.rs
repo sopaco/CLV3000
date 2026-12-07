@@ -21,6 +21,7 @@ mod quarantine;
 mod scan;
 mod single_instance;
 mod sysmon;
+mod system_setup;
 mod theme;
 mod wakeup;
 mod widgets;
@@ -71,6 +72,11 @@ fn main() {
         native_options,
         Box::new(move |cc| Ok(Box::new(app::App::new(&cc.egui_ctx, scan_path_cli)))),
     );
+
+    // 正常退出时删掉单实例 socket：否则每次重新启动都要先「连接失败 → 判定为
+    // 僵尸 socket → 删除再绑定」，而且在慢速磁盘/网络家目录上这段探测会拖慢
+    // 启动。崩溃退出的残留仍由 `acquire()` 里的兜底逻辑处理。
+    single_instance::cleanup();
 }
 
 /// 配置无边框窗口：没有原生标题栏，标题栏由 egui 自绘（见 `app/chrome.rs`）。
@@ -83,6 +89,12 @@ fn build_viewport(window_icon: egui::IconData) -> egui::ViewportBuilder {
 
     egui::ViewportBuilder::default()
         .with_title("CLV3000")
+        // Wayland app_id / X11 WM_CLASS 必须与 `.desktop` 文件名（clv3000）一致，
+        // 桌面环境才会把运行中的窗口归到该启动图标下。默认会退化成 eframe 的
+        // app_name「CLV3000」（大写），GNOME 就认不出来：点启动图标会误以为应用
+        // 没在运行，再拉一个新进程（本进程单实例转发后立刻退出，看起来像"点了
+        // 没反应/进程不存在"），窗口也会多出一个独立的任务栏条目。
+        .with_app_id("clv3000")
         .with_inner_size([900.0, 600.0])
         .with_min_inner_size(MIN_INNER_SIZE)
         .with_icon(window_icon)

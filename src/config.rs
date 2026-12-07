@@ -103,9 +103,6 @@ pub struct AppConfig {
     /// 定时扫描计划（按周内天 + 固定时刻）。`None` = 不启用。
     #[serde(default)]
     pub scheduled_scan: Option<ScheduleConfig>,
-    /// 病毒库更新完成后自动跑一次扫描。
-    #[serde(default)]
-    pub auto_scan_after_update: bool,
 }
 
 fn default_true() -> bool {
@@ -123,11 +120,10 @@ impl Default for AppConfig {
             // 自动更新默认开：病毒库过期是安全风险，不该让用户自己记得点。
             auto_update_definitions: true,
             last_update_check: None,
-            // 三个自动扫描开关默认全关：开机就扫、定时扫都是"用户不在场时
+            // 自动扫描开关默认全关：开机就扫、定时扫都是"用户不在场时
             // 发生的事"，必须由用户明确开启。
             auto_scan_on_boot: false,
             scheduled_scan: None,
-            auto_scan_after_update: false,
         }
     }
 }

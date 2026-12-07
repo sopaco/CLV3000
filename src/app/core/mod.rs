@@ -8,7 +8,7 @@ mod virus_db;
 pub(crate) use auto_scan::{AutoScanKind, AutoScanState};
 pub(crate) use scan_state::{ScanPageState, ScanPhase};
 pub(crate) use settings_state::{SettingsState, SettingsTab};
-pub(crate) use virus_db::{UpdateOutcome, VirusDbState};
+pub(crate) use virus_db::{InstallPhase, UpdateOutcome, VirusDbState};
 
 use super::Page;
 use crate::config::{AppConfig, ScanRecord};
@@ -23,7 +23,7 @@ pub(crate) struct AppCore {
     pub(crate) full: ScanPageState,
     pub(crate) virus_db: VirusDbState,
     pub(crate) settings: SettingsState,
-    /// 自动扫描调度（开机 / 定时 / 更新后）。
+    /// 自动扫描调度（开机 / 定时）。
     pub(crate) auto_scan: AutoScanState,
 }
 
@@ -73,6 +73,10 @@ impl AppCore {
             }
             let _ = elapsed;
         }
+        // apt 安装引导：后台线程把 apt 输出逐行发回来，每帧排空。
+        if let Some(msg) = self.virus_db.poll_install(ctx) {
+            toasts.push(msg);
+        }
         if let Some(result) = self.virus_db.poll() {
             match result {
                 Ok(UpdateOutcome::Updated) => {
@@ -81,10 +85,6 @@ impl AppCore {
                     self.config.last_update_check = Some(Timestamp::now());
                     self.config.save();
                     toasts.push("Virus database updated".to_string());
-                    // 更新完病毒库顺手扫一遍：新装的定义正是最该用的时候。
-                    if self.config.auto_scan_after_update {
-                        self.start_auto_scan(AutoScanKind::AfterUpdate, &mut toasts);
-                    }
                 }
                 Ok(UpdateOutcome::AlreadyUpToDate) => {
                     self.virus_db.refresh_db_version(ctx.clone());
@@ -102,8 +102,8 @@ impl AppCore {
         toasts
     }
 
-    /// 发起一次自动扫描。定时计划按用户选的"闪电 / 全盘"走，其余两种固定
-    /// 闪电扫描（开机与更新后都是"快速确认一下"，不该占住机器几十分钟）。
+    /// 发起一次自动扫描。定时计划按用户选的"闪电 / 全盘"走，开机扫描固定
+    /// 闪电扫描（开机只是"快速确认一下"，不该占住机器几十分钟）。
     fn start_auto_scan(&mut self, kind: AutoScanKind, toasts: &mut Vec<String>) {
         if self.any_scan_running() {
             return;

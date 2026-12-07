@@ -29,8 +29,13 @@ impl App {
         }
 
         if got_request {
-            // `Focus` 在 X11 上有效；Wayland 下合成器可能忽略它（协议限制），
-            // 此时至少保证窗口不是最小化/隐藏状态。
+            // 先把窗口从最小化/隐藏状态拉回来，再请求焦点。
+            //
+            // 只发 `Focus` 不够：Wayland 下合成器可能忽略焦点请求（协议限制），
+            // 而且窗口若被最小化，`Focus` 也不会把它恢复——第二次启动就表现为
+            // 「新进程转发完立刻退出，但老窗口仍然不出现」。
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(ViewportCommand::Focus);
             ctx.request_repaint();
         }

@@ -54,7 +54,11 @@ fn shield_outline(rect: Rect, segments_per_curve: usize) -> Vec<Pos2> {
     for &((cu, cv), (eu, ev)) in &CURVES {
         let ctrl = map(rect, cu, cv);
         let end = map(rect, eu, ev);
-        pts.extend(quad_bezier(cur, ctrl, end, segments_per_curve).into_iter().skip(1));
+        pts.extend(
+            quad_bezier(cur, ctrl, end, segments_per_curve)
+                .into_iter()
+                .skip(1),
+        );
         cur = end;
     }
     pts
