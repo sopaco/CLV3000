@@ -20,8 +20,8 @@
 
 > This branch is **Linux-only**. Windows/macOS platform code, the system tray, the Windows
 > code-signature pre-filter and the Windows/macOS autostart backends have been removed. The
-> Linux implementation (X11/Wayland window, `/proc` quick scan, ELF full scan, XDG autostart,
-> Unix-socket single instance) is the only supported target.
+> Linux implementation (X11/Wayland window, `/proc` quick scan, full scan over risky file types,
+> XDG autostart, Unix-socket single instance) is the only supported target.
 
 CLV3000 is a fast virus scanning tool for Linux, built as a standalone emergency scanner. It
 provides on-demand scans powered by ClamAV with a clean native GUI and a full range of
@@ -44,13 +44,19 @@ post-scan actions.
 - **Quick Scan** — Enumerates running processes via `/proc`, collects each process's main
   executable (`/proc/<pid>/exe`) and loaded shared libraries (`/proc/<pid>/maps`), deduplicates
   them, then scans them via ClamAV.
-- **Full Scan** — Walks local block-device mounts and scans ELF executables and shared libraries
-  (`ET_EXEC` / `ET_DYN`). Virtual filesystems, network mounts, container layers and caches are
-  pruned.
+- **Full Scan** — Walks local block-device mounts and scans every file type that can carry or
+  execute malware on Linux: ELF executables, shared libraries and kernel modules; shell/Python/
+  JS/PHP scripts (extension or `#!` header, no exec bit required); `.desktop` entries and systemd
+  units; archives and packages (zip/tar/deb/rpm/jar…); and macro-capable documents
+  (pdf/doc/xls/xlsm/odt…). Deep mode drops the type filter and scans every regular file.
+  Virtual filesystems, network mounts, container layers and caches are pruned.
 - **Single-file / folder scan** — Use your file manager's "Open With" (passing `--scan-path`) or
   run `clv3000 --scan-path <path>`. Requests are forwarded to an already running instance.
 - **Threat management** — Detected threats can be **ignored** (recorded so future scans skip
   that alert) or **quarantined** (moved to a secure isolated directory with restore support).
+  For scans you start yourself (quick, full, or a custom file/folder), Settings → General
+  controls what happens automatically: **quarantine** (default), **delete**, or **report only**.
+  Scheduled and boot scans never touch files on their own.
 - **Virus Database Management** — View the signature database status and manually trigger
   `freshclam` to update. Settings offers three database profiles: **daily.cvd only** (default —
   fastest to load, lowest memory), **main.cvd + daily.cvd** (comprehensive, ~3.6M signatures,
@@ -66,7 +72,13 @@ post-scan actions.
 - **Real-time protection** — ClamAV on-access scanning via `clamonacc` (fanotify). Enabled by
   default and scoped to the places malware actually lands instead of the whole filesystem:
   `~/Downloads`, `~/Desktop`, `~/Documents`, `~/Applications`, `~/bin`, `~/.local/bin`, plus
-  removable drives mounted under `/media` or `/run/media`. Extra folders can be added in Settings;
+  removable drives mounted under `/media` or `/run/media`. Detection **blocks** the access that
+  triggered it (`OnAccessPrevention yes`, the process gets `EACCES`), and CLV3000 then moves the
+  file into quarantine so "denied once" becomes "removed from where it was". Files up to 100 MB
+  are scanned; to make that real the installer raises the system `clamd.conf` limits
+  (`MaxFileSize`, `MaxScanSize`, `StreamMaxLength`…) to 100 MB and restarts `clamav-daemon` —
+  only when the current value is lower, and always with a `.clv3000.bak` backup. Extra folders can
+  be added in Settings;
   folders on the ignore list are never scanned, even when they sit inside a watched one. Plugging
   in a drive after protection started needs one restart (fanotify marks do not follow new mounts).
   The app checks the mount table when the window regains focus and whenever Settings → Real-time is
@@ -74,8 +86,12 @@ post-scan actions.
   Requires the `clamav-daemon` package. On systemd systems CLV3000 installs a
   `clv3000-clamonacc.service` unit (root-owned config under `/etc/clv3000`, log under
   `/var/log/clv3000`) after one polkit authorization. The service starts at boot, keeps running
-  when CLV3000 is closed, and is restarted by systemd if it crashes. Without systemd the app falls
-  back to launching `clamonacc` with `pkexec` for the current session.
+  when CLV3000 is closed, and is restarted by systemd if it crashes. On glibc 2.44+ the unit also
+  preloads a small root-owned compatibility shim (`/usr/lib/clv3000/libclv3000-ftsfix.so`,
+  built from `src/ftsfix.c`): a `fts_children()` behaviour change in glibc otherwise makes
+  clamonacc silently watch only the top-level folder and abort startup when an ignore folder sits
+  inside a watched one. Without systemd the app falls back to launching `clamonacc` with `pkexec`
+  for the current session.
 - **Background scanner** — When `clamd`/`clamdscan` are installed, quick/full scans run through
   a private, per-user `clamd` instance so the signature database is loaded once instead of on
   every scan. Deep scans still use standalone `clamscan` (they need per-run parser flags).

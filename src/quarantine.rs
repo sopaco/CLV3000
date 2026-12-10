@@ -41,6 +41,16 @@ pub fn quarantine_file(original: &Path, virus_name: &str) -> Result<QuarantineEn
     })
 }
 
+/// 永久删除一个检出文件（设置里的处置方式为 `Delete`）。
+///
+/// 与隔离不同，这里不保留副本、不写隔离记录——不可恢复。失败是正常业务
+/// 结果（文件正在执行、权限不足、已被用户删掉），调用方应如实报给用户，
+/// 而不是假装处理成功。
+pub fn delete_file(original: &Path) -> Result<(), String> {
+    std::fs::remove_file(original)
+        .map_err(|e| format!("Failed to delete {}: {e}", original.display()))
+}
+
 /// 把隔离区里的文件挪回原路径。原目录必须还存在、原路径上不能已经有文件
 /// （拒绝覆盖，不猜用户想不想覆盖）——都只是普通失败，返回 `Err` 由调用者弹 toast，
 /// 隔离记录/文件本身在失败时保持不变，用户可以再试一次。

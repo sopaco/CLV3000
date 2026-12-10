@@ -453,6 +453,12 @@ pub fn realtime_system_exclude_list() -> PathBuf {
     PathBuf::from("/etc/clv3000/exclude.txt")
 }
 
+/// clamonacc 的 fts 兼容垫片（见 `src/ftsfix.c`）。必须放在 root 拥有、
+/// 用户只读的目录：它以 root 身份被 `LD_PRELOAD` 进 clamonacc。
+pub fn realtime_system_ftsfix() -> PathBuf {
+    PathBuf::from("/usr/lib/clv3000/libclv3000-ftsfix.so")
+}
+
 /// systemd 服务写日志的位置。不能放用户家目录：root 写用户可替换的路径会
 /// 被 symlink 攻击利用（例如把日志换成 `/etc/shadow`）。
 pub fn realtime_system_log() -> PathBuf {
@@ -486,6 +492,15 @@ pub fn system_clamd_socket() -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// 系统 clamd 的配置文件：与 [`system_clamd_socket`] 用同一组候选路径，
+/// 保证"读出来改上限"和"连哪个 socket"指的是同一个安装。
+pub fn system_clamd_conf() -> Option<PathBuf> {
+    ["/etc/clamav/clamd.conf", "/etc/clamd.conf"]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file())
 }
 
 /// 从 clamd.conf 里解析 `LocalSocket`（跳过注释行）。

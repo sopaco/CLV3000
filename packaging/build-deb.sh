@@ -228,6 +228,8 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
         rm -f /etc/systemd/system/clv3000-clamonacc.service
         systemctl daemon-reload >/dev/null 2>&1 || true
     fi
+    # 服务进程通过 LD_PRELOAD 加载这个垫片；unit 没了它也不会再被使用。
+    rm -f /usr/lib/clv3000/libclv3000-ftsfix.so
     if command -v update-desktop-database >/dev/null 2>&1; then
         update-desktop-database -q /usr/share/applications || true
     fi

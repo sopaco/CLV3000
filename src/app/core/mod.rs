@@ -11,7 +11,7 @@ pub(crate) use settings_state::{PathListTarget, PendingPick, SettingsState, Sett
 pub(crate) use virus_db::{InstallEvent, InstallPhase, UpdateOutcome, VirusDbState};
 
 use super::Page;
-use crate::config::{AppConfig, MAX_RECORDED_THREATS, ScanRecord, ThreatSnapshot};
+use crate::config::{AppConfig, MAX_RECORDED_THREATS, ScanAction, ScanRecord, ThreatSnapshot};
 use crate::localtime::Timestamp;
 use crate::scan::ScanKind;
 use eframe::egui;
@@ -27,6 +27,9 @@ pub(crate) struct AppCore {
     pub(crate) auto_scan: AutoScanState,
     /// 实时监控（clamonacc）管理器：按配置启停、收集检出。
     pub(crate) realtime: crate::realtime::RealtimeManager,
+    /// 实时检出去重表：`path|virus` → 上次处理时刻。同一次文件访问会被
+    /// clamonacc 记录多行，逐行告警/隔离会重复操作同一路径。
+    realtime_seen: std::collections::HashMap<String, std::time::Instant>,
     /// 历史页面当前展开的记录索引。
     pub(crate) history_expanded: Option<usize>,
 }
@@ -73,6 +76,7 @@ impl AppCore {
             settings: SettingsState::new(),
             auto_scan: AutoScanState::new(),
             realtime: crate::realtime::RealtimeManager::new(),
+            realtime_seen: std::collections::HashMap::new(),
             history_expanded: None,
         }
     }
@@ -94,6 +98,8 @@ impl AppCore {
         }
         if let Some((scanned, elapsed, cancelled)) = self.quick.poll(&self.config) {
             if !cancelled {
+                // 先记下"发现了多少"：自动处置会清空 threats，通知不能因此谎报 0。
+                let found = self.quick.threats.len();
                 let record = self.make_scan_record(
                     ScanKind::Quick,
                     scanned,
@@ -113,25 +119,24 @@ impl AppCore {
                 }
                 self.config.record_scan(record);
                 self.config.save();
+                // 历史已经记下"发现了什么"，再按设置处置；结果页展示剩余项。
+                self.apply_scan_action(ScanKind::Quick, &mut toasts);
                 // 自动扫描在后台跑完时发桌面通知（手动扫描也有结果，但不打扰）。
                 if self.quick.trigger != crate::scan::ScanTrigger::Manual {
                     let msg = scan_result_message(
                         "Quick scan",
-                        self.quick.threats.len(),
+                        found,
                         self.quick.incomplete_count,
                         self.quick.skipped_count,
                     );
-                    crate::notify::send(
-                        "CLV3000 scan finished",
-                        &msg,
-                        !self.quick.threats.is_empty(),
-                    );
+                    crate::notify::send("CLV3000 scan finished", &msg, found > 0);
                     toasts.push(msg);
                 }
             }
         }
         if let Some((scanned, elapsed, cancelled)) = self.full.poll(&self.config) {
             if !cancelled {
+                let found = self.full.threats.len();
                 let record = self.make_scan_record(
                     ScanKind::Full,
                     scanned,
@@ -151,18 +156,15 @@ impl AppCore {
                 }
                 self.config.record_scan(record);
                 self.config.save();
+                self.apply_scan_action(ScanKind::Full, &mut toasts);
                 if self.full.trigger != crate::scan::ScanTrigger::Manual {
                     let msg = scan_result_message(
                         "Full scan",
-                        self.full.threats.len(),
+                        found,
                         self.full.incomplete_count,
                         self.full.skipped_count,
                     );
-                    crate::notify::send(
-                        "CLV3000 scan finished",
-                        &msg,
-                        !self.full.threats.is_empty(),
-                    );
+                    crate::notify::send("CLV3000 scan finished", &msg, found > 0);
                     toasts.push(msg);
                 }
             }
@@ -208,16 +210,51 @@ impl AppCore {
         if let Some(kind) = self.auto_scan.poll(&self.config) {
             self.start_auto_scan(kind, &mut toasts);
         }
-        // 实时监控：配置变化时启停；把检出转成桌面通知 + Toast。
+        // 实时监控：配置变化时启停；检出后立即隔离，再转成桌面通知 + Toast。
+        //
+        // `clamonacc` 已用 `OnAccessPrevention yes` 拒绝了触发扫描的那次 `open()`，
+        // 但文件本身还在原地——把它移进隔离区才算处置完成：否则文件可以换个路径
+        // 继续被访问，用户也会在通知消失后忘了它。隔离失败（文件已被删、权限不足、
+        // 只读挂载）不回滚阻断状态，只把"已阻断、未能隔离"如实说出来。
         self.realtime.sync(&self.config.realtime);
         for hit in self.realtime.poll() {
-            let msg = format!(
-                "Real-time alert: {} — {}",
-                hit.virus,
-                shorten_path(&hit.path)
-            );
-            crate::notify::send("CLV3000 blocked a threat", &msg, true);
-            toasts.push(msg);
+            let key = format!("{}\u{0}{}", hit.path, hit.virus);
+            if crate::realtime::is_duplicate_detection(
+                &mut self.realtime_seen,
+                &key,
+                std::time::Instant::now(),
+            ) {
+                continue;
+            }
+            // 用户明确忽略过的（路径 + 病毒名）不要再弹一次：实时日志会在每次
+            // 应用启动时补读，忽略项否则会变成"每次开机都报"的噪声。落在排除
+            // 目录里的检出同理：那是用户划走的范围，不能告警也不能隔离。
+            if self.config.suppresses_detection(&hit.path, &hit.virus) {
+                self.realtime.forget(&hit);
+                continue;
+            }
+            // 已隔离/已删除的文件会留下历史日志行（尤其启动时补读旧日志）：
+            // 路径不存在就没有可处置对象，重复弹"隔离失败"只会制造噪声。
+            if std::fs::symlink_metadata(&hit.path).is_err() {
+                continue;
+            }
+            let shown = shorten_path(&hit.path);
+            match crate::quarantine::quarantine_file(std::path::Path::new(&hit.path), &hit.virus) {
+                Ok(entry) => {
+                    self.config.add_quarantined(entry);
+                    let msg = format!("Blocked and quarantined: {shown} — {}", hit.virus);
+                    crate::notify::send("CLV3000 blocked a threat", &msg, true);
+                    toasts.push(msg);
+                }
+                Err(err) => {
+                    let msg = format!(
+                        "Blocked but could not quarantine: {shown} — {} ({err})",
+                        hit.virus
+                    );
+                    crate::notify::send("CLV3000 blocked a threat", &msg, true);
+                    toasts.push(msg);
+                }
+            }
         }
         // 授权被拒绝（用户取消 polkit 密码框）：把 authorized 退回 false，
         // 否则下次开应用又会静默弹一次密码框。其它失败（clamd 还没起来、
@@ -304,6 +341,67 @@ impl AppCore {
         }
     }
 
+    /// 手动扫描结束后按设置自动处置检出。
+    ///
+    /// 只处理用户主动发起的扫描（见 [`ScanAction::applies_to`]）；开机/定时
+    /// 扫描与隔离后的复验扫描保持"只报告"。失败项（正在运行的程序无法删除、
+    /// 只读挂载、权限不足等）留在 `threats` 里，用户仍可在弹窗中手动处理。
+    fn apply_scan_action(&mut self, kind: ScanKind, toasts: &mut Vec<String>) {
+        let action = self.config.scan_options.threat_action;
+        let mut entries = Vec::new();
+        let mut handled = 0usize;
+        let mut failed = Vec::new();
+        {
+            let state = if kind == ScanKind::Quick {
+                &mut self.quick
+            } else {
+                &mut self.full
+            };
+            if !action.applies_to(state.trigger) || state.threats.is_empty() {
+                return;
+            }
+            for threat in std::mem::take(&mut state.threats) {
+                let result = match action {
+                    ScanAction::Quarantine => {
+                        crate::quarantine::quarantine_file(&threat.path, &threat.virus_name)
+                            .map(|entry| entries.push(entry))
+                    }
+                    ScanAction::Delete => crate::quarantine::delete_file(&threat.path),
+                    // `applies_to` 已排除 Report。
+                    ScanAction::Report => Ok(()),
+                };
+                match result {
+                    Ok(()) => handled += 1,
+                    Err(_) => failed.push(threat),
+                }
+            }
+            state.threats = failed;
+            state.auto_handled += handled;
+            state.auto_action = Some(action);
+        }
+        let failed_count = self.state_for(kind).threats.len();
+        if !entries.is_empty() {
+            self.config.quarantined.extend(entries);
+            self.config.save();
+        }
+        if handled == 0 && failed_count == 0 {
+            return;
+        }
+        let plural = if handled == 1 { "" } else { "s" };
+        let verb = match action {
+            ScanAction::Quarantine => "Quarantined",
+            ScanAction::Delete => "Deleted",
+            ScanAction::Report => "Reported",
+        };
+        let mut msg = format!("{verb} {handled} threat{plural}");
+        if failed_count > 0 {
+            msg.push_str(&format!(
+                "; {failed_count} could not be handled — review them in the list"
+            ));
+        }
+        toasts.push(msg);
+    }
+
     /// 发起一次自动扫描。定时计划按用户选的"闪电 / 全盘"走，开机扫描固定
     /// 闪电扫描（开机只是"快速确认一下"，不该占住机器几十分钟）。
     fn start_auto_scan(&mut self, kind: AutoScanKind, toasts: &mut Vec<String>) {
@@ -328,5 +426,72 @@ impl AppCore {
             self.quick.start_with_options(&self.config, trigger);
         }
         toasts.push(format!("{} started", kind.label()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scan::ScanTrigger;
+
+    /// 构造一个不读真实配置的 AppCore（`AppCore::new()` 会 `AppConfig::load()`
+    /// 并可能在处置时 `save()`，测试必须绕开）。
+    fn core_for_test() -> AppCore {
+        AppCore {
+            page: Page::Dashboard,
+            config: AppConfig::default(),
+            quick: ScanPageState::new(ScanKind::Quick),
+            full: ScanPageState::new(ScanKind::Full),
+            virus_db: VirusDbState::new(),
+            settings: SettingsState::new(),
+            auto_scan: AutoScanState::new(),
+            realtime: crate::realtime::RealtimeManager::new(),
+            realtime_seen: std::collections::HashMap::new(),
+            history_expanded: None,
+        }
+    }
+
+    fn threat(path: &str) -> crate::scan::Threat {
+        crate::scan::Threat {
+            path: std::path::PathBuf::from(path),
+            virus_name: "Eicar-Test-Signature".to_string(),
+        }
+    }
+
+    /// 处置失败（删除不存在的文件 / 正在运行的程序）必须把威胁留在列表里，
+    /// 由用户决定下一步——不能"处理失败还从列表消失"。
+    #[test]
+    fn failed_auto_action_keeps_threat_listed() {
+        let mut core = core_for_test();
+        core.config.scan_options.threat_action = ScanAction::Delete;
+        core.quick.trigger = ScanTrigger::Manual;
+        core.quick.threats = vec![threat("/clv3000-no-such-file-7f3a")];
+
+        let mut toasts = Vec::new();
+        core.apply_scan_action(ScanKind::Quick, &mut toasts);
+
+        assert_eq!(core.quick.threats.len(), 1, "删不掉的文件必须留在列表里");
+        assert_eq!(core.quick.auto_handled, 0);
+        assert_eq!(core.quick.auto_action, Some(ScanAction::Delete));
+        assert!(
+            toasts.iter().any(|t| t.contains("could not be handled")),
+            "必须提示有多少条没处置成功: {toasts:?}"
+        );
+    }
+
+    /// 定时/开机扫描不自动动文件：即使设置了删除，也必须原样留在列表里。
+    #[test]
+    fn scheduled_scan_never_auto_handles() {
+        let mut core = core_for_test();
+        core.config.scan_options.threat_action = ScanAction::Delete;
+        core.full.trigger = ScanTrigger::Scheduled;
+        core.full.threats = vec![threat("/clv3000-no-such-file-7f3a")];
+
+        let mut toasts = Vec::new();
+        core.apply_scan_action(ScanKind::Full, &mut toasts);
+
+        assert_eq!(core.full.threats.len(), 1);
+        assert_eq!(core.full.auto_handled, 0);
+        assert!(toasts.is_empty(), "未处置就不该弹处置提示");
     }
 }

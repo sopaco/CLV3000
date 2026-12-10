@@ -1,17 +1,19 @@
-//! 全盘扫描：枚举本地固定磁盘，按可执行文件类型过滤后交给 clamscan。
+//! 全盘扫描：枚举本地固定磁盘，按"有风险的文件类型"过滤后交给 clamscan。
 //!
 //! 流程：先遍历磁盘收集所有待扫文件路径（walk），再把完整列表交给 engine.rs
 //! 一次性扫描。不使用 stdin 流式喂路径——ClamAV 1.5.x 的 `--file-list=-` 不支持
 //! stdin，必须写入临时文件，所以只能先收集完整列表。
 //!
-//! walk 不在内存里攢这份列表：磁盘遍历可能耗时数分钟、匹配到几万甚至更多可执行
-//! 文件，`WalkListWriter` 边发现边追加写本地临时文件，walk 期间内存只留一个计数器。
+//! walk 不在内存里攢这份列表：磁盘遍历可能耗时数分钟、匹配到几万甚至更多文件，
+//! `WalkListWriter` 边发现边追加写本地临时文件，walk 期间内存只留一个计数器。
 //! `engine::run` 拿到的是 `PathSource::File{path, count}`，在 walk 结束、遍历本身
 //! 的耗时已经付出之后才一次性读回内存（见 `engine.rs` 的 `load_path_source`），
 //! 供预筛阶段按块分给多个 worker 线程。
 //!
 //! 平台实现（Linux）：启动盘固定为 `/`，可移动盘从 `/proc/self/mounts` 里识别；
-//! 按 **ELF 魔数**识别可执行文件/共享库。网络挂载与内核虚拟文件系统在遍历时剪掉。
+//! 按 [`super::is_risky_file`] 收集——可执行文件/共享库/内核模块、脚本、
+//! `.desktop` 与 systemd 单元、压缩包与带宏文档。网络挂载与内核虚拟文件系统在
+//! 遍历时剪掉。深度模式不做任何类型过滤，收目录下所有常规文件。
 
 use super::engine;
 use super::{CancelFlag, PathSource, ScanEvent};
@@ -178,8 +180,8 @@ pub fn run_paths(
 }
 
 /// 用户显式选中的目标（文件管理器「打开方式」/ `--scan-path` / 应用内自定义）：
-/// 不按 ELF 过滤，收目录下所有常规文件，让脚本 / 文档 / 压缩包载荷也能被 deep
-/// mode 的 clamscan 检出。阻塞执行，调用者需要自己 spawn 一个线程来跑它。
+/// 不做类型过滤，收目录下所有常规文件——用户点名扫这个目录，脚本 / 文档 /
+/// 压缩包载荷都要看。阻塞执行，调用者需要自己 spawn 一个线程来跑它。
 pub fn run_custom_target(
     tx: Sender<ScanEvent>,
     cancel: CancelFlag,
@@ -242,8 +244,9 @@ pub fn run_custom_target(
     engine::run(source, tx, cancel, deep_mode, use_daemon, profile);
 }
 
-/// Linux：根 `/` + 本地块设备挂载点；按 **ELF 魔数 + `e_type`** 识别可执行文件 /
-/// 共享库。遍历时用 `same_file_system(true)` 保证不跨文件系统——这一条同时解决了
+/// Linux：根 `/` + 本地块设备挂载点；按 `scan::is_risky_file` 收集有风险的文件
+/// （可执行/共享库/内核模块、脚本、桌面项与 systemd 单元、压缩包、带宏文档）。
+/// 遍历时用 `same_file_system(true)` 保证不跨文件系统——这一条同时解决了
 /// 两个大问题：不会走进 `/proc`、`/sys`、`/dev` 这类伪文件系统，也不会因为用户挂了
 /// NFS/CIFS 网络盘而把整个 walk 卡死在网络 I/O 上。
 mod real_linux {
@@ -254,19 +257,7 @@ mod real_linux {
     use std::sync::mpsc::Sender;
     use walkdir::WalkDir;
 
-    /// 廉价正过滤：只有这些文件才值得付出一次 `open()`+`read()` 去嗅探 ELF 头。
-    ///
-    /// - 无扩展名（`bash`、`ls`、`/usr/lib/.../cc1` 等最常见的可执行文件形态）
-    /// - `.so` / `.so.1` / `.so.1.2.3`：共享库；版本号让"扩展名"变成 `1`、`3`，
-    ///   所以按「点分段里出现 `so`」判断，而不是只看 `extension()`
-    /// - `.elf` / `.node` / `.ko`（内核模块）/ `.AppImage` / `.bin`
-    ///
-    /// 另外带 `+x` 位的也都算候选：`python3.13`、`gcc-13` 这类带点的可执行文件名
-    /// 用扩展名判断不出来。它们多数是 ELF，少数是脚本（文件头 `#!`），后者会在
-    /// `is_collectable_elf` 处被魔数判定直接否掉，只多付一次 20 字节的读取。
-    const ELF_LIKELY_EXTENSIONS: &[&str] = &["elf", "node", "ko", "bin", "appimage"];
-
-    /// 遍历单个根目录，把匹配的 ELF 可执行文件边发现边写进 `writer`。返回
+    /// 遍历单个根目录，把匹配的待扫文件边发现边写进 `writer`。返回
     /// `false` 表示中途被取消。
     fn walk_root(
         root: &Path,
@@ -316,14 +307,11 @@ mod real_linux {
             }
             let path = entry.path();
             if !collect_all {
-                if !is_elf_candidate(&entry) {
-                    continue;
-                }
-                // 空文件不可能是合法 ELF，跳过 `open`。
+                // 空文件不可能藏东西，跳过 `open()`。
                 if entry.metadata().map(|m| m.len()).unwrap_or(1) == 0 {
                     continue;
                 }
-                if !super::super::is_collectable_elf(path) {
+                if !super::super::is_risky_file(path) {
                     continue;
                 }
             }
@@ -392,7 +380,7 @@ mod real_linux {
 
     /// 用户显式选中的单个文件夹（文件管理器「打开方式」/`--scan-path`/应用内
     /// 自定义目标）：只遍历这一个根目录，不枚举挂载点；收集**所有**常规文件
-    /// （不按 ELF 过滤——用户点名扫这个目录，脚本/文档/压缩包也要看）。
+    /// （不做类型过滤——用户点名扫这个目录，脚本/文档/压缩包都要看）。
     pub fn walk_single(
         tx: &Sender<ScanEvent>,
         cancel: &CancelFlag,
@@ -415,43 +403,6 @@ mod real_linux {
         );
         report_walk_progress(tx, writer.count, &mut last_reported);
         writer.finish()
-    }
-
-    /// 是否值得为这个文件付出一次 `open()` 读文件头。
-    fn is_elf_candidate(entry: &walkdir::DirEntry) -> bool {
-        let path = entry.path();
-        if path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| {
-                ELF_LIKELY_EXTENSIONS
-                    .iter()
-                    .any(|ok| ok.eq_ignore_ascii_case(e))
-            })
-            .unwrap_or(false)
-        {
-            return true;
-        }
-        // `.so` 及其带版本号的变体：`libfoo.so`、`libfoo.so.1`、`libfoo.so.1.2.3`
-        let is_shared_object = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|name| name.split('.').any(|seg| seg == "so"))
-            .unwrap_or(false);
-        if is_shared_object {
-            return true;
-        }
-        // 无扩展名，或者带可执行位（`python3.13` 这类）。
-        if path.extension().is_none() {
-            return true;
-        }
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = entry.metadata() {
-            if meta.permissions().mode() & 0o111 != 0 {
-                return true;
-            }
-        }
-        false
     }
 
     /// 不应纳入全盘扫描的子树，配合 `should_prune_dir` 整棵剪掉。

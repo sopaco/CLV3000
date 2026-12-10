@@ -35,6 +35,11 @@ pub(crate) struct ScanPageState {
     cancel: Option<CancelFlag>,
     rx: Option<Receiver<ScanEvent>>,
     pub(crate) threats: Vec<Threat>,
+    /// 本次扫描中被自动处置（隔离/删除）移出 `threats` 的数量。结果页据此
+    /// 如实显示"已处置"，而不是因为列表清空就谎报"未发现威胁"。
+    pub(crate) auto_handled: usize,
+    /// 自动处置方式（措辞用：quarantined / deleted）。
+    pub(crate) auto_action: Option<crate::config::ScanAction>,
     pub(crate) last_error: Option<String>,
     pub(crate) started_at: Option<Instant>,
     pub(crate) content_height: f32,
@@ -211,6 +216,8 @@ impl ScanPageState {
             cancel: None,
             rx: None,
             threats: Vec::new(),
+            auto_handled: 0,
+            auto_action: None,
             last_error: None,
             started_at: None,
             content_height: 0.0,
@@ -367,6 +374,8 @@ impl ScanPageState {
 
     fn reset_for_start(&mut self) {
         self.threats.clear();
+        self.auto_handled = 0;
+        self.auto_action = None;
         self.threats_modal_open = false;
         self.last_error = None;
         self.incomplete_count = 0;

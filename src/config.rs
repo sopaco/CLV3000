@@ -289,9 +289,74 @@ impl DatabaseProfile {
     }
 }
 
+/// 手动扫描发现威胁后的自动处置方式。
+///
+/// 只作用于**用户主动发起**的扫描（Quick / Full 的 Start、文件管理器「打开
+/// 方式」、应用内自定义目标）。开机/定时扫描在后台跑，自动删文件太激进；
+/// 隔离后的复验扫描只负责确认结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanAction {
+    /// 默认：移进隔离区，可在设置页还原。
+    #[default]
+    Quarantine,
+    /// 直接删除文件（不可恢复，仅用于用户明确要求的场景）。
+    Delete,
+    /// 只报告，不碰文件（旧行为）。
+    Report,
+}
+
+impl ScanAction {
+    /// 设置页按这个顺序渲染选项（默认项在最前）。
+    pub const ALL: [Self; 3] = [Self::Quarantine, Self::Delete, Self::Report];
+
+    pub fn chip_label(self) -> &'static str {
+        match self {
+            Self::Quarantine => "Quarantine",
+            Self::Delete => "Delete",
+            Self::Report => "Report only",
+        }
+    }
+
+    /// 无障碍名（kittest / 屏幕阅读器）。
+    pub fn accessible_label(self) -> &'static str {
+        match self {
+            Self::Quarantine => "Quarantine detected files",
+            Self::Delete => "Delete detected files permanently",
+            Self::Report => "Report only, leave files untouched",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Quarantine => {
+                "Moves threats into the quarantine folder, where you can restore or \
+                 delete them later."
+            }
+            Self::Delete => {
+                "Deletes detected files immediately. This cannot be undone — quarantining \
+                 is safer."
+            }
+            Self::Report => "Lists threats and waits for you to choose an action.",
+        }
+    }
+
+    /// 该处置方式是否适用于这次扫描。
+    pub fn applies_to(self, trigger: ScanTrigger) -> bool {
+        self != Self::Report
+            && matches!(
+                trigger,
+                ScanTrigger::Manual | ScanTrigger::FileManager | ScanTrigger::Custom
+            )
+    }
+}
+
 /// 用户可配置的扫描范围。全盘扫描的引擎开关由这里决定，不再全部硬编码。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ScanOptions {
+    /// 手动扫描检出后的处置方式（隔离 / 删除 / 只报告）。
+    #[serde(default)]
+    pub threat_action: ScanAction,
     /// 深度模式：打开 bytecode / PUA / 归档 / 文档解析，并放宽大小与单文件超时。
     /// 明显更慢，但对脚本/文档载荷与拆包木马是唯一检出途径。
     #[serde(default)]
@@ -314,6 +379,7 @@ pub struct ScanOptions {
 impl Default for ScanOptions {
     fn default() -> Self {
         Self {
+            threat_action: ScanAction::default(),
             deep_mode: false,
             extra_roots: Vec::new(),
             exclude_paths: Vec::new(),
@@ -548,6 +614,29 @@ impl AppConfig {
             .any(|e| e.path == path && e.virus_name == virus_name)
     }
 
+    /// 实时检出是否应当被完全忽略：不弹通知、不进"最近检出"、不隔离。
+    ///
+    /// 两类来源：
+    /// - 用户逐条忽略过的同一条记录（路径 + 病毒名精确匹配，见 [`Self::is_ignored`]）；
+    /// - 落在任一排除目录子树内。排除清单在扫描侧本就不该被访问；实时侧
+    ///   clamonacc 的 `--exclude-list` 依赖它自己的目录树（上游在 glibc 2.44
+    ///   上会失效，见 `src/ftsfix.c`），所以应用侧再按路径前缀兜一层，保证
+    ///   用户明确排除的目录**不会**弹告警、不会被隔离。
+    pub fn suppresses_detection(&self, path: &str, virus_name: &str) -> bool {
+        self.is_ignored(path, virus_name) || self.is_in_excluded_tree(path)
+    }
+
+    /// 路径是否位于扫描或实时监控的排除目录子树内（含排除目录本身）。
+    ///
+    /// 用 `Path::starts_with` 做分量级比较，`/home/u/Downloads2` 不会被当成
+    /// `/home/u/Downloads` 的子路径。
+    pub fn is_in_excluded_tree(&self, path: &str) -> bool {
+        let candidate = std::path::Path::new(path);
+        let mut roots = self.realtime.resolved_excludes();
+        roots.extend(self.exclude_paths());
+        roots.iter().any(|root| candidate.starts_with(root))
+    }
+
     pub fn add_ignored(&mut self, path: String, virus_name: String) {
         let entry = IgnoredEntry {
             path,
@@ -657,6 +746,46 @@ fn now_secs() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_action_defaults_to_quarantine_and_round_trips() {
+        // 旧配置没有 threat_action 字段：必须按"隔离"读取，而不是拒绝解析
+        // 整个 config.toml（默认值变更只应影响新安装/未写过的用户）。
+        let cfg: AppConfig = toml::from_str("").expect("空配置也必须能解析");
+        assert_eq!(cfg.scan_options.threat_action, ScanAction::Quarantine);
+
+        let text = toml::to_string(&AppConfig::default()).expect("序列化");
+        let back: AppConfig = toml::from_str(&text).expect("反序列化");
+        assert_eq!(back.scan_options.threat_action, ScanAction::Quarantine);
+    }
+
+    #[test]
+    fn scan_action_applies_only_to_user_started_scans() {
+        use crate::scan::ScanTrigger;
+        for action in [ScanAction::Quarantine, ScanAction::Delete] {
+            assert!(action.applies_to(ScanTrigger::Manual));
+            assert!(action.applies_to(ScanTrigger::FileManager));
+            assert!(action.applies_to(ScanTrigger::Custom));
+            assert!(
+                !action.applies_to(ScanTrigger::Scheduled),
+                "定时扫描自动删文件太激进"
+            );
+            assert!(!action.applies_to(ScanTrigger::Boot));
+            // 隔离后的复验扫描只负责确认结果，不能再处置一次。
+            assert!(!action.applies_to(ScanTrigger::Verify));
+        }
+        // 只报告模式下无论何种触发都不自动动文件。
+        for trigger in [
+            ScanTrigger::Manual,
+            ScanTrigger::Boot,
+            ScanTrigger::Scheduled,
+            ScanTrigger::FileManager,
+            ScanTrigger::Verify,
+            ScanTrigger::Custom,
+        ] {
+            assert!(!ScanAction::Report.applies_to(trigger));
+        }
+    }
 
     #[test]
     fn scan_history_is_bounded_and_newest_first() {
@@ -889,5 +1018,40 @@ last_quick_scan = { time = { year = 2026, month = 1, day = 1, hour = 0, minute =
             excludes.iter().any(|p| p.ends_with("Downloads/private")),
             "排除路径必须解析成绝对路径交给 clamonacc"
         );
+    }
+
+    /// 排除目录里的实时检出必须被完全忽略（不告警、不隔离、不进最近列表）。
+    /// 扫描排除项与实时排除项都算；路径比较必须是分量级，不能把 `/a/b2`
+    /// 当成 `/a/b` 的子路径。
+    #[test]
+    fn excluded_trees_suppress_detections() {
+        let mut config = AppConfig {
+            realtime: RealtimeOptions {
+                exclude_paths: vec!["/home/u/Downloads/private".to_string()],
+                ..RealtimeOptions::default()
+            },
+            ..AppConfig::default()
+        };
+        config.scan_options.exclude_paths = vec!["/home/u/Documents/tmp".to_string()];
+
+        assert!(config.is_in_excluded_tree("/home/u/Downloads/private/a.zip"));
+        assert!(config.is_in_excluded_tree("/home/u/Downloads/private"));
+        assert!(config.is_in_excluded_tree("/home/u/Documents/tmp/deep/x"));
+        assert!(!config.is_in_excluded_tree("/home/u/Downloads/private2/a.zip"));
+        assert!(!config.is_in_excluded_tree("/home/u/Downloads/a.zip"));
+
+        assert!(
+            config.suppresses_detection("/home/u/Downloads/private/a.zip", "Eicar-Test-Signature")
+        );
+        assert!(!config.suppresses_detection("/home/u/Downloads/a.zip", "Eicar-Test-Signature"));
+
+        // 精确忽略仍然只对同一条（路径 + 病毒）生效，不能顺带放行同路径的其它病毒。
+        config.ignored = vec![IgnoredEntry {
+            path: "/home/u/Downloads/a.zip".to_string(),
+            virus_name: "Eicar-Test-Signature".to_string(),
+            ignored_at: Some(Timestamp::now()),
+        }];
+        assert!(config.suppresses_detection("/home/u/Downloads/a.zip", "Eicar-Test-Signature"));
+        assert!(!config.suppresses_detection("/home/u/Downloads/a.zip", "Win.Trojan.Other-1"));
     }
 }

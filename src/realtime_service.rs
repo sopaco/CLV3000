@@ -25,6 +25,11 @@ use crate::system_setup::CommandPlan;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// 构建期编出的 clamonacc fts 垫片（见 `src/ftsfix.c` 与 `build.rs`）。只在
+/// 编译成功时存在；没有它时 unit 不写 `LD_PRELOAD`，行为退回上游实现。
+#[cfg(has_ftsfix)]
+const FTSFIX_SO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libclv3000_ftsfix.so"));
+
 /// 服务名。unit 文件名和 `systemctl` 参数都用它。
 pub const SERVICE_NAME: &str = "clv3000-clamonacc.service";
 
@@ -165,6 +170,7 @@ pub fn unit_text(clamonacc: &Path) -> String {
          \n\
          [Service]\n\
          Type=simple\n\
+         {ld_preload}\
          ExecStart={clamonacc} {args}\n\
          Restart=on-failure\n\
          RestartSec=10\n\
@@ -181,22 +187,110 @@ pub fn unit_text(clamonacc: &Path) -> String {
         clamonacc = clamonacc.display(),
         args = args.join(" "),
         log = paths::realtime_system_log().display(),
+        ld_preload = ld_preload_directive(),
     )
+}
+
+/// `LD_PRELOAD` 行：把 clamonacc 的 fts 兼容垫片注入服务进程。
+///
+/// 只在构建期成功编出垫片时才写（见 `build.rs`）。没有垫片时保持原样，服务
+/// 仍然能启动，只是回到上游 glibc 2.44 的破损行为（子目录漏保护、嵌套排除
+/// 会让 DDD 线程退出）。
+fn ld_preload_directive() -> String {
+    #[cfg(has_ftsfix)]
+    {
+        format!(
+            "Environment=LD_PRELOAD={}\n",
+            paths::realtime_system_ftsfix().display()
+        )
+    }
+    #[cfg(not(has_ftsfix))]
+    {
+        String::new()
+    }
+}
+
+/// 当前单元是否有 fts 垫片。构建期没有垫片（cc 缺失）时返回 `false`，
+/// 不把"缺垫片"当成配置过期、反复催用户 Apply。
+pub fn fts_workaround_available() -> bool {
+    cfg!(has_ftsfix)
+}
+
+/// 已安装的 unit 是否已经带上 fts 垫片。
+///
+/// 旧版本安装的 unit 没有 `Environment=LD_PRELOAD=...`，只靠
+/// [`conf_text_is_current`] 发现不了：配置是新的，但进程仍然跑在上游有 bug 的
+/// 目录树代码上。应用启动时把它并进 `pending_upgrade`，让设置页提示一次
+/// 「Apply」，由安装脚本重写 unit 并重启服务。
+pub fn installed_unit_needs_fts_workaround() -> bool {
+    if !fts_workaround_available() {
+        return false;
+    }
+    std::fs::read_to_string(paths::realtime_service_unit())
+        .map(|text| !unit_has_fts_workaround(&text))
+        .unwrap_or(true)
+}
+
+/// 纯函数版判断：unit 文本里是否已经有垫片对应的 `LD_PRELOAD` 行。
+fn unit_has_fts_workaround(text: &str) -> bool {
+    text.contains(&format!(
+        "Environment=LD_PRELOAD={}",
+        paths::realtime_system_ftsfix().display()
+    ))
+}
+
+/// 判断一份 clamonacc 配置文本是否已经包含当前版本要求的两条关键设置：
+/// 真正拦截（`OnAccessPrevention yes`）与 100M 单文件上限。
+///
+/// 升级上来的安装里，systemd 服务可能仍在用旧配置跑（`OnAccessPrevention no`
+/// 加上 `OnAccessMaxFileSize 50M`）。配置只在安装/重启时改写，所以启动时若发现
+/// 正在跑的实例配置过期，必须主动重装一次——否则用户以为有拦截，实际依旧是
+/// "检出即放行"。
+pub fn conf_text_is_current(text: &str) -> bool {
+    let has = |directive: &str| text.lines().any(|line| line.trim() == directive);
+    has("OnAccessPrevention yes")
+        && has(&format!(
+            "OnAccessMaxFileSize {}",
+            crate::realtime::ON_ACCESS_MAX_FILE_SIZE
+        ))
+}
+
+/// systemd 服务实际加载的配置（[`paths::realtime_system_conf`]）是否已是最新。
+/// 文件不存在/不可读一律视为过期：宁可多一次重装，也不要继续裸奔。
+pub fn installed_conf_is_current() -> bool {
+    std::fs::read_to_string(paths::realtime_system_conf())
+        .map(|text| conf_text_is_current(&text))
+        .unwrap_or(false)
 }
 
 /// 安装/更新服务并启动它。`legacy_pid` 是升级前由 `pkexec` 拉起、仍在运行的
 /// clamonacc；脚本会在确认 `/proc/<pid>/comm` 仍是 clamonacc 后停掉它，避免
 /// 同一台机器上出现两个 root 监听进程。pid 是整数，不经过 shell 解释。
+///
+/// `clamd_patch` 是"抬高系统 clamd 单文件上限"后的完整配置文本（见
+/// [`raise_clamd_limits`]）；`None` 表示现值已经够用，脚本不会碰
+/// `/etc/clamav/clamd.conf`，也不会重启 clamav-daemon。
 pub fn install_script(
     clamonacc: &Path,
     conf: &str,
     watch: &[PathBuf],
     excludes: &[PathBuf],
     legacy_pid: Option<u32>,
+    clamd_patch: Option<&str>,
 ) -> String {
     let mut script = String::new();
     script.push_str("set -e\n");
     script.push_str("/usr/bin/install -d -m 0755 /etc/clv3000 /var/log/clv3000\n");
+    // clamonacc 的 fts 垫片放在 root 拥有的 `/usr/lib/clv3000`：unit 会用
+    // `LD_PRELOAD` 让服务进程加载它，用户可写的路径会变成 root 提权入口。
+    #[cfg(has_ftsfix)]
+    {
+        script.push_str("/usr/bin/install -d -m 0755 /usr/lib/clv3000\n");
+        script.push_str(&write_file_script(
+            &paths::realtime_system_ftsfix(),
+            FTSFIX_SO,
+        ));
+    }
     // 日志由 root 的 clamonacc 写，应用只读。先确保权限是 0644，否则旧文件
     // 如果是 0600，CLV3000 读不到检出（不会报错，只是永远没有告警）。
     script.push_str(
@@ -204,6 +298,14 @@ pub fn install_script(
          /usr/bin/chmod 0644 /var/log/clv3000/clamonacc.log\n\
          /usr/bin/chown root:root /var/log/clv3000/clamonacc.log\n",
     );
+    // 必须在启动 clamonacc 之前改完 clamd：clamonacc 连上的是旧进程的话，
+    // 100M 的文件照样会被 25M 上限静默跳过。
+    if let Some(patched) = clamd_patch {
+        script.push_str(&clamd_limit_script(
+            patched,
+            local_socket_from_text(conf).as_deref(),
+        ));
+    }
     if let Some(pid) = legacy_pid {
         script.push_str(&format!(
             "legacy_pid='{pid}'\n\
@@ -243,13 +345,175 @@ pub fn install_script(
     script
 }
 
+/// 实时监控需要的单文件上限，必须与 `realtime::ON_ACCESS_MAX_FILE_SIZE` 一致。
+const CLAMD_MAX_FILE_SIZE: &str = "100M";
+/// `MaxScanSize` 是"一个文件最多解析多少数据"，必须 ≥ `MaxFileSize`，否则
+/// 文件虽然被打开，内容仍只扫前 100M。留一倍余量给压缩包的递归展开。
+const CLAMD_MAX_SCAN_SIZE: &str = "200M";
+
+/// 需要抬高的 clamd 键与目标值。只抬不降：发行版如果已经配得更大（或 0 =
+/// 不限制），不动它——我们只解决"默认 25M 太小"这一个问题。
+const CLAMD_LIMITS: &[(&str, &str)] = &[
+    ("MaxFileSize", CLAMD_MAX_FILE_SIZE),
+    ("MaxScanSize", CLAMD_MAX_SCAN_SIZE),
+    ("StreamMaxLength", CLAMD_MAX_FILE_SIZE),
+    ("PCREMaxFileSize", CLAMD_MAX_FILE_SIZE),
+];
+
+/// 读系统 clamd 配置并算出抬高上限后的全文。`None` = 不需要改动（配置不存在、
+/// 不可读，或现值已经够大）。
+///
+/// 在应用侧（普通用户）读取即可：`/etc/clamav/clamd.conf` 是 0644，真正写入
+/// 由 [`install_script`] 里以 root 执行的 shell 完成。
+pub fn plan_clamd_limits() -> Option<String> {
+    let path = paths::system_clamd_conf()?;
+    let text = std::fs::read_to_string(path).ok()?;
+    raise_clamd_limits(&text)
+}
+
+/// 把 clamd 配置文本里的单文件/总扫描上限抬到 [`CLAMD_LIMITS`]。
+///
+/// 这是纯函数（不碰文件系统），方便单测覆盖"只升不降 / 补缺失键 / 不动注释"。
+/// 返回 `None` 表示一行都不用改，调用方据此避免无谓地重启 clamav-daemon。
+pub fn raise_clamd_limits(text: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len() + 128);
+    let mut seen = [false; CLAMD_LIMITS.len()];
+    let mut changed = false;
+
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let key = parts.next().unwrap_or("");
+        let Some(idx) = CLAMD_LIMITS
+            .iter()
+            .position(|(k, _)| k.eq_ignore_ascii_case(key))
+        else {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        };
+        seen[idx] = true;
+        let (canonical, want) = CLAMD_LIMITS[idx];
+        let current = parts.next().unwrap_or("");
+        let wanted = parse_size(want).unwrap_or(u64::MAX);
+        let keep = match parse_size(current) {
+            // 0 = 不限制；现值已经 ≥ 目标：保持原样。
+            Some(cur) => cur == 0 || cur >= wanted,
+            // 值写不明白（单位不认识等）：不冒险改，交给用户/发行版。
+            None => true,
+        };
+        if keep {
+            out.push_str(line);
+        } else {
+            // 用规范键名重写，缩进统一为顶格（clamd.conf 不要求缩进）。
+            out.push_str(&format!("{canonical} {want}"));
+            changed = true;
+        }
+        out.push('\n');
+    }
+
+    for (idx, (key, want)) in CLAMD_LIMITS.iter().enumerate() {
+        if !seen[idx] {
+            out.push_str(&format!("{key} {want}\n"));
+            changed = true;
+        }
+    }
+
+    changed.then_some(out)
+}
+
+/// 解析 clamd 的大小写法：纯字节，或带 `K`/`M`/`G`（可带 `B`）后缀，允许小数
+/// （`1.5G`）。无法解析返回 `None`。
+fn parse_size(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let split = s
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(s.len());
+    let (num, unit) = s.split_at(split);
+    let value: f64 = num.parse().ok()?;
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    let mult = match unit.trim().to_ascii_uppercase().as_str() {
+        "" | "B" => 1.0,
+        "K" | "KB" => 1024.0,
+        "M" | "MB" => 1024.0 * 1024.0,
+        "G" | "GB" => 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    Some((value * mult) as u64)
+}
+
+/// 从 clamonacc 配置文本里取 `LocalSocket`，用于重启后判断 clamd 是否真的
+/// 重新打开了监听（发行版的 socket 可能不在 `/run/clamav` 下）。
+fn local_socket_from_text(conf: &str) -> Option<String> {
+    conf.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix("LocalSocket ")
+            .map(|s| s.trim().to_string())
+    })
+}
+
+/// 以 root 执行：备份并写入抬高上限后的 clamd.conf，重启 clamav-daemon 并等它
+/// 重新打开 socket。
+///
+/// 为什么要等 socket：clamonacc 在同一个脚本里紧接着被启动，clamd 没起来时
+/// 它会立刻连接失败并进入 10 秒退避——用户看到的是"刚启用就中断"，虽然会
+/// 自动恢复。`try-restart` 语义是不在运行就不启动，所以还要先判断 active，
+/// 否则会白白空等 30 秒。
+fn clamd_limit_script(patched: &str, socket: Option<&str>) -> String {
+    let conf =
+        paths::system_clamd_conf().unwrap_or_else(|| PathBuf::from("/etc/clamav/clamd.conf"));
+    // 知道确切 socket 就只等那一个；不知道时退回发行版最常见的两个位置。
+    let socket_check = match socket {
+        Some(sock) => format!("[ -S {sock} ]"),
+        None => "{ [ -S /run/clamav/clamd.ctl ] || [ -S /var/run/clamav/clamd.ctl ]; }".to_string(),
+    };
+    format!(
+        // 只在第一次备份：多次 Apply 不能把用户原始配置一点点覆盖掉。
+        "[ -e {conf}.clv3000.bak ] || /usr/bin/cp -a {conf} {conf}.clv3000.bak\n\
+         printf %s '{payload}' | /usr/bin/base64 -d > {conf}\n\
+         if /usr/bin/systemctl is-active --quiet clamav-daemon; then\n\
+         \x20 /usr/bin/systemctl restart clamav-daemon >/dev/null 2>&1 || true\n\
+         \x20 i=0\n\
+         \x20 while [ \"$i\" -lt 60 ]; do\n\
+         \x20   if /usr/bin/systemctl is-active --quiet clamav-daemon \\\n\
+         \x20      && {socket_check}; then\n\
+         \x20     break\n\
+         \x20   fi\n\
+         \x20   /usr/bin/sleep 0.5\n\
+         \x20   i=$((i+1))\n\
+         \x20 done\n\
+         fi\n",
+        conf = conf.display(),
+        payload = base64(patched.as_bytes()),
+    )
+}
+
 /// 停止并禁用服务，同时移除 unit（保留 `/etc/clv3000` 配置，下次 Enable 直接重建）。
 pub fn stop_script() -> String {
     format!(
         "/usr/bin/systemctl disable --now {SERVICE_NAME} >/dev/null 2>&1 || true\n\
          /usr/bin/rm -f {unit}\n\
+         {remove_shim}\
          /usr/bin/systemctl daemon-reload\n",
         unit = paths::realtime_service_unit().display(),
+        remove_shim = if cfg!(has_ftsfix) {
+            format!(
+                "/usr/bin/rm -f {}\n",
+                paths::realtime_system_ftsfix().display()
+            )
+        } else {
+            String::new()
+        },
     )
 }
 
@@ -327,6 +591,65 @@ mod tests {
             !unit.contains("--include-list"),
             "clamonacc 只认 --watch-list: {unit}"
         );
+        if fts_workaround_available() {
+            assert!(
+                unit_has_fts_workaround(&unit),
+                "有垫片时必须通过 LD_PRELOAD 注入 clamonacc: {unit}"
+            );
+            assert!(
+                unit.contains(&format!(
+                    "Type=simple\nEnvironment=LD_PRELOAD={}\nExecStart=",
+                    paths::realtime_system_ftsfix().display()
+                )),
+                "LD_PRELOAD 必须紧跟在 [Service] 段的 Type 之后: {unit}"
+            );
+        } else {
+            assert!(!unit.contains("LD_PRELOAD"), "没有垫片时不能留悬空路径");
+        }
+    }
+
+    /// glibc 2.44 的 fts 语义破坏了 clamonacc 的目录树；安装脚本必须把垫片
+    /// 写到 root 拥有的 `/usr/lib/clv3000`，让 unit 的 `LD_PRELOAD` 能加载。
+    #[test]
+    fn install_script_installs_fts_workaround_shim() {
+        let script = install_script(
+            Path::new("/usr/sbin/clamonacc"),
+            "LocalSocket /run/clamav/clamd.ctl\n",
+            &[PathBuf::from("/home/u/Downloads")],
+            &[],
+            None,
+            None,
+        );
+        if fts_workaround_available() {
+            let shim = paths::realtime_system_ftsfix();
+            assert!(
+                script.contains("/usr/bin/install -d -m 0755 /usr/lib/clv3000"),
+                "垫片目录必须 root 拥有: {script}"
+            );
+            assert!(
+                script.contains(&shim.display().to_string()),
+                "脚本没有写垫片路径: {script}"
+            );
+            // unit 的 LD_PRELOAD 指向垫片；写入顺序上垫片先落地（base64 块
+            // 在 unit 文本之前），避免第一次启动时加载不到。
+            let shim_at = script.find(&shim.display().to_string()).unwrap();
+            let unit_at = script
+                .find("/etc/systemd/system/clv3000-clamonacc.service")
+                .unwrap();
+            assert!(shim_at < unit_at, "垫片必须在写 unit 之前安装: {script}");
+        } else {
+            assert!(!script.contains("libclv3000-ftsfix.so"));
+        }
+    }
+
+    /// 构建期 embed 的必须是真正的 ELF 共享库，而不是 cc 失败后留下的空文件
+    /// （空文件会让 `LD_PRELOAD` 静默不生效，却仍然写进 unit）。
+    #[test]
+    fn embedded_fts_shim_is_a_shared_object() {
+        if fts_workaround_available() {
+            assert!(FTSFIX_SO.starts_with(b"\x7fELF"), "嵌入的垫片不是 ELF 文件");
+            assert!(FTSFIX_SO.len() > 4096, "垫片体积异常，构建可能失败");
+        }
     }
 
     #[test]
@@ -337,6 +660,7 @@ mod tests {
             &[PathBuf::from("/home/u/Downloads")],
             &[PathBuf::from("/proc")],
             Some(4321),
+            None,
         );
         assert!(script.contains("/etc/clv3000/clamonacc.conf"));
         assert!(script.contains("/etc/clv3000/watch.txt"));
@@ -362,6 +686,185 @@ mod tests {
         assert!(script.contains("systemctl disable --now clv3000-clamonacc.service"));
         assert!(script.contains("/etc/systemd/system/clv3000-clamonacc.service"));
         assert!(script.contains("systemctl daemon-reload"));
+        if fts_workaround_available() {
+            assert!(
+                script.contains(&format!(
+                    "rm -f {}",
+                    paths::realtime_system_ftsfix().display()
+                )),
+                "停用服务时应清掉不再被加载的垫片: {script}"
+            );
+        }
+    }
+
+    /// 发行版默认 `MaxFileSize 25M`：必须抬到 100M，`MaxScanSize` 也要同步
+    /// 抬高（否则文件被打开、内容仍只扫前 100M），其它行一字不动。
+    #[test]
+    fn raises_small_clamd_limits_and_keeps_other_lines() {
+        let conf = "# comment MaxFileSize 1M\n\
+                    LocalSocket /run/clamav/clamd.ctl\n\
+                    MaxFileSize 25M\n\
+                    MaxScanSize 100M\n\
+                    ScanELF yes\n";
+        let patched = raise_clamd_limits(conf).expect("25M 必须被抬高");
+        assert!(patched.contains("MaxFileSize 100M"));
+        assert!(patched.contains("MaxScanSize 200M"));
+        assert!(
+            patched.contains("# comment MaxFileSize 1M"),
+            "注释行不能被改: {patched}"
+        );
+        assert!(patched.contains("LocalSocket /run/clamav/clamd.ctl"));
+        assert!(patched.contains("ScanELF yes"));
+        // 缺失的键补在末尾。
+        assert!(patched.contains("StreamMaxLength 100M"));
+        assert!(patched.contains("PCREMaxFileSize 100M"));
+    }
+
+    /// 已经够大、或者配成 0（不限制）时不做任何改动——无改动就不重启 clamd，
+    /// 用户不会在每次 Apply 时莫名等两秒。
+    #[test]
+    fn leaves_large_or_unlimited_clamd_limits_alone() {
+        let conf = "MaxFileSize 200M\n\
+                    MaxScanSize 0\n\
+                    StreamMaxLength 0\n\
+                    PCREMaxFileSize 150M\n";
+        assert!(
+            raise_clamd_limits(conf).is_none(),
+            "现值已经够宽松时不该改动配置"
+        );
+
+        // 缺键仍然要补，但只补缺的那一个。
+        let partial = "MaxFileSize 500M\n";
+        let patched = raise_clamd_limits(partial).expect("缺键要补");
+        assert!(patched.starts_with("MaxFileSize 500M\n"));
+        assert!(
+            !patched.lines().any(|l| l.trim() == "MaxFileSize 100M"),
+            "只升不降: {patched}"
+        );
+        assert!(patched.contains("MaxScanSize 200M"));
+    }
+
+    /// 判断"正在跑的配置是否已经是最新"：旧版 `no` / `50M` 必须识别为过期，
+    /// 否则升级后应用会直接接管旧服务，用户以为有拦截实际没有。
+    #[test]
+    fn detects_outdated_on_access_conf() {
+        let current = "OnAccessPrevention yes\nOnAccessMaxFileSize 100M\n";
+        assert!(conf_text_is_current(current));
+
+        let old = "OnAccessPrevention no\nOnAccessMaxFileSize 50M\n";
+        assert!(!conf_text_is_current(old));
+        assert!(!conf_text_is_current(
+            "OnAccessPrevention yes\nOnAccessMaxFileSize 50M\n"
+        ));
+        // 注释里的键不能算数。
+        assert!(!conf_text_is_current(
+            "#OnAccessPrevention yes\nOnAccessMaxFileSize 100M\n"
+        ));
+        assert!(!conf_text_is_current(""));
+    }
+
+    #[test]
+    fn parses_clamd_size_suffixes() {
+        assert_eq!(parse_size("100"), Some(100));
+        assert_eq!(parse_size("100M"), Some(100 * 1024 * 1024));
+        assert_eq!(parse_size("1.5G"), Some(3 * 512 * 1024 * 1024));
+        assert_eq!(parse_size("512K"), Some(512 * 1024));
+        assert_eq!(parse_size("0"), Some(0));
+        assert_eq!(parse_size("lots"), None);
+        assert_eq!(parse_size("100X"), None);
+    }
+
+    /// 改 clamd 必须发生在启动 clamonacc 之前：顺序反了 clamonacc 会连上旧进程，
+    /// 25M 以上的文件依旧被静默跳过。
+    #[test]
+    fn install_script_patches_clamd_before_starting_clamonacc() {
+        let patched = raise_clamd_limits("MaxFileSize 25M\n").expect("需要抬高");
+        let script = install_script(
+            Path::new("/usr/sbin/clamonacc"),
+            "conf\n",
+            &[PathBuf::from("/home/u/Downloads")],
+            &[],
+            None,
+            Some(&patched),
+        );
+        let patch_at = script
+            .find("/etc/clamav/clamd.conf.clv3000.bak")
+            .expect("必须先备份再改写 clamd.conf");
+        let start_at = script
+            .find("systemctl restart clv3000-clamonacc.service")
+            .expect("脚本要启动服务");
+        assert!(
+            patch_at < start_at,
+            "clamd 上限必须在 clamonacc 启动之前生效: {script}"
+        );
+        assert!(script.contains(&base64(patched.as_bytes())));
+        assert!(script.contains("systemctl restart clamav-daemon"));
+
+        // 不需要改动时不出现任何 clamd 相关命令。
+        let untouched = install_script(
+            Path::new("/usr/sbin/clamonacc"),
+            "conf\n",
+            &[PathBuf::from("/home/u/Downloads")],
+            &[],
+            None,
+            None,
+        );
+        assert!(!untouched.contains("clamd.conf"));
+        assert!(!untouched.contains("restart clamav-daemon"));
+    }
+
+    /// 重启 clamd 后要等它真正打开 socket 再启动 clamonacc；发行版 socket
+    /// 位置不一定是 `/run/clamav`，应优先用配置里的 `LocalSocket`。
+    #[test]
+    fn clamd_wait_uses_configured_socket() {
+        let patched = raise_clamd_limits("MaxFileSize 25M\n").expect("需要抬高");
+        let script = install_script(
+            Path::new("/usr/sbin/clamonacc"),
+            "LocalSocket /run/clamd.scan/clamd.sock\nOnAccessPrevention yes\n",
+            &[PathBuf::from("/home/u/Downloads")],
+            &[],
+            None,
+            Some(&patched),
+        );
+        assert!(
+            script.contains("[ -S /run/clamd.scan/clamd.sock ]"),
+            "应按配置里的 socket 等待 clamd: {script}"
+        );
+    }
+
+    /// 生成的安装脚本会以 root 执行，语法错误等于"启用实时保护失败"。
+    /// `sh -n` 只做语法检查，不执行任何命令、不需要 root。
+    #[test]
+    fn install_script_is_valid_posix_shell() {
+        let patched = raise_clamd_limits("MaxFileSize 25M\n").expect("需要抬高");
+        let script = install_script(
+            Path::new("/usr/sbin/clamonacc"),
+            "LocalSocket /run/clamav/clamd.ctl\nOnAccessPrevention yes\n",
+            &[PathBuf::from("/home/u/Downloads")],
+            &[PathBuf::from("/proc")],
+            Some(4321),
+            Some(&patched),
+        );
+        let mut child = std::process::Command::new("sh")
+            .arg("-n")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("sh 应当存在");
+        {
+            use std::io::Write;
+            child
+                .stdin
+                .as_mut()
+                .expect("stdin")
+                .write_all(script.as_bytes())
+                .expect("写入脚本");
+        }
+        let status = child.wait().expect("等待 sh -n");
+        assert!(
+            status.success(),
+            "安装脚本必须是合法的 POSIX shell:\n{script}"
+        );
     }
 
     #[test]
@@ -411,6 +914,7 @@ mod tests {
             "config\n",
             std::slice::from_ref(&nasty),
             &[],
+            None,
             None,
         );
         assert!(

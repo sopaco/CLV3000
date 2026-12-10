@@ -6,7 +6,7 @@
 
 use super::App;
 use super::core::{PathListTarget, PendingPick, SettingsTab};
-use crate::config::{DatabaseProfile, IgnoredEntry, QuarantineEntry};
+use crate::config::{DatabaseProfile, IgnoredEntry, QuarantineEntry, ScanAction};
 use crate::icons;
 use crate::localtime::Timestamp;
 use crate::theme::colors;
@@ -380,6 +380,10 @@ fn general_tab(ui: &mut egui::Ui, app: &mut App) {
             ui.add_space(14.0);
             row_divider(ui);
             ui.add_space(14.0);
+            scan_action_row_ui(ui, app);
+            ui.add_space(14.0);
+            row_divider(ui);
+            ui.add_space(14.0);
             database_profile_row_ui(ui, app);
             ui.add_space(14.0);
             row_divider(ui);
@@ -579,6 +583,51 @@ fn deep_scan_row(ui: &mut egui::Ui, app: &mut App) {
     ) {
         app.core.config.scan_options.deep_mode = deep;
         app.core.config.save();
+    }
+}
+
+/// 手动扫描检出后的处置方式：隔离（默认）/ 永久删除 / 只报告。
+///
+/// 纯渲染 + 返回选择，落盘由调用方负责——kittest 可以点选 chip 验证状态，
+/// 而不会写测试机真实的 config.toml。
+fn scan_action_row(ui: &mut egui::Ui, current: ScanAction) -> Option<ScanAction> {
+    let mut chosen = None;
+
+    widgets::bold_label(ui, "When a scan finds a threat", 14.0, colors::TEXT_PRIMARY);
+    ui.add_space(2.0);
+    ui.label(
+        egui::RichText::new("Applies to quick, full and custom scans you start yourself")
+            .color(colors::TEXT_SECONDARY)
+            .small(),
+    );
+    ui.add_space(10.0);
+    ui.horizontal_wrapped(|ui| {
+        for option in ScanAction::ALL {
+            if widgets::toggle_chip(
+                ui,
+                option.chip_label(),
+                option.accessible_label(),
+                option == current,
+            ) {
+                chosen = Some(option);
+            }
+        }
+    });
+    ui.add_space(8.0);
+    ui.label(
+        egui::RichText::new(current.description())
+            .color(colors::TEXT_MUTED)
+            .small(),
+    );
+    chosen.filter(|a| *a != current)
+}
+
+fn scan_action_row_ui(ui: &mut egui::Ui, app: &mut App) {
+    let current = app.core.config.scan_options.threat_action;
+    if let Some(action) = scan_action_row(ui, current) {
+        app.core.config.scan_options.threat_action = action;
+        app.core.config.save();
+        app.toast(format!("Scan action set to {}", action.chip_label()));
     }
 }
 
@@ -997,6 +1046,10 @@ fn realtime_tab(ui: &mut egui::Ui, app: &mut App) {
             if installed && enabled && matches!(status, crate::realtime::Status::Degraded(_)) {
                 ui.add_space(8.0);
                 if widgets::pill_button(ui, "Restart protection", false) {
+                    // 点击即视为一次显式授权：安装脚本会用 polkit 提权，
+                    // 失败时 `failure_clears_authorization` 会把标记撤掉。
+                    app.core.config.realtime.authorized = true;
+                    app.core.config.save();
                     app.core.realtime.request_restart(&app.core.config.realtime);
                 }
             }
@@ -1004,16 +1057,26 @@ fn realtime_tab(ui: &mut egui::Ui, app: &mut App) {
             // 由用户显式确认一次。
             let needs_restart = app.core.realtime.needs_restart(&app.core.config.realtime);
             let mounts_changed = app.core.realtime.mounts_changed();
-            if installed && enabled && (needs_restart || mounts_changed) {
+            let upgrade_pending = app.core.realtime.pending_upgrade();
+            if installed && enabled && (needs_restart || mounts_changed || upgrade_pending) {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    let message = match (needs_restart, mounts_changed) {
-                        (true, true) => "Folder and drive changes apply after a restart.",
-                        (false, true) => "A drive was mounted or removed — restart to include it.",
-                        _ => "Folder changes apply after a restart.",
+                    let message = if upgrade_pending {
+                        // 旧版服务仍在"只告警"或只扫 25M：必须重装一次才会
+                        // 真正拦截大文件，不能靠应用重启自动生效。
+                        "Restart protection to enable blocking and 100 MB scanning."
+                    } else if needs_restart && mounts_changed {
+                        "Folder and drive changes apply after a restart."
+                    } else if mounts_changed {
+                        "A drive was mounted or removed — restart to include it."
+                    } else {
+                        "Folder changes apply after a restart."
                     };
                     ui.label(egui::RichText::new(message).color(colors::AMBER).small());
                     if widgets::pill_button(ui, "Apply", false) {
+                        // 同上：点 Apply 就是用户对这次提权操作的明确同意。
+                        app.core.config.realtime.authorized = true;
+                        app.core.config.save();
                         app.core.realtime.request_restart(&app.core.config.realtime);
                     }
                 });
@@ -1150,9 +1213,11 @@ fn autostart_row(ui: &mut egui::Ui, app: &mut App) {
 mod tests {
     //! egui_kittest 驱动**真实**组件的 UI 测试（见 AGENTS.md「UI 代码验证流程」）。
 
-    use super::{database_profile_row, realtime_status_row, realtime_tab, schedule_editor};
+    use super::{
+        database_profile_row, realtime_status_row, realtime_tab, scan_action_row, schedule_editor,
+    };
     use crate::app::App;
-    use crate::config::{DatabaseProfile, ScheduleConfig};
+    use crate::config::{DatabaseProfile, ScanAction, ScheduleConfig};
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
 
@@ -1195,6 +1260,50 @@ mod tests {
             .click();
         harness.run();
         assert_eq!(harness.state().1, Some(DatabaseProfile::Full));
+    }
+
+    /// 结果页里的处置方式选择器：三个 chip 都要可查询，点击必须返回新值；
+    /// 只驱动纯渲染函数，不触碰 `scan_action_row_ui` 的 `config.save()` 副作用。
+    #[test]
+    fn scan_action_chips_select_and_return_new_value() {
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(700.0, 400.0))
+            .with_max_steps(10)
+            .build_ui_state(
+                |ui, state: &mut (ScanAction, Option<ScanAction>)| {
+                    if let Some(selected) = scan_action_row(ui, state.0) {
+                        state.1 = Some(selected);
+                    }
+                },
+                (ScanAction::Quarantine, None),
+            );
+        crate::theme::apply(&harness.ctx);
+        harness.run();
+
+        for action in ScanAction::ALL {
+            assert!(
+                harness.query_by_label(action.accessible_label()).is_some(),
+                "处置方式 {action:?} 必须出现在选择器里"
+            );
+        }
+        // 点自己不算变更，避免每次重绘都写一次配置。
+        harness
+            .get_by_label(ScanAction::Quarantine.accessible_label())
+            .click();
+        harness.run();
+        assert_eq!(harness.state().1, None);
+
+        harness
+            .get_by_label(ScanAction::Delete.accessible_label())
+            .click();
+        harness.run();
+        assert_eq!(harness.state().1, Some(ScanAction::Delete));
+
+        harness
+            .get_by_label(ScanAction::Report.accessible_label())
+            .click();
+        harness.run();
+        assert_eq!(harness.state().1, Some(ScanAction::Report));
     }
 
     /// 实时监控 tab：两个路径列表都必须渲染成「每行路径 + 行尾 −」+ 底部「+」，

@@ -3,7 +3,7 @@
 use super::super::App;
 use super::super::core::{AppCore, ScanPageState, ScanPhase};
 use super::super::util::format_duration;
-use crate::config::AppConfig;
+use crate::config::{AppConfig, ScanAction};
 use crate::icons;
 use crate::localtime::Timestamp;
 use crate::scan::ScanKind;
@@ -256,11 +256,11 @@ fn scan_page(
                     } else if disk_walking {
                         if state.walk_files_found > 0 {
                             format!(
-                                "Finding key files on disk… {n} to scan",
+                                "Finding files to scan… {n} found",
                                 n = state.walk_files_found
                             )
                         } else {
-                            "Finding executables on disk…".to_string()
+                            "Finding files to scan…".to_string()
                         }
                     } else if state.engine_loading && state.engine_loading_remaining > 0 {
                         format!(
@@ -347,6 +347,11 @@ fn scan_page(
                         icons::status_glyph_secure(&painter, glyph_rect, color);
                     }
                     ui.add_space(10.0);
+                    let auto_handled = state.auto_handled;
+                    let auto_verb = match state.auto_action {
+                        Some(ScanAction::Delete) => "deleted",
+                        _ => "quarantined",
+                    };
                     let heading = if *cancelled {
                         "Scan cancelled".to_string()
                     } else if has_threats {
@@ -355,12 +360,31 @@ fn scan_page(
                             state.threats.len(),
                             if state.threats.len() == 1 { "" } else { "s" }
                         )
+                    } else if auto_handled > 0 {
+                        // 威胁已被自动处置、列表清空：不能谎报"未发现威胁"。
+                        format!(
+                            "{} threat{} {}",
+                            auto_handled,
+                            if auto_handled == 1 { "" } else { "s" },
+                            auto_verb
+                        )
                     } else if has_incomplete {
                         "Partially scanned".to_string()
                     } else {
                         "No threats found".to_string()
                     };
-                    widgets::bold_label(ui, &heading, 20.0, colors::TEXT_PRIMARY);
+                    // 自绘标题默认不进 accesskit 树。结果标题是这一页唯一的结论，
+                    // 补一个 Label 语义让屏幕阅读器/UI 测试能读到；只在局部加，
+                    // 全局给 `bold_label` 加会与同名标准控件（如开关名）撞车。
+                    let heading_resp =
+                        widgets::bold_label(ui, &heading, 20.0, colors::TEXT_PRIMARY);
+                    heading_resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Label,
+                            true,
+                            heading.clone(),
+                        )
+                    });
                     ui.add_space(10.0);
                     // 结果摘要用胶囊行（原来是一行小字，扫了多少文件/花了多久读不出
                     // 层级）。
@@ -369,6 +393,9 @@ fn scan_page(
                         (format_duration(*elapsed), "duration"),
                         (state.threats.len().to_string(), "threats"),
                     ];
+                    if auto_handled > 0 {
+                        pills.push((auto_handled.to_string(), auto_verb));
+                    }
                     if has_incomplete {
                         pills.push((state.incomplete_count.to_string(), "not scanned"));
                     }
@@ -376,6 +403,21 @@ fn scan_page(
                         pills.push((state.skipped_count.to_string(), "skipped"));
                     }
                     widgets::centered_stat_pills(ui, &pills);
+                    if auto_handled > 0 && has_threats {
+                        // 部分处置失败（正在运行的程序删不掉、只读挂载等）：如实
+                        // 说明已处理多少、剩下多少需要用户决定。
+                        ui.add_space(8.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{auto_handled} threat(s) {auto_verb}; {} still need attention.",
+                                    state.threats.len()
+                                ))
+                                .color(colors::AMBER)
+                                .small(),
+                            );
+                        });
+                    }
                     if has_incomplete {
                         ui.add_space(8.0);
                         ui.vertical_centered(|ui| {
@@ -474,12 +516,9 @@ fn coverage_rows(kind: ScanKind) -> Vec<widgets::CoverageRow> {
             ),
         ],
         ScanKind::Full => vec![
+            ("Every risky file on all local fixed disks", icons::computer),
             (
-                "Every executable file on all local fixed disks",
-                icons::computer,
-            ),
-            (
-                "Programs, libraries and drivers in every folder",
+                "Programs, scripts, documents and archives in every folder",
                 icons::folder,
             ),
             (
@@ -494,7 +533,7 @@ fn coverage_rows(kind: ScanKind) -> Vec<widgets::CoverageRow> {
 fn first_run_hint(kind: ScanKind) -> &'static str {
     match kind {
         ScanKind::Quick => "Your first quick scan usually takes under a minute",
-        ScanKind::Full => "Your first full scan takes about 5–15 minutes",
+        ScanKind::Full => "Your first full scan takes about 10–30 minutes",
     }
 }
 
@@ -988,6 +1027,33 @@ mod tests {
         assert!(!harness.state().0.threats_modal_open, "Escape 应关闭弹窗");
     }
 
+    /// 全盘扫描空闲页：覆盖清单必须如实描述扩大后的收集范围（脚本/单元/压缩包/
+    /// 文档都在内），否则用户会以为还是"只扫 ELF"。不点 Start，不触发真实扫描。
+    #[test]
+    fn full_scan_idle_describes_expanded_scope() {
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(900.0, 600.0))
+            .with_max_steps(10)
+            .build_ui_state(
+                |ui, app| {
+                    let app = app.get_or_insert_with(|| {
+                        let mut app = crate::app::App::new(ui.ctx(), None);
+                        app.core.config = crate::config::AppConfig::default();
+                        app
+                    });
+                    super::super::full_scan_page(ui, app);
+                },
+                None,
+            );
+        crate::theme::apply(&harness.ctx);
+        harness.run();
+
+        harness.get_by_label("Every risky file on all local fixed disks");
+        harness.get_by_label("Programs, scripts, documents and archives in every folder");
+        harness.get_by_label("Removable drives too, when you enable them in Settings");
+        harness.get_by_label("Your first full scan takes about 10–30 minutes");
+    }
+
     /// 驱动真实 quick_scan_page（Idle 阶段）的 harness：App 由 harness 持有，
     /// config 覆写成默认值保证确定性（同 dashboard 测试的隔离手法；不点
     /// Start，不触发任何真实扫描/落盘副作用）。
@@ -1048,6 +1114,44 @@ mod tests {
             bullet.rect().min.x > 100.0,
             "覆盖清单应限宽居中，实际左缘 {}",
             bullet.rect().min.x
+        );
+    }
+
+    /// 结果页：威胁被自动处置后列表为空，不能谎报"No threats found"。
+    ///
+    /// `auto_handled = 2`（隔离成功）+ 空 `threats`，驱动真实
+    /// `quick_scan_page`：标题必须是"2 threats quarantined"，且不再出现
+    /// "未发现威胁"。只渲染 Done 阶段，不触发任何扫描或隔离副作用。
+    #[test]
+    fn quick_done_reports_auto_handled_threats() {
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(900.0, 700.0))
+            .with_max_steps(10)
+            .build_ui_state(
+                |ui, app| {
+                    let app = app.get_or_insert_with(|| {
+                        let mut app = crate::app::App::new(ui.ctx(), None);
+                        app.core.config = crate::config::AppConfig::default();
+                        app.core.quick.phase = crate::app::core::ScanPhase::Done {
+                            scanned: 42,
+                            elapsed: std::time::Duration::from_secs(3),
+                            cancelled: false,
+                        };
+                        app.core.quick.auto_handled = 2;
+                        app.core.quick.auto_action = Some(crate::config::ScanAction::Quarantine);
+                        app
+                    });
+                    super::super::quick_scan_page(ui, app);
+                },
+                None,
+            );
+        crate::theme::apply(&harness.ctx);
+        harness.run();
+
+        harness.get_by_label("2 threats quarantined");
+        assert!(
+            harness.query_by_label("No threats found").is_none(),
+            "自动隔离成功后不能显示\"未发现威胁\""
         );
     }
 }

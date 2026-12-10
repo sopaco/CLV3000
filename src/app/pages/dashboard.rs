@@ -127,11 +127,12 @@ fn realtime_strip(ui: &mut egui::Ui, app: &mut App) {
     // 检查发生在窗口重获焦点、以及设置页实时监控 tab 可见时；之后这个状态会
     // 一直保留到重启，所以首页提示不会漏、也不用自己轮询。
     let restart_pending = app.core.realtime.mounts_changed()
-        || app.core.realtime.needs_restart(&app.core.config.realtime);
+        || app.core.realtime.needs_restart(&app.core.config.realtime)
+        || app.core.realtime.pending_upgrade();
     let (color, text): (Color32, String) = match &status {
         Status::Running { .. } if restart_pending => (
             colors::AMBER,
-            "Active — restart in Settings to apply folder or drive changes".to_string(),
+            "Active — restart in Settings to apply folder, drive or protection changes".to_string(),
         ),
         Status::Running { .. } => (
             colors::GREEN,
@@ -615,7 +616,7 @@ fn stat_cards(ui: &mut egui::Ui, app: &mut App, today: &Timestamp) {
                 Page::QuickScan => ("Fast first check".to_string(), "About a minute".to_string()),
                 Page::FullScan => (
                     "Build your baseline".to_string(),
-                    "About 5–15 min".to_string(),
+                    "About 10–30 min".to_string(),
                 ),
                 _ => unreachable!("只有两种扫描信息卡"),
             },

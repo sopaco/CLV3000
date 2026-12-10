@@ -136,11 +136,112 @@ pub fn new_cancel_flag() -> CancelFlag {
     std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))
 }
 
-/// 判断文件是否是"值得扫描的 ELF"。
+/// 全盘扫描（非深度模式）按扩展名收集的"有风险的文件类型"。
 ///
-/// Linux 没有 `.exe` 扩展名概念，可执行程序、共享库、PIE 二进制都是 ELF，
-/// 只能靠文件头魔数识别（`\x7fELF`）。但仅有魔数不够：ELF 还包含两类
-/// **不该收**的文件：
+/// Linux 上能被执行/被投递恶意载荷的东西远不止 ELF：一行 `Exec=` 就能跑任意
+/// 命令的 `.desktop` / systemd unit、下载即用的 `.sh` / `.py`、以及压缩包与
+/// 带宏的文档，都是 ClamAV 真正擅长抓的载体。这些扩展名**不需要读文件头**，
+/// 命中就直接收集——省掉每个文件一次 `open()`，也让 `.ko`（内核模块，ELF 的
+/// `ET_REL`）这类被旧实现漏掉的类型重新进入范围。
+///
+/// 清单刻意只放"有执行/载荷能力"的类型：`.txt`、`.jpg`、源码目录里的
+/// `README` 之类仍然交给深度模式，避免默认全盘扫描退化成"扫整块磁盘"。
+const RISKY_EXTENSIONS: &[&str] = &[
+    // 可执行 / 共享库 / 内核模块 / 安装包
+    "elf",
+    "bin",
+    "node",
+    "ko",
+    "appimage",
+    "run",
+    // 脚本：Linux 上"下载下来双击/`sh` 一下就跑"的主力
+    "sh",
+    "bash",
+    "zsh",
+    "ksh",
+    "csh",
+    "tcsh",
+    "fish",
+    "dash",
+    "py",
+    "pyw",
+    "pl",
+    "pm",
+    "rb",
+    "js",
+    "mjs",
+    "cjs",
+    "php",
+    "lua",
+    "tcl",
+    "awk",
+    "ps1",
+    "vbs",
+    "hta",
+    // 桌面项 / systemd 单元：`Exec=` 一行就是任意命令执行
+    "desktop",
+    "service",
+    "socket",
+    "timer",
+    "path",
+    "automount",
+    "mount",
+    // 压缩包 / 归档 / 安装包：载荷最常见的投递容器
+    "zip",
+    "tar",
+    "gz",
+    "tgz",
+    "bz2",
+    "tbz2",
+    "xz",
+    "txz",
+    "zst",
+    "7z",
+    "rar",
+    "cab",
+    "deb",
+    "rpm",
+    "jar",
+    "war",
+    "apk",
+    "cpio",
+    "lz4",
+    "lzma",
+    // 文档：宏、内嵌脚本、PDF JS
+    "pdf",
+    "doc",
+    "docx",
+    "docm",
+    "dot",
+    "dotx",
+    "xls",
+    "xlsx",
+    "xlsm",
+    "ppt",
+    "pptx",
+    "pptm",
+    "pps",
+    "rtf",
+    "odt",
+    "ods",
+    "odp",
+    "epub",
+    "chm",
+    "lnk",
+];
+
+/// 读文件头（最多 20 字节）。读不到（权限、目录、已被删）就当"没线索"。
+fn read_head(path: &std::path::Path) -> Option<([u8; 20], usize)> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut hdr = [0u8; 20];
+    let n = f.read(&mut hdr).ok()?;
+    Some((hdr, n))
+}
+
+/// 判断一个已经确认是 ELF（`\x7fELF` 魔数）的文件头是否值得扫描。
+///
+/// 仅有魔数不够：ELF 还包含两类**不该收**的文件：
 /// - `ET_REL` (1)：`.o` 目标文件。构建目录里动辄几十万个，无法独立运行，
 ///   是"扫描了大量非可执行程序"的主要噪声来源。
 /// - `ET_CORE` (4)：core dump。不是程序，体积还可能极大。
@@ -148,24 +249,7 @@ pub fn new_cancel_flag() -> CancelFlag {
 /// 保留 `ET_EXEC` (2) 与 `ET_DYN` (3)——后者在 Linux 上既表示共享库
 /// （`libfoo.so`，可被注入/劫持，属于威胁面）也表示 PIE 可执行程序，
 /// 二者都该扫。
-///
-/// 同时兼作 `full_scan::real_linux`（walk 收集）与后续预筛的公共判定，
-/// 避免两处重复实现同一段逐字节读取逻辑。
-pub fn is_collectable_elf(path: &std::path::Path) -> bool {
-    use std::io::Read;
-    let mut f = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(_) => return false,
-    };
-    // e_ident[16] + e_type(2) 位于前 18 字节，这里多读 2 字节无妨。
-    let mut hdr = [0u8; 20];
-    let n = match f.read(&mut hdr) {
-        Ok(n) => n,
-        Err(_) => return false,
-    };
-    if n < 4 || hdr[..4] != *b"\x7fELF" {
-        return false;
-    }
+fn elf_is_collectable(hdr: &[u8], n: usize) -> bool {
     // 读不到完整头（极小的/被截断的文件）时保守保留：宁可交给 ClamAV 判，
     // 也不要因为读不全就漏掉。
     if n < 18 {
@@ -184,6 +268,44 @@ pub fn is_collectable_elf(path: &std::path::Path) -> bool {
     };
     // 2 = ET_EXEC，3 = ET_DYN（共享库 / PIE 可执行）。
     matches!(e_type, 2 | 3)
+}
+
+/// 扩展名是否属于 [`RISKY_EXTENSIONS`]，另外识别 `.so` 及其带版本号的变体
+/// （`libfoo.so`、`libfoo.so.1`、`libfoo.so.1.2.3`）。扩展名判断不区分大小写。
+fn has_risky_extension(path: &std::path::Path) -> bool {
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| RISKY_EXTENSIONS.iter().any(|ok| ok.eq_ignore_ascii_case(e)))
+    {
+        return true;
+    }
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.split('.').any(|seg| seg.eq_ignore_ascii_case("so")))
+}
+
+/// 全盘扫描（非深度模式）的收集条件：这个文件值不值得交给 ClamAV。
+///
+/// 两条路径：
+/// 1. 扩展名命中 [`RISKY_EXTENSIONS`]（含 `.so` 变体）——不读文件，直接收；
+/// 2. 其余文件（无扩展名 / 扩展名不认识）读前 20 字节嗅探：ELF 且不是
+///    `.o`/core dump，或者以 `#!` 开头的脚本，都收。
+///
+/// 第 2 条覆盖了"没有扩展名的可执行文件"这类 Linux 上最常见的形态
+/// （`/usr/bin/*`、`/etc/cron.daily/*`）；代价是每个未命中扩展名清单的文件
+/// 都要读 20 字节嗅探，比旧实现（只收 ELF）多认出脚本，单次读取本身可忽略。
+pub fn is_risky_file(path: &std::path::Path) -> bool {
+    if has_risky_extension(path) {
+        return true;
+    }
+    let Some((hdr, n)) = read_head(path) else {
+        return false;
+    };
+    if n >= 4 && hdr[..4] == *b"\x7fELF" {
+        return elf_is_collectable(&hdr, n);
+    }
+    n >= 2 && hdr[..2] == *b"#!"
 }
 
 /// 还原 `/proc/self/mounts` 与 `/proc/<pid>/maps` 里的八进制转义（`\040` = 空格、
@@ -250,9 +372,94 @@ mod tests {
     }
 
     #[test]
-    fn current_exe_is_collectable_elf() {
+    fn current_exe_is_collectable() {
         let exe = std::env::current_exe().expect("current_exe");
-        assert!(is_collectable_elf(&exe), "当前测试可执行文件应是 ELF");
+        assert!(is_risky_file(&exe), "当前测试可执行文件应是可收集的 ELF");
+    }
+
+    /// `e_type` 过滤：可执行/共享库要收，`.o`（ET_REL）与 core dump（ET_CORE）不收。
+    #[test]
+    fn elf_type_filter_keeps_exec_and_dyn_only() {
+        let header = |e_type: u16| {
+            let mut hdr = [0u8; 20];
+            hdr[..4].copy_from_slice(b"\x7fELF");
+            hdr[4] = 2; // 64 位
+            hdr[5] = 1; // 小端
+            hdr[16..18].copy_from_slice(&e_type.to_le_bytes());
+            hdr
+        };
+        assert!(elf_is_collectable(&header(2), 20), "ET_EXEC");
+        assert!(elf_is_collectable(&header(3), 20), "ET_DYN");
+        assert!(!elf_is_collectable(&header(1), 20), "ET_REL 是 .o");
+        assert!(!elf_is_collectable(&header(4), 20), "ET_CORE 是 core dump");
+        // 读不全的头保守保留。
+        assert!(elf_is_collectable(&header(2), 8));
+    }
+
+    /// 扩展名清单：脚本 / 桌面项 / 压缩包 / 带宏文档都要命中，普通数据文件不命中。
+    #[test]
+    fn risky_extensions_cover_scripts_units_and_archives() {
+        for name in [
+            "install.sh",
+            "backup.py",
+            "app.js",
+            "libfoo.so.1.2.3",
+            "unit.service",
+            "app.desktop",
+            "data.zip",
+            "pkg.deb",
+            "report.pdf",
+            "sheet.xlsm",
+            "tool.AppImage",
+            "module.ko",
+        ] {
+            assert!(
+                has_risky_extension(std::path::Path::new(name)),
+                "{name} 应被当作有风险的文件类型"
+            );
+        }
+        for name in [
+            "notes.txt",
+            "photo.jpg",
+            "main.rs",
+            "README",
+            "libfoo.dylib",
+        ] {
+            assert!(
+                !has_risky_extension(std::path::Path::new(name)),
+                "{name} 不该只靠扩展名就被收集"
+            );
+        }
+        // 大小写不敏感。
+        assert!(has_risky_extension(std::path::Path::new("SETUP.SH")));
+    }
+
+    /// 无扩展名 + `#!` 头：Linux 上最典型的"下载即用"脚本形态，必须收。
+    #[test]
+    fn risky_file_accepts_shebang_without_extension() {
+        let dir = std::env::temp_dir().join(format!("clv3000_risky_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let script = dir.join("runme");
+        std::fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
+        assert!(is_risky_file(&script));
+
+        let plain = dir.join("README");
+        std::fs::write(&plain, "just some notes\n").unwrap();
+        assert!(!is_risky_file(&plain), "普通文本不该浪费一次 ClamAV 扫描");
+
+        // 扩展名命中就收，不要求可执行位（下载下来的 .sh 常常没有 +x）。
+        let dropped = dir.join("dropped.sh");
+        std::fs::write(&dropped, "rm -rf /\n").unwrap();
+        assert!(is_risky_file(&dropped));
+
+        // 未知扩展名 + 二进制噪声：不收。
+        let blob = dir.join("blob.dat");
+        std::fs::write(&blob, [0u8, 1, 2, 3, 4, 5, 6, 7]).unwrap();
+        assert!(!is_risky_file(&blob));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
