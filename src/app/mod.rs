@@ -25,5 +25,6 @@ pub(crate) enum Page {
     QuickScan,
     VirusDb,
     FullScan,
+    History,
     Settings,
 }

@@ -15,6 +15,7 @@
 
 use super::engine;
 use super::{CancelFlag, PathSource, ScanEvent};
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::Sender;
 use std::time::Instant;
@@ -82,13 +83,27 @@ impl WalkListWriter {
 }
 
 /// 阻塞执行，调用者需要自己 spawn 一个线程来跑它。
-pub fn run(tx: Sender<ScanEvent>, cancel: CancelFlag, include_removable: bool) {
+// 8 个参数就是「全盘扫描要扫什么、怎么扫」的完整输入（事件通道、取消标记、
+// 可移动盘、深度模式、额外根目录、排除目录、守护进程、病毒库档位）。打包成
+// 结构体只会把同一份清单挪到另一个类型里，调用点反而更难一眼看全。
+#[allow(clippy::too_many_arguments)]
+pub fn run(
+    tx: Sender<ScanEvent>,
+    cancel: CancelFlag,
+    include_removable: bool,
+    deep_mode: bool,
+    extra_roots: Vec<PathBuf>,
+    exclude_paths: Vec<PathBuf>,
+    use_daemon: bool,
+    profile: crate::config::DatabaseProfile,
+) {
     let start = Instant::now();
 
     // 1. 遍历磁盘，收集所有待扫文件路径（期间发 WalkProgress 驱动 UI）。walk 边发现
     //    边流式落盘，只拿回 (临时文件路径, 条数)。
     let (source, total_files) = {
-        let (path, count) = real_linux::walk(&tx, &cancel, include_removable);
+        let (path, count) =
+            real_linux::walk(&tx, &cancel, include_removable, extra_roots, exclude_paths);
         (PathSource::File { path, count }, count)
     };
 
@@ -124,13 +139,56 @@ pub fn run(tx: Sender<ScanEvent>, cancel: CancelFlag, include_removable: bool) {
     });
 
     // 2. 交给 engine 扫描。
-    engine::run(source, tx, cancel);
+    engine::run(source, tx, cancel, deep_mode, use_daemon, profile);
 }
 
-/// 扫描一个用户指定的单个文件或文件夹——桌面文件管理器的「打开方式」/
-/// `--scan-path` 命令行参数触发，不是全盘。阻塞执行，调用者需要自己 spawn 一个
-/// 线程来跑它（跟 `run` 一致）。
-pub fn run_single_target(tx: Sender<ScanEvent>, cancel: CancelFlag, target: std::path::PathBuf) {
+/// 对一批已知路径做一次扫描（威胁复验 / 「Retry unscannable」）。
+///
+/// 为什么不复用 `run_single_target` 逐个扫：每次 spawn 都要重新加载一遍病毒库
+/// （几秒级），几十个文件就会变成几分钟的空等。这里把它们塞进同一个
+/// `--file-list`，一个 clamscan 进程扫完。
+pub fn run_paths(
+    tx: Sender<ScanEvent>,
+    cancel: CancelFlag,
+    paths: Vec<PathBuf>,
+    deep_mode: bool,
+    use_daemon: bool,
+    profile: crate::config::DatabaseProfile,
+) {
+    let start = Instant::now();
+    if paths.is_empty() {
+        let _ = tx.send(ScanEvent::Finished {
+            scanned: 0,
+            elapsed: start.elapsed(),
+            cancelled: false,
+        });
+        return;
+    }
+    let _ = tx.send(ScanEvent::ScanStarted {
+        total: Some(paths.len()),
+    });
+    engine::run(
+        PathSource::InMemory(paths),
+        tx,
+        cancel,
+        deep_mode,
+        use_daemon,
+        profile,
+    );
+}
+
+/// 用户显式选中的目标（文件管理器「打开方式」/ `--scan-path` / 应用内自定义）：
+/// 不按 ELF 过滤，收目录下所有常规文件，让脚本 / 文档 / 压缩包载荷也能被 deep
+/// mode 的 clamscan 检出。阻塞执行，调用者需要自己 spawn 一个线程来跑它。
+pub fn run_custom_target(
+    tx: Sender<ScanEvent>,
+    cancel: CancelFlag,
+    target: std::path::PathBuf,
+    deep_mode: bool,
+    exclude_paths: Vec<PathBuf>,
+    use_daemon: bool,
+    profile: crate::config::DatabaseProfile,
+) {
     let start = Instant::now();
 
     if !target.exists() {
@@ -150,7 +208,7 @@ pub fn run_single_target(tx: Sender<ScanEvent>, cancel: CancelFlag, target: std:
     let (source, total_files) = if target.is_file() {
         (PathSource::InMemory(vec![target]), 1)
     } else {
-        let (path, count) = real_linux::walk_single(&tx, &cancel, &target);
+        let (path, count) = real_linux::walk_single(&tx, &cancel, &target, exclude_paths);
         (PathSource::File { path, count }, count)
     };
 
@@ -181,7 +239,7 @@ pub fn run_single_target(tx: Sender<ScanEvent>, cancel: CancelFlag, target: std:
     let _ = tx.send(ScanEvent::ScanStarted {
         total: Some(total_files),
     });
-    engine::run(source, tx, cancel);
+    engine::run(source, tx, cancel, deep_mode, use_daemon, profile);
 }
 
 /// Linux：根 `/` + 本地块设备挂载点；按 **ELF 魔数 + `e_type`** 识别可执行文件 /
@@ -216,6 +274,8 @@ mod real_linux {
         tx: &Sender<ScanEvent>,
         cancel: &CancelFlag,
         last_reported: &mut usize,
+        exclude_paths: &[PathBuf],
+        collect_all: bool,
     ) -> bool {
         use std::os::unix::fs::MetadataExt;
 
@@ -246,7 +306,7 @@ mod real_linux {
                 // `/snap`、`/media`、`/dev`…，`/dev` 是别的文件系统、没被
                 // 压栈，`filter_entry` 对它的 `skip_current_dir()` 弹掉了根
                 // 目录，遍历立刻结束，一个文件都没收到。
-                if entry.depth() > 0 && should_prune_dir(&entry, root_dev) {
+                if entry.depth() > 0 && should_prune_dir(&entry, root_dev, exclude_paths) {
                     walker.skip_current_dir();
                 }
                 continue;
@@ -255,15 +315,17 @@ mod real_linux {
                 continue;
             }
             let path = entry.path();
-            if !is_elf_candidate(&entry) {
-                continue;
-            }
-            // 空文件不可能是合法 ELF，跳过 `open`。
-            if entry.metadata().map(|m| m.len()).unwrap_or(1) == 0 {
-                continue;
-            }
-            if !super::super::is_collectable_elf(path) {
-                continue;
+            if !collect_all {
+                if !is_elf_candidate(&entry) {
+                    continue;
+                }
+                // 空文件不可能是合法 ELF，跳过 `open`。
+                if entry.metadata().map(|m| m.len()).unwrap_or(1) == 0 {
+                    continue;
+                }
+                if !super::super::is_collectable_elf(path) {
+                    continue;
+                }
             }
             writer.push(path);
             report_walk_progress(tx, writer.count, last_reported);
@@ -277,8 +339,15 @@ mod real_linux {
     /// walkdir 不会把跨设备目录压栈，此时调用 `skip_current_dir()` 会误弹父目录
     /// 并提前终止遍历（见 `walk_root` 的注释）。同设备的判定与 walkdir 内部
     /// 「是否压栈」的判定一致，因此这里返回 true 时弹栈弹的一定是它自己。
-    fn should_prune_dir(entry: &walkdir::DirEntry, root_dev: Option<u64>) -> bool {
-        if entry.file_name() != std::ffi::OsStr::new(".git") && !is_excluded(entry.path()) {
+    fn should_prune_dir(
+        entry: &walkdir::DirEntry,
+        root_dev: Option<u64>,
+        exclude_paths: &[PathBuf],
+    ) -> bool {
+        if entry.file_name() != std::ffi::OsStr::new(".git")
+            && !is_excluded(entry.path())
+            && !exclude_paths.iter().any(|p| entry.path().starts_with(p))
+        {
             return false;
         }
         use std::os::unix::fs::MetadataExt;
@@ -290,13 +359,30 @@ mod real_linux {
         tx: &Sender<ScanEvent>,
         cancel: &CancelFlag,
         include_removable: bool,
+        extra_roots: Vec<PathBuf>,
+        exclude_paths: Vec<PathBuf>,
     ) -> (PathBuf, usize) {
-        let roots = local_drive_roots(include_removable);
+        let mut roots = local_drive_roots(include_removable);
+        // 用户自定义的额外根目录（如 `/mnt/data`）：去重后追加。只有真实存在的目录
+        // 才加入，避免用户手误路径把 walk 变成空跑。
+        for root in extra_roots {
+            if root.is_dir() && !roots.contains(&root) {
+                roots.push(root);
+            }
+        }
         let mut writer = WalkListWriter::create();
         let mut last_reported = 0usize;
 
         for root in roots {
-            if !walk_root(&root, &mut writer, tx, cancel, &mut last_reported) {
+            if !walk_root(
+                &root,
+                &mut writer,
+                tx,
+                cancel,
+                &mut last_reported,
+                &exclude_paths,
+                false,
+            ) {
                 break;
             }
         }
@@ -304,19 +390,29 @@ mod real_linux {
         writer.finish()
     }
 
-    /// 桌面文件管理器「打开方式」/`--scan-path` 指定的单个文件夹：只遍历这一个
-    /// 根目录，不枚举挂载点。
+    /// 用户显式选中的单个文件夹（文件管理器「打开方式」/`--scan-path`/应用内
+    /// 自定义目标）：只遍历这一个根目录，不枚举挂载点；收集**所有**常规文件
+    /// （不按 ELF 过滤——用户点名扫这个目录，脚本/文档/压缩包也要看）。
     pub fn walk_single(
         tx: &Sender<ScanEvent>,
         cancel: &CancelFlag,
         target: &Path,
+        exclude_paths: Vec<PathBuf>,
     ) -> (PathBuf, usize) {
         let mut writer = WalkListWriter::create();
         let mut last_reported = 0usize;
         // 复用 `walk_root`：它内部固定 `same_file_system(true)`。对用户显式选中的
         // 目录来说，这会漏掉挂在其下的其它挂载点，但那种情况极罕见；换来的是与
         // 全盘扫描完全一致的剪枝/过滤行为，也避免扫进目标目录里的网络挂载。
-        walk_root(target, &mut writer, tx, cancel, &mut last_reported);
+        walk_root(
+            target,
+            &mut writer,
+            tx,
+            cancel,
+            &mut last_reported,
+            &exclude_paths,
+            true,
+        );
         report_walk_progress(tx, writer.count, &mut last_reported);
         writer.finish()
     }
@@ -464,11 +560,11 @@ mod real_linux {
                 .expect("应遍历到 .git 目录");
 
             assert!(
-                should_prune_dir(git_entry, Some(root_dev)),
+                should_prune_dir(git_entry, Some(root_dev), &[]),
                 "同设备的 .git 目录应整棵剪枝"
             );
             assert!(
-                !should_prune_dir(git_entry, Some(root_dev.wrapping_add(1))),
+                !should_prune_dir(git_entry, Some(root_dev.wrapping_add(1)), &[]),
                 "跨设备目录不会被 walkdir 压栈，绝不能对它调用 skip_current_dir"
             );
 

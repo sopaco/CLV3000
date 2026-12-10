@@ -10,22 +10,37 @@
 //! 看门狗、基因缓存）是完全共享的。Linux 上：
 //! - 调 `clamscan`（系统安装 / 随包内置 / PATH 兜底），`--scan-elf=yes`（**必须开**，
 //!   Linux 的可执行文件就是 ELF）、`--scan-pe=no`（Linux 没有 PE）。
-//! - 病毒库目录通过 `paths::resolved_clamav_database_dir()` 显式传给 `--database=`，
-//!   优先用内置/系统安装/用户级 `~/.clamav`，不依赖 clamscan 编译期默认目录。
+//! - 病毒库按用户选的档位（[`crate::config::DatabaseProfile`]）逐文件传给
+//!   `--database=`：只加载 daily 时不会顺带把 main 也读进内存。
 
 use super::{CancelFlag, PathSource, ScanEvent};
+use crate::config::DatabaseProfile;
 use std::sync::mpsc::Sender;
 
 /// 消费 `source` 里的路径，交给扫描引擎处理，结果通过 `tx` 发出去。
 ///
+/// `use_daemon`：允许走常驻 clamd（`clamdscan`）时优先用它——省掉每次扫描
+/// 重新加载病毒库的时间；不可用时自动退回独立 `clamscan`。
+///
+/// `profile`：加载哪一档病毒库（见 [`DatabaseProfile`]）。
+///
 /// 这个函数是阻塞的，调用者需要自己在后台线程里跑它。
-pub fn run(source: PathSource, tx: Sender<ScanEvent>, cancel: CancelFlag) {
-    real::run(source, tx, cancel);
+pub fn run(
+    source: PathSource,
+    tx: Sender<ScanEvent>,
+    cancel: CancelFlag,
+    deep_mode: bool,
+    use_daemon: bool,
+    profile: DatabaseProfile,
+) {
+    real::run(source, tx, cancel, deep_mode, use_daemon, profile);
 }
 
 mod real {
     use super::super::cache;
-    use super::super::{CancelFlag, PathSource, ScanEvent};
+    use super::super::clamd;
+    use super::super::{CancelFlag, IncompleteReason, PathSource, ScanEvent};
+    use crate::config::DatabaseProfile;
     use crate::paths;
     use std::collections::HashMap;
     use std::io::{BufRead, BufReader, Write};
@@ -36,12 +51,24 @@ mod real {
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
+    /// 本批文件由谁来扫。
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum ClamBackend {
+        /// 独立 clamscan：每次重新加载病毒库，但支持全部扫描开关（深度模式）。
+        Standalone,
+        /// 常驻 clamd：`clamdscan` 通过本地 socket 提交任务，无需重复加载库。
+        Clamd { conf: PathBuf },
+    }
+
     /// 预筛结束后、在当前（已由调用者放到后台的）线程上同步执行的 clamscan 批次。
     struct ClamscanWork {
         to_scan: Vec<PathBuf>,
         hash_by_path: HashMap<String, String>,
         cache: cache::ScanCache,
         scanned: usize,
+        deep_mode: bool,
+        /// 病毒库档位是否要求 bytecode 启发式（独立 clamscan 的 `--bytecode=`）。
+        bytecode: bool,
     }
 
     /// `run_clamscan_batch` 的返回值：本批扫描数、更新后的缓存、可选的 stderr 输出。
@@ -50,12 +77,34 @@ mod real {
     /// 大于这个体积的文件不进缓存（避免无谓地哈希大文件）；它们仍会被 ClamAV 正常扫描。
     const CACHE_SKIP_SIZE: u64 = 64 * 1024 * 1024;
 
-    pub fn run(source: PathSource, tx: Sender<ScanEvent>, cancel: CancelFlag) {
+    /// clamscan `--max-filesize` 的阈值（字节），必须与 `apply_scan_flags` 里传的
+    /// 参数一致。超过阈值的文件 ClamAV 会**跳过并输出 `OK`**（即"假定干净"），
+    /// 从结果行上完全看不出没扫过。所以预筛阶段要用同一阈值主动判为"未完整扫描"，
+    /// 不然超大文件就是一个静默的检测缺口。
+    const MAX_FILESIZE_FAST: u64 = 100 * 1024 * 1024;
+    const MAX_FILESIZE_DEEP: u64 = 1000 * 1024 * 1024;
+
+    fn max_filesize(deep_mode: bool) -> u64 {
+        if deep_mode {
+            MAX_FILESIZE_DEEP
+        } else {
+            MAX_FILESIZE_FAST
+        }
+    }
+
+    pub fn run(
+        source: PathSource,
+        tx: Sender<ScanEvent>,
+        cancel: CancelFlag,
+        deep_mode: bool,
+        use_daemon: bool,
+        profile: DatabaseProfile,
+    ) {
         let start = Instant::now();
         // 已扫文件计数：缓存命中的文件也会在这里累加，UI 进度才对得上总数。
         let mut scanned: usize = 0;
 
-        if !paths::clamscan_available() {
+        if !paths::clamscan_available() && !paths::clamdscan_available() {
             let _ = tx.send(ScanEvent::Error(format!(
                 "Scan engine not found: {}\nMake sure ClamAV is installed (or bundled in the clamav/ directory).",
                 paths::clamscan_path().display()
@@ -90,16 +139,21 @@ mod real {
         }
 
         // ── 文件基因缓存：按内容哈希复用上次结果，重复扫描近乎免费 ──
-        let cache_path = paths::app_data_dir().join("scan_cache.tsv");
+        // 深度模式用独立的缓存文件：深度模式解析脚本/文档/压缩包，判定范围比
+        // 默认 ELF-only 扫描广，共用缓存会让"快扫判干净"的错误结论污染深度扫描。
+        let cache_name = if deep_mode {
+            "scan_cache_deep.tsv"
+        } else {
+            "scan_cache.tsv"
+        };
+        let cache_path = paths::app_data_dir().join(cache_name);
         paths::ensure_dir(&paths::app_data_dir());
-        // 解析真实可用的病毒库目录：缓存以"所用库目录 + 版本"为身份，库变了自动失效。
-        // 没有可用库目录时退回内置路径（此时扫描多半会因 clamscan 找不到库而报错，属正常拦截）。
-        let resolved_db = paths::resolved_clamav_database_dir();
-        let effective_db = resolved_db
-            .clone()
-            .unwrap_or_else(paths::clamav_database_dir);
+        // 解析「这次扫描要加载哪些库文件」。缓存身份必须用**这批文件**而不是
+        // 整个库目录：档位（daily / main+daily / daily+bytecode）切换后加载的
+        // 签名数量差一个数量级，只按目录算版本会让旧的"clean"判定继续命中。
+        let selection = paths::resolve_database(profile);
         // 缓存不可用不会阻断扫描：open 内部失败会退化为空缓存，insert 失败也会静默忽略。
-        let mut cache = cache::ScanCache::open(&cache_path, &effective_db);
+        let mut cache = cache::ScanCache::open_for_files(&cache_path, &selection.files);
 
         // 预筛：缓存/签名可即时判定的立刻发 `FileScanned`，需 clamscan 的记入
         // 待扫列表——对用户呈现为统一的「逐文件检测」进度。多核机器上并行跑
@@ -107,7 +161,8 @@ mod real {
         // 不共享任何可变缓存状态（教训见 `cache::CacheSnapshot` 的文档），这里
         // 传 `&mut cache` 只是给它"跑完之后把新学到的记录写回来"，不会被多线程
         // 并发访问。
-        let (to_scan, hash_by_path, prescanned) = prescan(&paths, &tx, &cancel, &mut cache);
+        let (to_scan, hash_by_path, prescanned) =
+            prescan(&paths, &tx, &cancel, &mut cache, deep_mode);
         scanned += prescanned;
 
         let pending = to_scan.len();
@@ -123,16 +178,32 @@ mod real {
             return;
         }
 
+        // 选定本批的执行后端。深度模式的解析开关（归档/文档/bytecode）是
+        // daemon 侧配置，clamdscan 无法逐次覆盖；为保住深度模式的语义，深扫
+        // 一律走独立 clamscan。普通扫描能用常驻 clamd 就用，省下几秒加载时间。
+        let backend = if use_daemon && !deep_mode {
+            match clamd::ensure_for_scan(profile) {
+                Ok(backend) => ClamBackend::Clamd { conf: backend.conf },
+                // 守护进程起不来不阻断扫描：退回独立引擎，只是慢。
+                Err(_) => ClamBackend::Standalone,
+            }
+        } else {
+            ClamBackend::Standalone
+        };
+
         let (final_scanned, final_cache, stderr) = run_clamscan_batch(
             ClamscanWork {
                 to_scan,
                 hash_by_path,
                 cache,
                 scanned,
+                deep_mode,
+                bytecode: profile.bytecode(),
             },
+            backend,
             &tx,
             &cancel,
-            &resolved_db,
+            &selection,
         );
         finish_scan(
             start,
@@ -185,6 +256,9 @@ mod real {
     enum PrescanOutcome {
         /// 缓存/签名已判定，已经发出 `FileScanned`，不需要 clamscan 再扫一遍。
         Resolved,
+        /// 枚举完成到预筛之间文件消失了（进程退出、并发删除/替换）。静默跳过：
+        /// 交给 clamscan 只会换来一条 "No such file"，被误计成"未能扫描"。
+        Vanished,
         /// 需要交给 clamscan；`hash` 是"算出来了、体积也没超限"的内容哈希——
         /// clamscan 给出结果后要用它把新结果回写缓存（见 `run_clamscan_batch`）。
         /// 大文件跳过哈希、或者读文件失败时为 `None`，不参与后续缓存回写。
@@ -209,6 +283,7 @@ mod real {
         snapshot: &cache::CacheSnapshot,
         tx: &Sender<ScanEvent>,
         writes: &mut Vec<CacheWrite>,
+        max_filesize: u64,
     ) -> PrescanOutcome {
         let path_str = p.display().to_string();
         let _ = tx.send(ScanEvent::ScanningFile {
@@ -217,8 +292,33 @@ mod real {
 
         let meta = match std::fs::metadata(p) {
             Ok(m) => m,
-            Err(_) => return PrescanOutcome::NeedsScan { hash: None },
+            // 枚举之后、真正扫之前文件没了：进程退出、临时文件被删，都属正常
+            // 竞态。交给 clamscan 只会得到一条 "No such file"，被当成检测缺口
+            // （闪电扫描里几百条这种幻影路径就是它）。静默跳过。
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return PrescanOutcome::Vanished;
+            }
+            // 文件还在但读不了（权限/I-O 错误）——这是真实缺口，必须让用户看见。
+            Err(_) => {
+                let _ = tx.send(ScanEvent::FileScanned {
+                    path: path_str,
+                    infected: None,
+                    incomplete: Some(IncompleteReason::Inaccessible),
+                });
+                return PrescanOutcome::Resolved;
+            }
         };
+
+        // ClamAV 对超过 `--max-filesize` 的文件**直接跳过并报 `OK`**（假定干净），
+        // 结果行上看不出没扫过。按同一阈值主动判为"未完整扫描"，避免静默缺口。
+        if meta.len() > max_filesize {
+            let _ = tx.send(ScanEvent::FileScanned {
+                path: path_str,
+                infected: None,
+                incomplete: Some(IncompleteReason::TooLarge),
+            });
+            return PrescanOutcome::Resolved;
+        }
         if meta.len() > CACHE_SKIP_SIZE {
             return PrescanOutcome::NeedsScan { hash: None };
         }
@@ -233,12 +333,17 @@ mod real {
             None => {
                 let h = cache::file_hash(p);
                 if let Some(h) = &h {
-                    writes.push(CacheWrite::PathHash {
-                        path: path_str.clone(),
-                        size,
-                        mtime_ns,
-                        hash: h.clone(),
-                    });
+                    // `/proc/<pid>/root/...` 是跨命名空间路径：PID 一变路径就失效，
+                    // 存进"路径 → 哈希"表只会制造一堆永远命中不了的条目，把真正
+                    // 稳定的全盘路径挤出去。内容哈希本身仍会经 `cache.insert` 复用。
+                    if !path_str.starts_with("/proc/") {
+                        writes.push(CacheWrite::PathHash {
+                            path: path_str.clone(),
+                            size,
+                            mtime_ns,
+                            hash: h.clone(),
+                        });
+                    }
                 }
                 h
             }
@@ -253,6 +358,7 @@ mod real {
             let _ = tx.send(ScanEvent::FileScanned {
                 path: path_str,
                 infected,
+                incomplete: None,
             });
             return PrescanOutcome::Resolved;
         }
@@ -281,6 +387,7 @@ mod real {
         snapshot: &cache::CacheSnapshot,
         tx: &Sender<ScanEvent>,
         cancel: &CancelFlag,
+        max_filesize: u64,
     ) -> PrescanChunkRaw {
         let mut to_scan = Vec::new();
         let mut hash_by_path = HashMap::new();
@@ -290,8 +397,10 @@ mod real {
             if cancel.load(Ordering::SeqCst) {
                 break;
             }
-            match prescan_one(p, snapshot, tx, &mut writes) {
+            match prescan_one(p, snapshot, tx, &mut writes, max_filesize) {
                 PrescanOutcome::Resolved => scanned += 1,
+                // 消失的文件既没扫也不构成缺口：不计入 scanned。
+                PrescanOutcome::Vanished => {}
                 PrescanOutcome::NeedsScan { hash } => {
                     if let Some(hash) = hash {
                         hash_by_path.insert(p.display().to_string(), hash);
@@ -340,12 +449,14 @@ mod real {
         tx: &Sender<ScanEvent>,
         cancel: &CancelFlag,
         cache: &mut cache::ScanCache,
+        deep_mode: bool,
     ) -> PrescanChunkResult {
         let snapshot = cache.snapshot();
         let worker_count = prescan_worker_count(paths.len());
+        let max_filesize = max_filesize(deep_mode);
 
         let (to_scan, hash_by_path, scanned, writes) = if worker_count <= 1 {
-            prescan_chunk(paths, &snapshot, tx, cancel)
+            prescan_chunk(paths, &snapshot, tx, cancel, max_filesize)
         } else {
             let chunk_size = paths.len().div_ceil(worker_count).max(1);
             let results: Mutex<Vec<PrescanChunkRaw>> = Mutex::new(Vec::with_capacity(worker_count));
@@ -357,7 +468,7 @@ mod real {
                     let results = &results;
                     let snapshot = &snapshot;
                     scope.spawn(move || {
-                        let local = prescan_chunk(chunk, snapshot, &tx, cancel);
+                        let local = prescan_chunk(chunk, snapshot, &tx, cancel, max_filesize);
                         // 这里是并行阶段唯一的一次上锁——每个 worker 只在整块
                         // 分片处理完之后才锁一次 `results` 把结果推进去，跟
                         // "每个文件锁几次"完全是两个数量级的竞争强度，不会重现
@@ -397,18 +508,63 @@ mod real {
         (to_scan, hash_by_path, scanned)
     }
 
-    /// 执行 clamscan 批次。每次 spawn 都是新进程，须重新加载病毒库（约数秒）；
-    /// 与预筛是否并行无关——子进程退出后内存中的库即释放。
+    /// 构造本批扫描要执行的命令。抽成函数便于单测断言参数（尤其是
+    /// `clamdscan` 要求 `--config-file` 必须是**第一个**参数这一坑）。
+    fn build_engine_command(
+        backend: &ClamBackend,
+        deep_mode: bool,
+        bytecode: bool,
+        file_list: &Path,
+        selection: &paths::DatabaseSelection,
+    ) -> Command {
+        match backend {
+            ClamBackend::Standalone => {
+                let mut cmd = Command::new(paths::clamscan_path());
+                cmd.arg("--no-summary")
+                    .arg("-v")
+                    .arg("--stdout")
+                    .arg(format!("--file-list={}", file_list.display()));
+                // 逐文件点名：`--database=<目录>` 会把目录里所有库都加载进来，
+                // 用户选的档位就失效了。空列表（没装库）时不传，交给 clamscan
+                // 自己的默认目录去报错——错误信息比我们猜的更准。
+                for db in &selection.files {
+                    cmd.arg(format!("--database={}", db.display()));
+                }
+                apply_scan_flags(&mut cmd, deep_mode, bytecode);
+                cmd
+            }
+            ClamBackend::Clamd { conf } => {
+                let mut cmd = Command::new(paths::clamdscan_path());
+                // clamdscan 明确要求 --config-file 是第一个参数。
+                cmd.arg(format!("--config-file={}", conf.display()));
+                cmd.arg("--no-summary")
+                    .arg("--stdout")
+                    .arg("--fdpass")
+                    .arg(format!("--file-list={}", file_list.display()));
+                // 注意：`clamdscan` 会**忽略**所有引擎/限制类参数（大小上限、
+                // 归档开关都属于 daemon 配置），传了只会制造“我设了限制”的
+                // 错觉。限制与病毒库档位由我们生成的 clamd.conf 保证。深度模式
+                // 本来就不会走到这里。
+                cmd
+            }
+        }
+    }
+
+    /// 执行一批文件扫描。独立 `clamscan` 每次 spawn 都要重新加载病毒库（约数秒）；
+    /// 常驻 `clamd`（`clamdscan`）则把任务提交给已经在内存里持有病毒库的守护进程。
     fn run_clamscan_batch(
         work: ClamscanWork,
+        backend: ClamBackend,
         tx: &Sender<ScanEvent>,
         cancel: &CancelFlag,
-        resolved_db: &Option<PathBuf>,
+        selection: &paths::DatabaseSelection,
     ) -> ClamscanOutcome {
         let mut scanned = work.scanned;
         let mut cache = work.cache;
         let to_scan = work.to_scan;
         let hash_by_path = work.hash_by_path;
+        let deep_mode = work.deep_mode;
+        let bytecode = work.bytecode;
         let pending = to_scan.len();
 
         let _ = tx.send(ScanEvent::EngineLoading { remaining: pending });
@@ -420,15 +576,7 @@ mod real {
             return (scanned, cache, None);
         }
 
-        let mut cmd = Command::new(paths::clamscan_path());
-        cmd.arg("--no-summary")
-            .arg("-v")
-            .arg("--stdout")
-            .arg(format!("--file-list={}", temp_path.display()));
-        if let Some(db) = resolved_db {
-            cmd.arg(format!("--database={}", db.display()));
-        }
-        apply_scan_flags(&mut cmd);
+        let mut cmd = build_engine_command(&backend, deep_mode, bytecode, &temp_path, selection);
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
         let mut child = match cmd.spawn() {
@@ -494,7 +642,7 @@ mod real {
             if let Some((path, status)) = rsplit_result_line(&line) {
                 let verdict = parse_verdict(status);
                 // 只有真正扫过的文件（干净或检出）才写缓存；`Unscannable`（clamscan
-                // 报 "Empty file"/"Access denied" 之类，没能真正打开/扫描这个文件）
+                // 报 "Access denied"/"No such file" 之类，没能真正打开/扫描这个文件）
                 // 绝不能被记成"clean"——否则下次遇到同一份内容会直接跳过 ClamAV，
                 // 把"没扫成"永久当成"扫过且安全"，缓存 TTL 到期前都揪不出真的威胁。
                 if !matches!(verdict, ScanVerdict::Unscannable)
@@ -507,13 +655,15 @@ mod real {
                     cache.insert(hash, &result);
                 }
                 scanned += 1;
-                let infected = match verdict {
-                    ScanVerdict::Infected(name) => Some(name),
-                    ScanVerdict::Clean | ScanVerdict::Unscannable => None,
+                let (infected, incomplete) = match verdict {
+                    ScanVerdict::Infected(name) => (Some(name), None),
+                    ScanVerdict::Clean => (None, None),
+                    ScanVerdict::Unscannable => (None, Some(IncompleteReason::Inaccessible)),
                 };
                 let _ = tx.send(ScanEvent::FileScanned {
                     path: path.to_string(),
                     infected,
+                    incomplete,
                 });
             }
         }
@@ -583,10 +733,14 @@ mod real {
     }
 
     /// clamscan 对一个文件给出的三种可能结果。区分 `Unscannable` 是关键——它覆盖
-    /// `Empty file`/`Access denied`/`Can't open file` 之类"clamscan 没能真正扫这个
-    /// 文件"的状态行，既不是 `OK` 也没有 ` FOUND` 后缀。旧实现把这类状态一律并进
-    /// "没检出" 分支，调用点又把"没检出"直接当"clean"写缓存——等于把"根本没扫"
-    /// 缓存成"扫过且干净"。
+    /// `Access denied`/`Can't open file`/`No such file` 之类"clamscan 没能真正打开
+    /// 或扫描这个文件"的状态行，既不是 `OK` 也没有 ` FOUND` 后缀。旧实现把这类
+    /// 状态一律并进"没检出"分支，调用点又把"没检出"直接当"clean"写缓存——等于把
+    /// "根本没扫"缓存成"扫过且干净"。
+    ///
+    /// `Empty file` 是唯一的例外：文件里一个字节都没有，不可能携带可执行载荷，
+    /// ClamAV 只是报告"没东西可扫"。把它归为 clean，否则每个空文件都会被算成
+    /// 一个检测缺口（实测闪电扫描里大量 `.log`/临时文件都是空的）。
     enum ScanVerdict {
         Clean,
         Infected(String),
@@ -595,7 +749,10 @@ mod real {
 
     fn parse_verdict(status: &str) -> ScanVerdict {
         let status = status.trim();
-        if status == "OK" {
+        // `Empty file` 是唯一的良性例外：文件里一个字节都没有，不可能携带可执行
+        // 载荷，ClamAV 只是报告"没东西可扫"。归为 clean，否则每个空文件都会被算成
+        // 一个检测缺口（实测闪电扫描里大量 `.log`/临时文件都是空的）。
+        if status == "OK" || status.eq_ignore_ascii_case("Empty file") {
             ScanVerdict::Clean
         } else if let Some(name) = status.strip_suffix(" FOUND") {
             ScanVerdict::Infected(name.to_string())
@@ -604,30 +761,67 @@ mod real {
         }
     }
 
-    /// 速度优化相关的扫描开关。跳过与可执行文件无关的格式，并对 ELF 解析微调。
-    fn apply_scan_flags(cmd: &mut Command) {
+    /// 速度优化相关的扫描开关。默认只扫 ELF；`deep_mode` 打开全部格式解析与
+    /// bytecode/PUA，并放宽大小/单文件超时——用于「深度模式」和自定义目录扫描，
+    /// 能覆盖脚本/文档载荷与拆包木马，代价是明显更慢。
+    ///
+    /// `bytecode`：用户选了启发式病毒库档位。快速模式平时关 bytecode（JIT 编译
+    /// 执行是单文件耗时杀手），但启发式档的库里就是 `.cbc` 规则——再关掉等于
+    /// 用户选了启发式却一条规则都不跑，所以这一档必须打开。
+    fn apply_scan_flags(cmd: &mut Command, deep_mode: bool, bytecode: bool) {
         // ELF 解析：Linux 的可执行文件/共享库就是 ELF，必须开。
         cmd.arg("--scan-elf=yes");
 
-        // 关闭 bytecode（单文件耗时杀手：JIT 编译+模拟执行，最多 5s）与 PUA 签名匹配。
-        cmd.arg("--scan-archive=no") // 目标是独立可执行文件，非自解压包
-            .arg("--scan-mail=no")
-            .arg("--scan-pdf=no")
-            .arg("--scan-html=no")
-            .arg("--scan-xmldocs=no")
-            .arg("--scan-swf=no")
-            .arg("--scan-hwp3=no")
-            .arg("--scan-onenote=no")
-            .arg("--scan-image=no")
-            .arg("--scan-image-fuzzy-hash=no")
-            .arg("--phishing-sigs=no")
-            .arg("--phishing-scan-urls=no")
-            .arg("--bytecode=no")
-            .arg("--detect-pua=no")
-            // 大小与超时限制：跳过过大的文件、限制单文件扫描时间。
-            .arg("--max-filesize=100M")
-            .arg("--max-scansize=200M")
-            .arg("--max-scantime=5000"); // 单文件扫描超时上限 5 秒，超时则判为干净（避免个别文件拖垮整体）
+        if deep_mode {
+            cmd.arg("--scan-archive=yes")
+                .arg("--scan-mail=yes")
+                .arg("--scan-pdf=yes")
+                .arg("--scan-html=yes")
+                .arg("--scan-xmldocs=yes")
+                .arg("--scan-swf=yes")
+                .arg("--scan-hwp3=yes")
+                .arg("--scan-onenote=yes")
+                .arg("--scan-image=yes")
+                .arg("--scan-image-fuzzy-hash=yes")
+                .arg("--phishing-sigs=yes")
+                .arg("--phishing-scan-urls=yes")
+                .arg("--bytecode=yes")
+                .arg("--detect-pua=yes")
+                .arg(format!(
+                    "--max-filesize={}M",
+                    MAX_FILESIZE_DEEP / (1024 * 1024)
+                ))
+                .arg("--max-scansize=2000M")
+                .arg("--max-scantime=60000");
+        } else {
+            // 关闭 bytecode（单文件耗时杀手：JIT 编译+模拟执行，最多 5s）与 PUA 签名匹配。
+            // 启发式档例外：见函数文档。
+            cmd.arg("--scan-archive=no") // 目标是独立可执行文件，非自解压包
+                .arg("--scan-mail=no")
+                .arg("--scan-pdf=no")
+                .arg("--scan-html=no")
+                .arg("--scan-xmldocs=no")
+                .arg("--scan-swf=no")
+                .arg("--scan-hwp3=no")
+                .arg("--scan-onenote=no")
+                .arg("--scan-image=no")
+                .arg("--scan-image-fuzzy-hash=no")
+                .arg("--phishing-sigs=no")
+                .arg("--phishing-scan-urls=no")
+                .arg(if bytecode {
+                    "--bytecode=yes"
+                } else {
+                    "--bytecode=no"
+                })
+                .arg("--detect-pua=no")
+                // 大小与超时限制：跳过过大的文件、限制单文件扫描时间。
+                .arg(format!(
+                    "--max-filesize={}M",
+                    MAX_FILESIZE_FAST / (1024 * 1024)
+                ))
+                .arg("--max-scansize=200M")
+                .arg("--max-scantime=5000");
+        }
 
         // Linux 没有 PE，关掉省一次解析开销（ELF 由 ClamAV 的 ELF 解析器处理，
         // 不受 --scan-pe 开关影响）。
@@ -665,8 +859,6 @@ mod real {
             let dir = std::env::temp_dir().join("clv3000_engine_test_parallel");
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
-            let db_dir = dir.join("db"); // 空目录，dbrev 确定且稳定
-            std::fs::create_dir_all(&db_dir).unwrap();
 
             // 造够多文件、确保触发并行分支（PRESCAN_MIN_FILES_PER_WORKER=32，
             // 总数需 ≥ 64 才会尝试并行；200 个在多核机器上必然分给 >1 个 worker）。
@@ -676,13 +868,14 @@ mod real {
             let (tx, _rx) = std::sync::mpsc::channel();
             let cancel = crate::scan::new_cancel_flag();
 
-            let mut cache_a = cache::ScanCache::open(&dir.join("cache_a.tsv"), &db_dir);
-            let (to_scan_par, hash_par, scanned_par) = prescan(&paths, &tx, &cancel, &mut cache_a);
+            let mut cache_a = cache::ScanCache::open_for_files(&dir.join("cache_a.tsv"), &[]);
+            let (to_scan_par, hash_par, scanned_par) =
+                prescan(&paths, &tx, &cancel, &mut cache_a, false);
 
-            let cache_b = cache::ScanCache::open(&dir.join("cache_b.tsv"), &db_dir);
+            let cache_b = cache::ScanCache::open_for_files(&dir.join("cache_b.tsv"), &[]);
             let snapshot_b = cache_b.snapshot();
             let (to_scan_seq, hash_seq, scanned_seq, _writes) =
-                prescan_chunk(&paths, &snapshot_b, &tx, &cancel);
+                prescan_chunk(&paths, &snapshot_b, &tx, &cancel, MAX_FILESIZE_FAST);
 
             // 冷缓存 + 未签名的临时文件：两条路径都应该把全部文件判定为
             // "需要 clamscan"，没有文件被就地判定。
@@ -728,8 +921,6 @@ mod real {
             let dir = std::env::temp_dir().join("clv3000_engine_test_cache_reuse");
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
-            let db_dir = dir.join("db");
-            std::fs::create_dir_all(&db_dir).unwrap();
 
             const N: usize = 10;
             let paths = make_temp_files(&dir, N);
@@ -740,8 +931,9 @@ mod real {
             // 第一轮：冷缓存，全部落进 to_scan；模拟 clamscan 扫完把结果回写
             // 缓存（跟 `run_clamscan_batch` 里"OK → clean"的逻辑一致）。
             {
-                let mut cache = cache::ScanCache::open(&cache_path, &db_dir);
-                let (to_scan, hash_by_path, scanned) = prescan(&paths, &tx, &cancel, &mut cache);
+                let mut cache = cache::ScanCache::open_for_files(&cache_path, &[]);
+                let (to_scan, hash_by_path, scanned) =
+                    prescan(&paths, &tx, &cancel, &mut cache, false);
                 assert_eq!(to_scan.len(), N);
                 assert_eq!(scanned, 0);
                 for p in &to_scan {
@@ -754,8 +946,9 @@ mod real {
             // 第二轮：重新 open（模拟下一次扫描），缓存里已经有这批文件的记录——
             // 应该全部被就地判定为 clean，不再进 to_scan。
             {
-                let mut cache = cache::ScanCache::open(&cache_path, &db_dir);
-                let (to_scan, _hash_by_path, scanned) = prescan(&paths, &tx, &cancel, &mut cache);
+                let mut cache = cache::ScanCache::open_for_files(&cache_path, &[]);
+                let (to_scan, _hash_by_path, scanned) =
+                    prescan(&paths, &tx, &cancel, &mut cache, false);
                 assert_eq!(
                     to_scan.len(),
                     0,
@@ -765,6 +958,154 @@ mod real {
             }
 
             let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// clamscan 的状态行分类：`Empty file` 必须是 clean（没东西可扫，不是缺口），
+        /// 打不开/不存在的必须是缺口，` FOUND` 必须带出病毒名。
+        #[test]
+        fn verdict_classification_matches_clamscan_statuses() {
+            assert!(matches!(parse_verdict("OK"), ScanVerdict::Clean));
+            assert!(matches!(parse_verdict("Empty file"), ScanVerdict::Clean));
+            assert!(matches!(parse_verdict("empty file"), ScanVerdict::Clean));
+            match parse_verdict("Win.Test.EICAR_HDB-1 FOUND") {
+                ScanVerdict::Infected(name) => assert_eq!(name, "Win.Test.EICAR_HDB-1"),
+                _ => panic!("FOUND 必须判定为感染"),
+            }
+            assert!(matches!(
+                parse_verdict("Access denied"),
+                ScanVerdict::Unscannable
+            ));
+            assert!(matches!(
+                parse_verdict("No such file or directory"),
+                ScanVerdict::Unscannable
+            ));
+        }
+
+        /// 超过 `--max-filesize` 的文件 ClamAV 会报 `OK`（假定干净）。预筛必须在
+        /// 交给 clamscan 之前就把它标记成"未完整扫描"，否则大文件是静默缺口。
+        #[test]
+        fn oversize_file_is_reported_incomplete_not_clean() {
+            let dir = std::env::temp_dir().join("clv3000_engine_test_oversize");
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let db_dir = dir.join("db");
+            std::fs::create_dir_all(&db_dir).unwrap();
+            let p = dir.join("big.bin");
+            std::fs::write(&p, b"some content").unwrap();
+
+            let cache = cache::ScanCache::open_for_files(&dir.join("cache.tsv"), &[]);
+            let snapshot = cache.snapshot();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut writes = Vec::new();
+            // 阈值设成 4 字节，让 12 字节的文件必然"超限"，不必真的造一个 100MB 文件。
+            let outcome = prescan_one(&p, &snapshot, &tx, &mut writes, 4);
+            assert!(matches!(outcome, PrescanOutcome::Resolved));
+
+            let mut saw_incomplete = false;
+            while let Ok(event) = rx.try_recv() {
+                if let ScanEvent::FileScanned { incomplete, .. } = event {
+                    saw_incomplete = incomplete.is_some();
+                }
+            }
+            assert!(
+                saw_incomplete,
+                "超限文件必须标记为未完整扫描，而不是静默当作干净"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// 枚举之后文件消失是正常竞态，应当静默跳过：既不交给 clamscan，也不能
+        /// 发出一条"未能扫描"把用户吓一跳（闪电扫描里几百条幻影路径的教训）。
+        #[test]
+        fn vanished_file_is_skipped_without_false_gap() {
+            let dir = std::env::temp_dir().join("clv3000_engine_test_vanished");
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let db_dir = dir.join("db");
+            std::fs::create_dir_all(&db_dir).unwrap();
+            let p = dir.join("gone.bin");
+            std::fs::write(&p, b"data").unwrap();
+
+            let cache = cache::ScanCache::open_for_files(&dir.join("cache.tsv"), &[]);
+            let snapshot = cache.snapshot();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut writes = Vec::new();
+
+            std::fs::remove_file(&p).unwrap();
+            let outcome = prescan_one(&p, &snapshot, &tx, &mut writes, MAX_FILESIZE_FAST);
+            assert!(matches!(outcome, PrescanOutcome::Vanished));
+
+            while let Ok(event) = rx.try_recv() {
+                assert!(
+                    !matches!(event, ScanEvent::FileScanned { .. }),
+                    "消失的文件不应产生 FileScanned（无论 clean 还是缺口）"
+                );
+            }
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// 独立 clamscan 必须**逐文件**传 `--database=`：档位选了 daily-only
+        /// 就不能顺手把同目录的 main 也加载进来（那正是档位想避免的开销）。
+        #[test]
+        fn standalone_command_passes_selected_db_files_only() {
+            let dir = std::env::temp_dir().join("clv3000_engine_test_dbargs");
+            let daily = dir.join("daily.cvd");
+            let main = dir.join("main.cvd");
+            let file_list = dir.join("list.txt");
+            let selection = paths::DatabaseSelection {
+                dir: Some(dir.clone()),
+                files: vec![main.clone(), daily.clone()],
+                missing: Vec::new(),
+            };
+
+            let cmd = build_engine_command(
+                &ClamBackend::Standalone,
+                false,
+                false,
+                &file_list,
+                &selection,
+            );
+            let args: Vec<String> = cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+
+            assert!(args.contains(&format!("--database={}", daily.display())));
+            assert!(args.contains(&format!("--database={}", main.display())));
+            // 没有库文件时不能传 `--database=`（空值会让 clamscan 直接报错）。
+            assert!(!args.iter().any(|a| a == "--database="));
+            // 默认档不打开 bytecode（启发式档才开，见下一个断言）。
+            assert!(args.iter().any(|a| a == "--bytecode=no"));
+        }
+
+        /// 启发式档：独立 clamscan 必须打开 bytecode，否则库里的 `.cbc`
+        /// 规则一条都不会执行——用户选了启发式却什么都得不到。
+        #[test]
+        fn heuristic_profile_enables_bytecode_flag() {
+            let dir = std::env::temp_dir().join("clv3000_engine_test_bytecode_flag");
+            let file_list = dir.join("list.txt");
+            let selection = paths::DatabaseSelection {
+                dir: Some(dir.clone()),
+                files: vec![dir.join("daily.cvd"), dir.join("bytecode.cvd")],
+                missing: Vec::new(),
+            };
+
+            let cmd = build_engine_command(
+                &ClamBackend::Standalone,
+                false,
+                DatabaseProfile::Bytecode.bytecode(),
+                &file_list,
+                &selection,
+            );
+            let args: Vec<String> = cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+
+            assert!(args.iter().any(|a| a == "--bytecode=yes"));
+            assert!(!args.iter().any(|a| a == "--bytecode=no"));
         }
     }
 }

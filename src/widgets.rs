@@ -827,6 +827,8 @@ pub enum ThreatAction {
     None,
     Quarantine,
     Ignore,
+    /// 隔离/删除后对原路径复扫，验证威胁确实已清除。
+    Rescan,
 }
 
 /// `pill_button` 的水平内边距。量宽辅助 `pill_button_width` 与它共用同一个
@@ -908,6 +910,42 @@ pub(crate) fn pill_button_width(ui: &Ui, label: &str) -> f32 {
     PILL_H_PAD * 2.0 + measure_text_width(ui, label, 13.0)
 }
 
+/// 26×26 的小方形图标按钮：路径列表行尾的「−」、列表下方的「+」。
+///
+/// 自绘而不是用 `egui::Button` + 文本符号，原因见 `icons::plus` 的注释；同时
+/// 和项目里其它自绘按钮一样补 `widget_info`，否则 kittest / 屏幕阅读器都看不到。
+pub(crate) fn icon_button(
+    ui: &mut Ui,
+    icon: fn(&egui::Painter, egui::Rect, egui::Stroke),
+    tooltip: &str,
+) -> bool {
+    let bg_idx = ui.painter().add(egui::Shape::Noop);
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+    let interact = response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip);
+    interact.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tooltip.to_owned())
+    });
+
+    let (fill, stroke, glyph) = if interact.hovered() {
+        (colors::BG_CARD, colors::BORDER_STRONG, colors::TEXT_PRIMARY)
+    } else {
+        (Color32::TRANSPARENT, colors::BORDER, colors::TEXT_SECONDARY)
+    };
+    let shape = egui::epaint::RectShape::new(
+        rect,
+        crate::theme::radius::SM,
+        fill,
+        Stroke::new(1.0, stroke),
+        egui::epaint::StrokeKind::Inside,
+    );
+    ui.painter().set(bg_idx, egui::Shape::Rect(shape));
+    icon(ui.painter(), rect.shrink(8.0), Stroke::new(1.6, glyph));
+
+    interact.clicked()
+}
+
 /// 中性描边胶囊按钮（"Cancel Scan" 这类次要/退出动作）：透明底 + BORDER 描边 +
 /// 次要文字色，hover 时转红提示后果。与 `pill_button` 同一套量宽/占位回填实现，
 /// 补 widget_info（AGENTS.md 规则 3）。取代扫描页原来的 `ui.link("Cancel Scan")`
@@ -970,8 +1008,11 @@ pub fn threat_card(ui: &mut Ui, virus_name: &str, path: &str) -> ThreatAction {
             let card_w = ui.available_width();
             ui.set_min_width(card_w);
             // 先量出右侧按钮区与「High Risk」徽标的占宽，再预算文本列。
-            let buttons_w =
-                pill_button_width(ui, "Ignore") + 8.0 + pill_button_width(ui, "Quarantine");
+            let buttons_w = pill_button_width(ui, "Ignore")
+                + 8.0
+                + pill_button_width(ui, "Re-scan")
+                + 8.0
+                + pill_button_width(ui, "Quarantine");
             let badge_w = measure_text_width(ui, "High Risk", 12.5) + 16.0;
             // 文本列预算 = 卡内宽 − 图标 39 − 图标后间距 6 − 两个列间 item_spacing
             // − 按钮区，再留 12px 安全余量吸收伪粗体/徽标内边距的估算误差。
@@ -1021,12 +1062,16 @@ pub fn threat_card(ui: &mut Ui, virus_name: &str, path: &str) -> ThreatAction {
                 });
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if pill_button(ui, "Ignore", false) {
-                        action = ThreatAction::Ignore;
-                    }
-                    ui.add_space(8.0);
                     if pill_button(ui, "Quarantine", true) {
                         action = ThreatAction::Quarantine;
+                    }
+                    ui.add_space(8.0);
+                    if pill_button(ui, "Re-scan", false) {
+                        action = ThreatAction::Rescan;
+                    }
+                    ui.add_space(8.0);
+                    if pill_button(ui, "Ignore", false) {
+                        action = ThreatAction::Ignore;
                     }
                 });
             });

@@ -47,6 +47,7 @@ impl App {
             return;
         }
         self.core.page = Page::FullScan;
-        self.core.full.start_path(path);
+        let config = self.core.config.clone();
+        self.core.full.start_path(path, &config);
     }
 }

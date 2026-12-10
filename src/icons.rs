@@ -245,6 +245,40 @@ pub fn database(painter: &Painter, rect: Rect, stroke: Stroke) {
     );
 }
 
+/// "加号"：路径列表的「+」按钮。自绘而不是用字体里的 `+`/`−`——这两个符号在
+/// 部分精简字体里会缺字形，渲染成豆腐块。
+pub fn plus(painter: &Painter, rect: Rect, stroke: Stroke) {
+    let c = rect.center();
+    painter.line_segment(
+        [Pos2::new(c.x, rect.top()), Pos2::new(c.x, rect.bottom())],
+        stroke,
+    );
+    painter.line_segment(
+        [Pos2::new(rect.left(), c.y), Pos2::new(rect.right(), c.y)],
+        stroke,
+    );
+}
+
+/// "减号"：路径列表每行末尾的「−」按钮。
+pub fn minus(painter: &Painter, rect: Rect, stroke: Stroke) {
+    let c = rect.center();
+    painter.line_segment(
+        [Pos2::new(rect.left(), c.y), Pos2::new(rect.right(), c.y)],
+        stroke,
+    );
+}
+
+/// "历史/时间"图标：圆表盘 + 时针分针，表达"过往的扫描记录"。
+/// 侧边栏比 `database`（病毒库）更需要区分度，别两个入口一个图标。
+pub fn clock(painter: &Painter, rect: Rect, stroke: Stroke) {
+    let c = rect.center();
+    let r = rect.width().min(rect.height()) * 0.38;
+    painter.circle_stroke(c, r, stroke);
+    // 分针指正上方、时针偏右下（约 5 点），比"两根针都朝上"更明确是钟表。
+    painter.line_segment([c, Pos2::new(c.x, c.y - r * 0.62)], stroke);
+    painter.line_segment([c, Pos2::new(c.x + r * 0.45, c.y + r * 0.26)], stroke);
+}
+
 /// 电脑图标：显示器外框 + 内屏 + 支架，正方形画布内对称，表达"整机/全盘扫描"。
 pub fn computer(painter: &Painter, rect: Rect, stroke: Stroke) {
     let bezel: Vec<Pos2> = [(0.18, 0.14), (0.82, 0.14), (0.82, 0.56), (0.18, 0.56)]

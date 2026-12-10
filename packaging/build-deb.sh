@@ -221,12 +221,23 @@ cat > "$STAGE/DEBIAN/postrm" <<'EOF'
 set -e
 
 if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+    # 实时监控服务是运行期由应用安装的；卸载包时必须停掉并清掉 unit，
+    # 否则 /usr/bin/clv3000 已经不存在，服务还会在下次开机以 root 启动。
+    if [ -f /etc/systemd/system/clv3000-clamonacc.service ]; then
+        systemctl disable --now clv3000-clamonacc.service >/dev/null 2>&1 || true
+        rm -f /etc/systemd/system/clv3000-clamonacc.service
+        systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
     if command -v update-desktop-database >/dev/null 2>&1; then
         update-desktop-database -q /usr/share/applications || true
     fi
     if command -v gtk-update-icon-cache >/dev/null 2>&1; then
         gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
     fi
+fi
+
+if [ "$1" = "purge" ]; then
+    rm -rf /etc/clv3000 /var/log/clv3000
 fi
 
 exit 0

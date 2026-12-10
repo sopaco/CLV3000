@@ -3,13 +3,64 @@
 
 use crate::localtime::Timestamp;
 use crate::paths;
+use crate::scan::{ScanKind, ScanTrigger};
 use serde::{Deserialize, Serialize};
 
+/// 一次威胁发现的快照：隔离/忽略/文件被删后仍要留在历史里，供事后审计。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ThreatSnapshot {
+    pub path: String,
+    pub virus_name: String,
+}
+
+/// 一次完整扫描的持久化摘要。新增字段一律 `#[serde(default)]`，
+/// 保证老版本 config.toml 仍能加载（见 `AppConfig::load`）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanRecord {
     pub time: Timestamp,
     pub threats_found: usize,
     pub scanned_count: usize,
+    #[serde(default)]
+    pub kind: ScanKind,
+    #[serde(default)]
+    pub trigger: ScanTrigger,
+    /// 扫描耗时（秒）。
+    #[serde(default)]
+    pub elapsed_secs: f64,
+    /// 因权限/读取错误等原因未能扫描的文件数（真实检测缺口）。
+    #[serde(default)]
+    pub incomplete_count: usize,
+    /// 因超过大小上限被策略性跳过的文件数（不是错误，但没有真正扫描）。
+    #[serde(default)]
+    pub skipped_count: usize,
+    /// 当次威胁清单快照（上限见 `MAX_RECORDED_THREATS`）。
+    #[serde(default)]
+    pub threats: Vec<ThreatSnapshot>,
+    /// 扫描目标（自定义扫描时非空）。
+    #[serde(default)]
+    pub target: Option<String>,
+}
+
+/// 单条记录里最多保留的威胁数——避免历史把 config.toml 撑到几 MB。
+pub const MAX_RECORDED_THREATS: usize = 200;
+/// 历史扫描记录上限（FIFO 淘汰）。
+pub const MAX_HISTORY: usize = 100;
+
+impl Default for ScanRecord {
+    fn default() -> Self {
+        Self {
+            time: Timestamp::now(),
+            threats_found: 0,
+            scanned_count: 0,
+            kind: ScanKind::Quick,
+            trigger: crate::scan::ScanTrigger::Manual,
+            elapsed_secs: 0.0,
+            incomplete_count: 0,
+            skipped_count: 0,
+            threats: Vec::new(),
+            target: None,
+        }
+    }
 }
 
 /// 数量加千分位：128450 → "128,450"。全盘扫描动辄几十万文件，不加分隔符
@@ -67,6 +118,9 @@ impl ScheduleConfig {
 pub struct IgnoredEntry {
     pub path: String,
     pub virus_name: String,
+    /// 忽略时刻：老配置中没有该字段，加载后视为立即过期并清理。
+    #[serde(default)]
+    pub ignored_at: Option<Timestamp>,
 }
 
 /// 隔离区里的一条记录：原始路径 + 病毒名 + 隔离时间 + 隔离区里实际的文件名
@@ -103,10 +157,317 @@ pub struct AppConfig {
     /// 定时扫描计划（按周内天 + 固定时刻）。`None` = 不启用。
     #[serde(default)]
     pub scheduled_scan: Option<ScheduleConfig>,
+    /// 扫描历史（最新在前，FIFO 淘汰，上限 `MAX_HISTORY`）。
+    #[serde(default)]
+    pub scan_history: Vec<ScanRecord>,
+    /// 自定义扫描选项（深度模式 / 用户目录清单）。
+    #[serde(default)]
+    pub scan_options: ScanOptions,
+    /// 实时监控（clamonacc）：开关、监听目录、排除目录。
+    #[serde(default)]
+    pub realtime: RealtimeOptions,
+    /// 启动自检的提醒状态（是否已经关过"缺少组件"的安装引导）。
+    #[serde(default)]
+    pub setup: SetupOptions,
+}
+
+/// 启动自检的持久化状态。
+///
+/// 组件是否安装由每次启动的实际探测决定；这里只记住"用户是不是已经明确忽略过
+/// 那个引导弹窗"，避免每次开应用都弹一遍。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SetupOptions {
+    /// 用户主动关闭过"缺少组件"的安装引导：不再在启动时自动弹出。
+    /// 首页与病毒库页仍会持续提示，用户可以随时手动重新打开。
+    #[serde(default)]
+    pub auto_install_dismissed: bool,
 }
 
 fn default_true() -> bool {
     true
+}
+
+/// ClamAV 病毒库档位：在一次扫描里加载哪些签名。
+///
+/// 病毒库同时决定「能认出多少恶意文件」和「加载要多久、占多少内存」，两者
+/// 只能取舍。做成三个显式档位，而不是让用户自己往目录里删文件：
+///
+/// - [`Daily`](Self::Daily)（默认）：只加载 `daily.cvd`。日常新签名几乎都在
+///   daily 里，加载最快、常驻内存最小——配合常驻 clamd 后基本感觉不到病毒库
+///   开销。代价是认不出 main 里那些多年前的老病毒（日常几乎不会遇到）。
+/// - [`Full`](Self::Full)：`main.cvd` + `daily.cvd`。main 是历史签名库，能多
+///   认约 300 万条老样本，代价是首次加载慢一倍以上、常驻内存明显变大。
+/// - [`Bytecode`](Self::Bytecode)：`daily.cvd` + `bytecode.cvd`，并打开
+///   ClamAV 的 bytecode 启发式引擎。bytecode 是**通用规则**而不是具体签名，
+///   能覆盖部分变种/未知样本；每条规则要 JIT 编译执行，所以扫描明显变慢。
+///
+/// 注意：这个档位只作用于**按需扫描**（手动/定时/自定义目标）。实时监控走
+/// 系统 `clamd`，它的库由发行版 `/etc/clamav/clamd.conf` 决定，改这里不会
+/// 影响它——设置页里必须如实说明，不能让用户以为实时监控也变快了。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DatabaseProfile {
+    #[default]
+    Daily,
+    Full,
+    Bytecode,
+}
+
+impl DatabaseProfile {
+    /// 设置页按这个顺序渲染选项（默认项在最前）。
+    pub const ALL: [Self; 3] = [Self::Daily, Self::Full, Self::Bytecode];
+
+    /// 紧凑选择器上的可见文字。
+    pub fn chip_label(self) -> &'static str {
+        match self {
+            Self::Daily => "Daily only",
+            Self::Full => "Daily + main",
+            Self::Bytecode => "Daily + heuristics",
+        }
+    }
+
+    /// 无障碍名（kittest / 屏幕阅读器）。与可见文字分开：可见文字为了排布
+    /// 紧凑做过省略，读屏时要说全。
+    pub fn accessible_label(self) -> &'static str {
+        match self {
+            Self::Daily => "Daily only (high performance)",
+            Self::Full => "Daily + main (comprehensive)",
+            Self::Bytecode => "Daily + bytecode heuristics",
+        }
+    }
+
+    /// 一行说明，选中的档位下方展示。
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Daily => {
+                "Loads daily.cvd only — fastest startup, lowest memory. Recommended for \
+                 everyday protection."
+            }
+            Self::Full => {
+                "Loads main.cvd + daily.cvd — about 3.6M signatures including years-old \
+                 malware. Slower startup and much more RAM."
+            }
+            Self::Bytecode => {
+                "Adds ClamAV's generic bytecode heuristics to daily.cvd — catches some \
+                 unseen variants, but every file is slower to scan."
+            }
+        }
+    }
+
+    /// 病毒库状态行里的短描述（病毒库页/关于页）。
+    pub fn summary(self) -> &'static str {
+        match self {
+            Self::Daily => "daily.cvd",
+            Self::Full => "main.cvd + daily.cvd",
+            Self::Bytecode => "daily.cvd + bytecode heuristics",
+        }
+    }
+
+    /// 稳定的短标识：配置文件里的值、clamd 库目录软链农场的子目录名。
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Daily => "daily",
+            Self::Full => "full",
+            Self::Bytecode => "bytecode",
+        }
+    }
+
+    /// 这一档需要加载的官方库文件基名（扩展名 `.cvd`/`.cld` 由解析器决定，
+    /// 增量更新后文件会变成 `.cld`）。
+    pub fn db_stems(self) -> &'static [&'static str] {
+        match self {
+            Self::Daily => &["daily"],
+            Self::Full => &["main", "daily"],
+            Self::Bytecode => &["bytecode", "daily"],
+        }
+    }
+
+    /// 是否需要打开 bytecode 启发式引擎（独立 clamscan 的 `--bytecode=`、
+    /// clamd.conf 的 `Bytecode`）。
+    pub fn bytecode(self) -> bool {
+        matches!(self, Self::Bytecode)
+    }
+}
+
+/// 用户可配置的扫描范围。全盘扫描的引擎开关由这里决定，不再全部硬编码。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScanOptions {
+    /// 深度模式：打开 bytecode / PUA / 归档 / 文档解析，并放宽大小与单文件超时。
+    /// 明显更慢，但对脚本/文档载荷与拆包木马是唯一检出途径。
+    #[serde(default)]
+    pub deep_mode: bool,
+    /// 用户指定的额外扫描根目录（例如 `/mnt/data`）。
+    #[serde(default)]
+    pub extra_roots: Vec<String>,
+    /// 用户指定的排除目录子树（绝对路径，支持家目录下的 `~/` 前缀）。
+    #[serde(default)]
+    pub exclude_paths: Vec<String>,
+    /// 优先用 ClamAV 守护进程（clamdscan）扫描：省掉每次扫描重新加载病毒库的
+    /// 几秒开销。守护进程不可用时自动退回独立的 clamscan。
+    #[serde(default = "default_true")]
+    pub use_clamd: bool,
+    /// 加载哪一档病毒库（默认只加载 daily，见 [`DatabaseProfile`]）。
+    #[serde(default)]
+    pub database_profile: DatabaseProfile,
+}
+
+impl Default for ScanOptions {
+    fn default() -> Self {
+        Self {
+            deep_mode: false,
+            extra_roots: Vec::new(),
+            exclude_paths: Vec::new(),
+            use_clamd: true,
+            database_profile: DatabaseProfile::default(),
+        }
+    }
+}
+
+/// 实时监控（clamonacc / fanotify）配置。
+///
+/// 开关默认**开**：实时监控是杀毒软件的基本承诺。但真正启动 clamonacc 需要
+/// root（fanotify）和 `clamav-daemon`，所以第一次必须由用户显式授权一次
+/// （`authorized`），之后才允许随应用启动静默拉起——否则每次开应用都弹
+/// polkit 密码框，没人受得了。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RealtimeOptions {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// 是否已经成功授权（启动过）一次。未授权的 `enabled = true` 只表示"想要"，
+    /// 设置页会显示「需要完成设置」和一个启用按钮。
+    #[serde(default)]
+    pub authorized: bool,
+    /// 监听的目录（默认只覆盖用户内容目录、用户应用目录与可移动存储；
+    /// clamonacc 不接受 `/` 作为监听根）。
+    #[serde(default = "default_realtime_watch")]
+    pub watch_paths: Vec<String>,
+    /// 不监听的目录子树。默认只留一小份"安全网"（伪文件系统、缓存、私钥
+    /// 目录等）——默认监听范围已经很窄，只有用户自己把 `~` 之类的大目录加
+    /// 进来时才需要它们兜底。
+    #[serde(default = "default_realtime_excludes")]
+    pub exclude_paths: Vec<String>,
+}
+
+impl Default for RealtimeOptions {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            authorized: false,
+            watch_paths: default_realtime_watch(),
+            exclude_paths: default_realtime_excludes(),
+        }
+    }
+}
+
+/// 默认监听目录：只覆盖**恶意文件真正会落地的地方**。
+///
+/// 需求（2026-12）：不做整机实时监控——普通用户在 Linux 上写不了系统目录，
+/// 全盘/全家目录 fanotify 只会带来持续扫描开销。默认只监听：
+/// - 用户内容目录（Downloads / Desktop / Documents）：下载、解压、U 盘拷贝
+///   的第一落点；
+/// - 用户自己安装的应用与可执行文件（`~/Applications` 放 AppImage，
+///   `~/bin` / `~/.local/bin` 放用户级命令）；
+/// - 可移动存储的挂载根（Ubuntu/Debian 是 `/media`，
+///   Fedora/Arch 是 `/run/media`）。
+///
+/// 系统目录（`/usr/bin`、`/opt`…）**不默认监听**：它们由包管理器写入、普通
+/// 用户改不了，实时扫它们只会让每条命令的执行都排队等 clamd；真被改写了也
+/// 说明攻击者已经拿到 root，实时监控拦不住。用户需要时可以在设置页手动加。
+///
+/// 不存在于本机的路径会在启动时被跳过（见 `realtime.rs`），留在配置里等目录
+/// 出现后自动生效；用户可以在设置页随时增删。
+fn default_realtime_watch() -> Vec<String> {
+    vec![
+        // 用户内容目录
+        "~/Downloads",
+        "~/Desktop",
+        "~/Documents",
+        // 用户安装的应用 / 可执行文件
+        "~/Applications",
+        "~/bin",
+        "~/.local/bin",
+        // 可移动存储挂载根（不同发行版各用一个）
+        "/media",
+        "/run/media",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
+/// 默认排除目录：默认监听范围很窄，这里只保留一份**安全网**，防止用户把
+/// `~`、`/var` 之类的大目录加进监听后，把伪文件系统、缓存和私钥目录也拖进
+/// fanotify + clamd 扫描。
+///
+/// 取舍标准：**要么是内核/运行时伪文件系统，要么是高频改写且没有检测价值的
+/// 缓存/临时目录，要么是病毒库自身/私钥**。这些路径要么读一半就变、要么
+/// 扫描价值接近零；`/proc`、`/sys`、`/dev` 还会让 clamonacc 报一堆无意义的
+/// I/O 错误。
+pub fn default_realtime_excludes() -> Vec<String> {
+    vec![
+        // 内核/运行时伪文件系统
+        "/proc",
+        "/sys",
+        "/dev",
+        // 不能整个排除 `/run`：可移动存储可能挂在 `/run/media`。只排除其中
+        // 高频改写的运行时子目录。
+        "/run/user",
+        "/run/lock",
+        // 高频临时目录
+        "/tmp",
+        "/var/tmp",
+        // ClamAV 自己的库（扫自己的库既慢又可能和 freshclam 抢锁）
+        "/var/lib/clamav",
+        // 用户级缓存、回收站与私钥：高频改写或不该送进扫描器
+        "~/.cache",
+        "~/.local/share/Trash",
+        "~/.ssh",
+        "~/.gnupg",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
+impl RealtimeOptions {
+    /// 实际交给 clamonacc 的监听目录。
+    ///
+    /// 规则：
+    /// - `/` 会被丢掉：clamonacc 明确拒绝把 `/` 作为 `OnAccessIncludePath`
+    ///   （fanotify 挂全盘会让关键系统文件的访问全部被阻塞，有内核级死锁风险）。
+    /// - 被排除清单完整覆盖的监听根直接丢掉：用户明确不看的目录不该再挂
+    ///   fanotify。注意只丢"监听根 ⊆ 排除目录"的情况，父目录仍然监听、
+    ///   由 `--exclude-list` 跳过其中的排除子树。
+    /// - 去掉被其它监听根包含的子目录：父目录已经递归覆盖，重复的 include
+    ///   会让 clamonacc 报重复路径或在同一 inode 上挂多个 mark。
+    pub fn resolved_watch(&self) -> Vec<std::path::PathBuf> {
+        let excludes = self.resolved_excludes();
+        let mut watch: Vec<std::path::PathBuf> = self
+            .watch_paths
+            .iter()
+            .filter_map(|p| expand_home(p))
+            .filter(|p| p != std::path::Path::new("/"))
+            .filter(|p| !excludes.iter().any(|excluded| p.starts_with(excluded)))
+            .collect();
+        watch.sort();
+        watch.dedup();
+        let mut resolved: Vec<std::path::PathBuf> = Vec::with_capacity(watch.len());
+        for path in watch {
+            if resolved.iter().any(|parent| path.starts_with(parent)) {
+                continue;
+            }
+            resolved.push(path);
+        }
+        resolved
+    }
+
+    /// 排除目录的绝对路径。
+    pub fn resolved_excludes(&self) -> Vec<std::path::PathBuf> {
+        self.exclude_paths
+            .iter()
+            .filter_map(|p| expand_home(p))
+            .collect()
+    }
 }
 
 impl Default for AppConfig {
@@ -124,6 +485,10 @@ impl Default for AppConfig {
             // 发生的事"，必须由用户明确开启。
             auto_scan_on_boot: false,
             scheduled_scan: None,
+            scan_history: Vec::new(),
+            scan_options: ScanOptions::default(),
+            realtime: RealtimeOptions::default(),
+            setup: SetupOptions::default(),
         }
     }
 }
@@ -132,9 +497,41 @@ impl AppConfig {
     pub fn load() -> Self {
         let path = paths::config_file_path();
         match std::fs::read_to_string(&path) {
-            Ok(text) => toml::from_str(&text).unwrap_or_default(),
+            Ok(text) => {
+                let mut config: Self = toml::from_str(&text).unwrap_or_default();
+                config.migrate_legacy_realtime_watch();
+                config
+            }
             Err(_) => Self::default(),
         }
+    }
+
+    /// 旧版本把整个家目录当作实时监控的默认根（`watch_paths = ["~"]`）。
+    ///
+    /// 新策略只监听常用内容目录、用户应用目录与可移动存储；老配置若还带着
+    /// 这个旧默认值，就地展开成推荐清单，用户自己追加的其它目录保持原样。
+    /// 同时撤掉旧默认排除清单里的整个 `/run`——可移动存储挂在 `/run/media`，
+    /// 保留它会让新的默认监听根形同虚设。
+    ///
+    /// 幂等：展开后列表里不再有 `~`，后续加载不会重复处理。
+    fn migrate_legacy_realtime_watch(&mut self) {
+        let uses_legacy_home_root = self.realtime.watch_paths.iter().any(|p| p.trim() == "~");
+        if !uses_legacy_home_root {
+            return;
+        }
+
+        let mut watch = default_realtime_watch();
+        for path in &self.realtime.watch_paths {
+            let path = path.trim();
+            if path.is_empty() || path == "~" {
+                continue;
+            }
+            if !watch.iter().any(|existing| existing == path) {
+                watch.push(path.to_string());
+            }
+        }
+        self.realtime.watch_paths = watch;
+        self.realtime.exclude_paths.retain(|p| p.trim() != "/run");
     }
 
     pub fn save(&self) {
@@ -152,7 +549,11 @@ impl AppConfig {
     }
 
     pub fn add_ignored(&mut self, path: String, virus_name: String) {
-        let entry = IgnoredEntry { path, virus_name };
+        let entry = IgnoredEntry {
+            path,
+            virus_name,
+            ignored_at: Some(Timestamp::now()),
+        };
         if !self.ignored.contains(&entry) {
             self.ignored.push(entry);
         }
@@ -182,5 +583,311 @@ impl AppConfig {
         let entry = self.quarantined.remove(idx);
         self.save();
         Some(entry)
+    }
+
+    /// 把用户配置的排除项解析成绝对路径（`~` 展开为家目录）。
+    pub fn exclude_paths(&self) -> Vec<std::path::PathBuf> {
+        self.scan_options
+            .exclude_paths
+            .iter()
+            .filter_map(|p| expand_home(p))
+            .collect()
+    }
+
+    /// 把用户配置的额外根目录解析成绝对路径。
+    pub fn extra_scan_roots(&self) -> Vec<std::path::PathBuf> {
+        self.scan_options
+            .extra_roots
+            .iter()
+            .filter_map(|p| expand_home(p))
+            .collect()
+    }
+
+    /// 记录一次扫描到历史（最新在前）。威胁快照限长，历史 FIFO 淘汰。
+    /// `save` 由调用方在处理完这次扫描的其余状态后统一调用。
+    pub fn record_scan(&mut self, record: ScanRecord) {
+        self.scan_history.insert(0, record);
+        self.scan_history.truncate(MAX_HISTORY);
+    }
+
+    /// 忽略条目超过 30 天后自动失效：忽略是"这次误报别再打扰我"，
+    /// 不是永久放行。文件换了内容或病毒库大版本升级后必须重新报出来。
+    pub fn prune_expired_ignores(&mut self) {
+        let before = self.ignored.len();
+        self.ignored.retain(|e| {
+            e.ignored_at
+                .map(|t| now_secs() - t.stamp() < IGNORE_TTL_SECS)
+                .unwrap_or(false)
+        });
+        if self.ignored.len() != before {
+            self.save();
+        }
+    }
+}
+
+const IGNORE_TTL_SECS: i64 = 30 * 24 * 3600;
+
+/// `~/dir` → `<home>/dir`；相对路径与空串直接忽略（不做隐式当前目录解析）。
+pub(crate) fn expand_home(p: &str) -> Option<std::path::PathBuf> {
+    let p = p.trim();
+    if p.is_empty() {
+        return None;
+    }
+    let expanded = if p == "~" {
+        directories::BaseDirs::new()?.home_dir().to_path_buf()
+    } else if let Some(rest) = p.strip_prefix("~/") {
+        directories::BaseDirs::new().map(|b| b.home_dir().join(rest))?
+    } else {
+        std::path::PathBuf::from(p)
+    };
+    if expanded.is_absolute() {
+        Some(expanded)
+    } else {
+        None
+    }
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_history_is_bounded_and_newest_first() {
+        let mut config = AppConfig::default();
+        for i in 0..(MAX_HISTORY + 5) {
+            config.record_scan(ScanRecord {
+                threats_found: i,
+                ..Default::default()
+            });
+        }
+        assert_eq!(config.scan_history.len(), MAX_HISTORY);
+        // 最新在前：第一条是最后一次写入的威胁数。
+        assert_eq!(config.scan_history[0].threats_found, MAX_HISTORY + 4);
+    }
+
+    #[test]
+    fn expired_and_legacy_ignores_are_pruned() {
+        let mut config = AppConfig::default();
+        config.ignored = vec![
+            IgnoredEntry {
+                path: "/old".to_string(),
+                virus_name: "X".to_string(),
+                // 老配置（无 ignored_at）：视为已过期。
+                ignored_at: None,
+            },
+            IgnoredEntry {
+                path: "/fresh".to_string(),
+                virus_name: "Y".to_string(),
+                ignored_at: Some(Timestamp::now()),
+            },
+        ];
+        config.prune_expired_ignores();
+        assert_eq!(config.ignored.len(), 1);
+        assert_eq!(config.ignored[0].path, "/fresh");
+    }
+
+    #[test]
+    fn older_config_deserializes_with_defaults() {
+        let old = r#"
+last_quick_scan = { time = { year = 2026, month = 1, day = 1, hour = 0, minute = 0 }, threats_found = 0, scanned_count = 10 }
+"#;
+        let parsed: AppConfig = toml::from_str(old).unwrap();
+        assert!(parsed.scan_history.is_empty());
+        assert!(!parsed.scan_options.deep_mode);
+        assert_eq!(parsed.last_quick_scan.unwrap().scanned_count, 10);
+        // 老配置没有 realtime / use_clamd 段：必须落到安全默认值，而不是
+        // 反序列化失败导致整份配置被 `unwrap_or_default()` 丢掉。
+        assert!(parsed.realtime.enabled, "实时监控默认应开启");
+        assert!(
+            !parsed.realtime.authorized,
+            "未授权前不得静默拉起 root 进程"
+        );
+        assert!(parsed.scan_options.use_clamd, "守护进程加速默认开启");
+        assert_eq!(
+            parsed.scan_options.database_profile,
+            DatabaseProfile::Daily,
+            "老配置没有 database_profile：默认只加载 daily（快、省内存）"
+        );
+        assert!(
+            parsed
+                .realtime
+                .watch_paths
+                .iter()
+                .any(|p| p == "~/Downloads"),
+            "缺少 realtime 段的旧配置应落到新的默认监听清单"
+        );
+        assert!(
+            parsed.realtime.exclude_paths.iter().any(|p| p == "/proc"),
+            "默认排除清单必须包含伪文件系统"
+        );
+        assert!(
+            !parsed.setup.auto_install_dismissed,
+            "老配置默认仍应显示一次启动自检引导"
+        );
+    }
+
+    /// 档位写进配置要是稳定的小写标识（`daily`/`full`/`bytecode`），改完重新
+    /// 加载必须还原，不能悄悄退回默认。
+    #[test]
+    fn database_profile_roundtrips_and_declares_expected_files() {
+        for profile in DatabaseProfile::ALL {
+            let mut config = AppConfig::default();
+            config.scan_options.database_profile = profile;
+            let text = toml::to_string(&config).unwrap();
+            let parsed: AppConfig = toml::from_str(&text).unwrap();
+            assert_eq!(parsed.scan_options.database_profile, profile);
+        }
+        assert!(
+            toml::to_string(&AppConfig::default())
+                .unwrap()
+                .contains("database_profile = \"daily\""),
+            "默认档位必须是 daily"
+        );
+
+        assert_eq!(DatabaseProfile::Daily.db_stems(), &["daily"]);
+        assert_eq!(DatabaseProfile::Full.db_stems(), &["main", "daily"]);
+        assert_eq!(DatabaseProfile::Bytecode.db_stems(), &["bytecode", "daily"]);
+        assert!(DatabaseProfile::Bytecode.bytecode());
+        assert!(!DatabaseProfile::Daily.bytecode());
+        assert!(!DatabaseProfile::Full.bytecode());
+    }
+
+    #[test]
+    fn realtime_defaults_are_ubuntu_oriented() {
+        let rt = RealtimeOptions::default();
+        assert!(rt.enabled);
+        assert!(!rt.authorized);
+        // 默认只监听内容目录、用户应用目录与可移动存储，不再监听整个家目录。
+        for must in [
+            "~/Downloads",
+            "~/Desktop",
+            "~/Documents",
+            "~/Applications",
+            "~/bin",
+            "~/.local/bin",
+            "/media",
+            "/run/media",
+        ] {
+            assert!(
+                rt.watch_paths.iter().any(|p| p == must),
+                "默认监听清单缺少 {must}"
+            );
+        }
+        assert!(
+            !rt.watch_paths.iter().any(|p| p == "~"),
+            "不应再默认监听整个家目录"
+        );
+        for must in [
+            "/proc",
+            "/sys",
+            "/dev",
+            "/run/user",
+            "/run/lock",
+            "/tmp",
+            "/var/tmp",
+            "/var/lib/clamav",
+            "~/.cache",
+            "~/.local/share/Trash",
+            "~/.ssh",
+            "~/.gnupg",
+        ] {
+            assert!(
+                rt.exclude_paths.iter().any(|p| p == must),
+                "默认排除清单缺少 {must}"
+            );
+        }
+        // `/run` 不能整棵排除：可移动存储可能挂在 `/run/media`。
+        assert!(!rt.exclude_paths.iter().any(|p| p == "/run"));
+        // 监听根全部解析成绝对路径；`/` 会被丢弃（clamonacc 拒绝全盘监听）。
+        assert_eq!(rt.resolved_watch().len(), rt.watch_paths.len());
+        assert!(rt.resolved_watch().iter().all(|p| p.is_absolute()));
+        let mut full = rt.clone();
+        full.watch_paths = vec!["/".to_string()];
+        assert!(full.resolved_watch().is_empty());
+    }
+
+    /// 旧配置（默认监听 `~`）升级为新策略；用户追加的目录保留，`/run`
+    /// 这条会挡住 `/run/media` 的旧默认排除被撤掉。
+    #[test]
+    fn legacy_home_watch_root_is_migrated() {
+        let mut config = AppConfig {
+            realtime: RealtimeOptions {
+                watch_paths: vec!["~".to_string(), "/mnt/data".to_string()],
+                exclude_paths: vec!["/proc".to_string(), "/run".to_string()],
+                ..RealtimeOptions::default()
+            },
+            ..AppConfig::default()
+        };
+        config.migrate_legacy_realtime_watch();
+
+        assert!(
+            config
+                .realtime
+                .watch_paths
+                .iter()
+                .any(|p| p == "~/Downloads")
+        );
+        assert!(config.realtime.watch_paths.iter().any(|p| p == "/mnt/data"));
+        assert!(
+            !config.realtime.watch_paths.iter().any(|p| p == "~"),
+            "旧默认的家目录监听根必须被替换"
+        );
+        assert!(!config.realtime.exclude_paths.iter().any(|p| p == "/run"));
+
+        // 幂等：再跑一次不会把用户后来删掉的默认项加回来。
+        let before = config.realtime.watch_paths.clone();
+        config.migrate_legacy_realtime_watch();
+        assert_eq!(config.realtime.watch_paths, before);
+    }
+
+    /// 监听根落在排除子树里就不再挂 fanotify；嵌套的监听根只保留父目录。
+    #[test]
+    fn resolved_watch_subtracts_excludes_and_nested_roots() {
+        let rt = RealtimeOptions {
+            watch_paths: vec![
+                "~/Downloads".to_string(),
+                "~/Downloads/sub".to_string(),
+                "/tmp".to_string(),
+                "/media".to_string(),
+            ],
+            exclude_paths: vec!["/tmp".to_string()],
+            ..RealtimeOptions::default()
+        };
+        let watch = rt.resolved_watch();
+        assert!(watch.iter().any(|p| p.ends_with("Downloads")));
+        assert!(
+            !watch.iter().any(|p| p.ends_with("sub")),
+            "被父监听根覆盖的子目录应去掉"
+        );
+        assert!(!watch.iter().any(|p| p == std::path::Path::new("/tmp")));
+        assert!(watch.iter().any(|p| p == std::path::Path::new("/media")));
+    }
+
+    /// 用户排除的是监听根**内部**的子目录时，父目录继续监听，子目录通过
+    /// `--exclude-list` 交给 clamonacc 跳过；不能因为有一条排除就把整个
+    /// 父目录从监听清单里删掉。
+    #[test]
+    fn nested_exclude_keeps_parent_watch_root() {
+        let rt = RealtimeOptions {
+            watch_paths: vec!["~/Downloads".to_string()],
+            exclude_paths: vec!["~/Downloads/private".to_string()],
+            ..RealtimeOptions::default()
+        };
+        let watch = rt.resolved_watch();
+        assert_eq!(watch.len(), 1);
+        assert!(watch[0].ends_with("Downloads"));
+
+        let excludes = rt.resolved_excludes();
+        assert!(
+            excludes.iter().any(|p| p.ends_with("Downloads/private")),
+            "排除路径必须解析成绝对路径交给 clamonacc"
+        );
     }
 }

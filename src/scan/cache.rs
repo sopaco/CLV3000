@@ -12,7 +12,8 @@
 //! - 每次扫描结束 `save()` 都会把内存索引整体重写落盘（compact）；条目超 `MAX_ENTRIES` 时额外触发 LRU 淘汰。
 //!
 //! 存放位置：由 `paths::app_data_dir()` 决定——Linux 为
-//! `~/.config/CLV3000/scan_cache.tsv`。
+//! `~/.config/CLV3000/scan_cache.tsv`。深度模式用独立的 `scan_cache_deep.tsv`
+//! （判定范围更广，不与 ELF-only 快扫共用缓存）。
 //!
 //! 第二张表 `scan_cache_paths.tsv`（同目录）：路径 → 上次的 `(size, mtime, 内容
 //! 哈希)`，命中时跳过重新读整个文件算哈希（见 `quick_hash`）。这是**启发式
@@ -127,10 +128,20 @@ pub struct ScanCache {
 }
 
 impl ScanCache {
-    /// 打开（或创建）缓存。db_dir 是 ClamAV 病毒库目录，用来算 db_revision。
+    /// 打开（或创建）缓存。病毒库身份由**这次真正要加载的库文件列表**决定，
+    /// 而不是整个库目录。
+    ///
+    /// 为什么不能按目录算：病毒库档位（只加载 daily / 加载 main+daily）是可随时
+    /// 切换的，同一目录在不同档位下加载的签名数量差一个数量级。若缓存只按目录
+    /// 算版本，用户从「只 daily」切到「完整库」后，旧的"clean"判定会继续命中
+    /// ——新加进来的几百万条签名永远没机会检一遍这些文件。
+    ///
     /// 任何 IO 错误都退化为空缓存——缓存只是加速，绝不能因为它坏了就阻断扫描。
-    pub fn open(path: &Path, db_dir: &Path) -> Self {
-        let current_rev = db_revision(db_dir).unwrap_or(0);
+    pub fn open_for_files(path: &Path, db_files: &[PathBuf]) -> Self {
+        Self::load(path, db_revision_of(db_files))
+    }
+
+    fn load(path: &Path, current_rev: u64) -> Self {
         let mut index: HashMap<String, Record> = HashMap::new();
         if let Ok(f) = File::open(path) {
             super::for_each_line_skip_invalid_utf8(f, |line| {
@@ -490,30 +501,31 @@ pub fn mtime_ns(meta: &std::fs::Metadata) -> i128 {
         .unwrap_or(0)
 }
 
-/// 算病毒库目录的版本号：目录里每个 .cvd/.cld/.cud 的"文件名:大小:修改时间"排序后
-/// 拼起来再 BLAKE3。任一库文件更新（freshclam）→ 版本号变 → 旧缓存条目自动失效。
+/// 一组库文件的版本指纹：`(文件名, 大小, 修改时间)` 排序后拼起来再 BLAKE3。
+/// 任一库文件更新或档位切换（文件集合变化）→ 版本号变 → 旧缓存条目自动失效。
 ///
-/// 必须把 `.cud`（增量/自定义签名库）也纳入——`src/app/freshclam.rs` 里 `database_signature`
-/// 判断"freshclam 是否真的更新了库"时看的是 `.cvd/.cld/.cud` 三种后缀，这里如果
-/// 只看两种，一次只更新了 `.cud` 的增量更新就不会改变这里算出的版本号，旧缓存
-/// 条目（可能判定为"clean"）会继续被复用到 TTL 到期，新签名扫不出旧文件——两处
-/// 判据必须完全一致，否则缓存失效这道安全兜底就出现了缝隙。
-fn db_revision(db_dir: &Path) -> std::io::Result<u64> {
+/// 候选文件里必须包含 `.cud`（增量/自定义签名库）——`src/app/freshclam.rs` 的
+/// `database_signature` 判断"freshclam 是否真的更新了库"时看的是
+/// `.cvd/.cld/.cud` 三种后缀；这里如果漏掉一种，一次只更新了 `.cud` 的增量
+/// 更新就不会改变版本号，旧缓存条目（可能判定为"clean"）会继续被复用到 TTL
+/// 到期，新签名扫不出旧文件——两处判据必须一致，否则缓存失效这道安全兜底就
+/// 出现了缝隙。
+///
+/// 读不到（被删/无权限）的文件直接跳过——它本来也不会被引擎加载，跳过等于
+/// 把它排除在身份之外，语义一致。
+fn db_revision_of(files: &[PathBuf]) -> u64 {
     let mut entries: Vec<(String, u64, u128)> = Vec::new();
-    for e in std::fs::read_dir(db_dir)?.flatten() {
-        let p = e.path();
-        let is_db = p
-            .extension()
-            .and_then(|x| x.to_str())
-            .map(|x| matches!(x.to_ascii_lowercase().as_str(), "cvd" | "cld" | "cud"))
-            .unwrap_or(false);
-        if !is_db {
+    for p in files {
+        // `metadata()` 跟随符号链接：库目录里的库文件可能是用户/发行版做的
+        // 软链，指纹必须落在真实文件的长度与修改时间上，否则一次库更新都
+        // 不会改变版本号。
+        let Ok(m) = std::fs::metadata(p) else {
             continue;
-        }
-        let m = e.metadata()?;
+        };
         let mtime_ns = m
-            .modified()?
-            .duration_since(UNIX_EPOCH)
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let name = p
@@ -538,7 +550,7 @@ fn db_revision(db_dir: &Path) -> std::io::Result<u64> {
     let h = hasher.finalize();
     let mut bytes = [0u8; 8];
     bytes.copy_from_slice(&h.as_bytes()[..8]);
-    Ok(u64::from_le_bytes(bytes))
+    u64::from_le_bytes(bytes)
 }
 
 /// 计算文件内容的 BLAKE3 哈希（十六进制）。读不了（被锁/无权限）返回 None，
@@ -578,14 +590,12 @@ mod tests {
     fn save_persists_and_reload_hits() {
         let dir = std::env::temp_dir().join("clv3000_cache_test");
         let _ = fs::create_dir_all(&dir);
-        let db = dir.join("db");
-        let _ = fs::create_dir_all(&db);
         let path = dir.join("scan_cache.tsv");
         let _ = fs::remove_file(&path);
 
         // 首次：空缓存 → 插入 → 保存
         {
-            let mut cache = ScanCache::open(&path, &db);
+            let mut cache = ScanCache::open_for_files(&path, &[]);
             assert!(!path.exists(), "保存前不应有缓存文件");
             cache.insert("deadbeef", "clean");
             cache.insert("cafebabe", "Win.Test.EICAR_HDB-1");
@@ -593,8 +603,8 @@ mod tests {
         }
         assert!(path.exists(), "save() 后必须生成 scan_cache.tsv");
 
-        // 二次打开：应能命中上次结果（同一病毒库目录 → 同 dbrev）
-        let mut cache2 = ScanCache::open(&path, &db);
+        // 二次打开：应能命中上次结果（同一病毒库文件集合 → 同 dbrev）
+        let mut cache2 = ScanCache::open_for_files(&path, &[]);
         assert_eq!(cache2.lookup("deadbeef"), Some("clean".to_string()));
         assert_eq!(
             cache2.lookup("cafebabe"),
@@ -606,6 +616,41 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// 病毒库档位切换必须让缓存失效：同一目录下从「只 daily」切到
+    /// 「daily + main」，加载的签名数量差一个数量级，旧的 "clean" 判定如果继续
+    /// 命中，新加进来的签名永远没机会检一遍这些文件。
+    #[test]
+    fn changing_db_file_set_invalidates_lookups() {
+        let dir = std::env::temp_dir().join("clv3000_cache_test_dbset");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let daily = dir.join("daily.cvd");
+        let main = dir.join("main.cvd");
+        fs::write(&daily, b"daily").unwrap();
+        fs::write(&main, b"main").unwrap();
+        let path = dir.join("scan_cache.tsv");
+
+        {
+            let mut cache = ScanCache::open_for_files(&path, std::slice::from_ref(&daily));
+            cache.insert("deadbeef", "clean");
+            cache.save();
+        }
+
+        // 同一套 daily：命中。
+        let mut same = ScanCache::open_for_files(&path, std::slice::from_ref(&daily));
+        assert_eq!(same.lookup("deadbeef"), Some("clean".to_string()));
+
+        // 加了 main：新的文件集合 → 旧判定必须失效。
+        let mut expanded = ScanCache::open_for_files(&path, &[daily.clone(), main.clone()]);
+        assert_eq!(
+            expanded.lookup("deadbeef"),
+            None,
+            "档位切换后旧的 clean 判定不能继续复用"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// `quick_hash`：(size, mtime) 匹配才命中；任一变了都必须 miss（否则会拿着
     /// 旧内容的哈希去查 `index`，把"文件已经变了"误判成"还是老样子"）。
     /// 落盘后重新 `open` 也要能命中——这是 `save()` 里 `compact_path_index` 要
@@ -614,14 +659,12 @@ mod tests {
     fn quick_hash_matches_size_and_mtime_and_persists() {
         let dir = std::env::temp_dir().join("clv3000_cache_test_pathidx");
         let _ = fs::create_dir_all(&dir);
-        let db = dir.join("db");
-        let _ = fs::create_dir_all(&db);
         let path = dir.join("scan_cache.tsv");
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(path_index_file(&path));
 
         {
-            let mut cache = ScanCache::open(&path, &db);
+            let mut cache = ScanCache::open_for_files(&path, &[]);
             assert_eq!(
                 cache.quick_hash("/fake/a.exe", 100, 111),
                 None,
@@ -647,7 +690,7 @@ mod tests {
         }
 
         // 重新打开：落盘的 path_index 应该还能命中。
-        let mut cache2 = ScanCache::open(&path, &db);
+        let mut cache2 = ScanCache::open_for_files(&path, &[]);
         assert_eq!(
             cache2.quick_hash("/fake/a.exe", 100, 111),
             Some("deadbeef".to_string()),

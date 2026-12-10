@@ -52,10 +52,40 @@ post-scan actions.
 - **Threat management** — Detected threats can be **ignored** (recorded so future scans skip
   that alert) or **quarantined** (moved to a secure isolated directory with restore support).
 - **Virus Database Management** — View the signature database status and manually trigger
-  `freshclam` to update.
+  `freshclam` to update. Settings offers three database profiles: **daily.cvd only** (default —
+  fastest to load, lowest memory), **main.cvd + daily.cvd** (comprehensive, ~3.6M signatures,
+  slower startup), and **daily.cvd + bytecode heuristics** (generic rules that catch some unseen
+  variants, at a per-file cost). On-demand scans obey the profile; real-time protection follows the
+  system `clamd` configuration. Custom local signature files dropped into the database directory are
+  always loaded, whichever profile is selected.
+- **Startup self-check** — On launch CLV3000 checks every ClamAV component it depends on
+  (`clamscan`, `freshclam`, and — when fast scans/real-time protection are enabled —
+  `clamd`/`clamdscan`/`clamonacc`) and lists installed vs. missing pieces. Missing packages
+  can be installed in one click through `apt-get` (polkit prompt); dismissing the prompt is
+  remembered, while the dashboard banner keeps pointing at the fix.
+- **Real-time protection** — ClamAV on-access scanning via `clamonacc` (fanotify). Enabled by
+  default and scoped to the places malware actually lands instead of the whole filesystem:
+  `~/Downloads`, `~/Desktop`, `~/Documents`, `~/Applications`, `~/bin`, `~/.local/bin`, plus
+  removable drives mounted under `/media` or `/run/media`. Extra folders can be added in Settings;
+  folders on the ignore list are never scanned, even when they sit inside a watched one. Plugging
+  in a drive after protection started needs one restart (fanotify marks do not follow new mounts).
+  The app checks the mount table when the window regains focus and whenever Settings → Real-time is
+  open — no background polling — and keeps the restart prompt on the dashboard until you restart.
+  Requires the `clamav-daemon` package. On systemd systems CLV3000 installs a
+  `clv3000-clamonacc.service` unit (root-owned config under `/etc/clv3000`, log under
+  `/var/log/clv3000`) after one polkit authorization. The service starts at boot, keeps running
+  when CLV3000 is closed, and is restarted by systemd if it crashes. Without systemd the app falls
+  back to launching `clamonacc` with `pkexec` for the current session.
+- **Background scanner** — When `clamd`/`clamdscan` are installed, quick/full scans run through
+  a private, per-user `clamd` instance so the signature database is loaded once instead of on
+  every scan. Deep scans still use standalone `clamscan` (they need per-run parser flags).
+- **Folder lists with a native picker** — Scan include/exclude folders are edited as lists:
+  `+` opens the desktop folder picker, `−` removes a row.
 - **Resource Monitor** — Real-time CPU and memory usage in the bottom status bar.
 - **Autostart** — Registers an XDG autostart entry at `~/.config/autostart/clv3000.desktop`,
   configurable from the Settings page. There is no tray, so autostart shows the main window.
+  This is independent of real-time protection: the `clv3000-clamonacc.service` system service
+  starts at boot even when CLV3000 itself is not running.
 - **Single-instance lock** — A Unix domain socket in the config directory guarantees one
   instance; a second instance forwards its scan/show request then exits cleanly.
 - **File gene cache** — Content-hash based cache (blake3) that remembers scan results for
@@ -72,7 +102,8 @@ post-scan actions.
 ### 1. Install ClamAV
 
 ```bash
-sudo apt install clamav        # Debian / Ubuntu
+sudo apt install clamav        # scan engine + freshclam (required)
+sudo apt install clamav-daemon # optional: clamd fast path + real-time protection
 sudo freshclam                 # fetch the signature database
 ```
 
@@ -97,12 +128,17 @@ cargo run --release
 Place the executable and the optional `clamav/` directory in the same folder, then run it from
 a terminal or your application menu.
 
-If the engine is missing, CLV3000 will not crash — the Virus Database page shows an apt-based
-setup guide that can install `clamav` and `clamav-freshclam` with `pkexec` authorization.
+If the engine is missing, CLV3000 will not crash — on launch it runs a **system self-check**
+and offers a one-click `apt-get` install (via `pkexec`) of whatever is missing: `clamav`,
+`clamav-freshclam`, and `clamav-daemon` when fast scans or real-time protection are enabled.
+The same checklist is available from the dashboard banner and the Virus Database page, and
+closing the startup prompt is remembered so it does not nag on every launch.
 
 Signature databases are looked up based on the engine in use: an apt-installed `clamscan` prefers
 `/var/lib/clamav`, while a bundled/manual engine prefers `<exe>/clamav/database`; both fall back to
-`/usr/local/share/clamav` and `~/.clamav`.
+`/usr/local/share/clamav` and `~/.clamav`. Within that directory the selected profile decides which
+official `.cvd`/`.cld` files are loaded; any other local signature files (`*.hdb`, `*.ndb`, `*.ldb`, …)
+are loaded too, so hand-installed signatures keep working.
 
 ## Build from Source
 
@@ -163,6 +199,9 @@ There is **no system tray** on Linux: closing the window quits the app. Conseque
 3. Quick scan: confirm the process/file counts are shown, and that elapsed time and files scanned
    are displayed after completion.
 4. Database page: click "Update Database" and confirm `freshclam` runs and the status refreshes.
+   In Settings → General switch the database profile to "Daily + main", start a scan, and confirm
+   `clamscan`/`clamd` reports the larger signature count; switch back to "Daily only" and confirm
+   the signature count drops (the on-demand scan cache must be invalidated too).
 5. Start a second instance — it should exit immediately (single-instance lock) and forward
    `--scan-path` / `--show` to the running instance.
 6. During a scan, click "Cancel" — confirm the `clamscan` subprocess is terminated and the UI

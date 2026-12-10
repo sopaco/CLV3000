@@ -38,19 +38,147 @@ pub(in crate::app) fn dashboard_page(ui: &mut egui::Ui, ctx: &egui::Context, app
         // 内容那么大，不撞满宽度的话卡片会收缩成内容宽，也吃不到页边距）。
         inset_row(ui, |ui| hero_card(ui, app));
         ui.add_space(14.0);
+        // 依赖自检条：缺组件时排在英雄卡下方，比设置页深处的开关更容易发现。
+        if inset_row(ui, |ui| setup_strip(ui, app)) {
+            ui.add_space(14.0);
+        }
+        inset_row(ui, |ui| realtime_strip(ui, app));
+        ui.add_space(14.0);
         inset_row(ui, |ui| stat_cards(ui, app, &today));
     });
 }
 
 /// 整行容器：左右各留 `PAGE_INSET`，内容（Frame 卡片等）撞满中间宽度。
-fn inset_row(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+fn inset_row<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
     ui.horizontal(|ui| {
         ui.add_space(widgets::PAGE_INSET);
         ui.vertical(|ui| {
             ui.set_width((ui.available_width() - widgets::PAGE_INSET).max(200.0));
-            add_contents(ui);
+            add_contents(ui)
+        })
+        .inner
+    })
+    .inner
+}
+
+/// 依赖自检条：当前配置需要的 ClamAV 组件缺失时，明确列出缺什么并给一个
+/// "Review" 入口打开安装引导。返回是否真的画了这条（用于外面控制间距）。
+fn setup_strip(ui: &mut egui::Ui, app: &mut App) -> bool {
+    let needs = crate::system_setup::Needs::from_config(&app.core.config);
+    let missing: Vec<&'static str> = app
+        .core
+        .virus_db
+        .setup()
+        .components(needs)
+        .into_iter()
+        .filter(crate::system_setup::Component::needs_attention)
+        .map(|c| c.label)
+        .collect();
+    if missing.is_empty() {
+        return false;
+    }
+
+    let mut review = false;
+    egui::Frame::default()
+        .fill(colors::BG_CARD)
+        .stroke(Stroke::new(1.0, colors::AMBER))
+        .corner_radius(crate::theme::radius::MD)
+        .inner_margin(egui::Margin::symmetric(16, 10))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if widgets::pill_button(ui, "Review", false) {
+                    review = true;
+                }
+                ui.add_space(10.0);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!("Missing: {}", missing.join(", ")))
+                            .color(colors::AMBER)
+                            .small(),
+                    )
+                    .truncate(),
+                );
+                ui.add_space(6.0);
+                widgets::bold_label(ui, "ClamAV components", 13.5, colors::TEXT_PRIMARY);
+                ui.add_space(2.0);
+                let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
+                ui.painter().circle_filled(dot.center(), 5.0, colors::AMBER);
+            });
         });
-    });
+    if review {
+        app.core.virus_db.open_install();
+    }
+    true
+}
+
+/// 实时监控状态条：把"有没有在实时拦截"从设置页深处的开关提升到首页可见。
+/// 不能只看 `enabled`——配置开着但 clamonacc 没起来（没装包 / 没授权 / 启动
+/// 失败）时必须如实显示，否则用户会以为自己在受保护。
+fn realtime_strip(ui: &mut egui::Ui, app: &mut App) {
+    use crate::realtime::Status;
+
+    let status = app.core.realtime.status().clone();
+    let enabled = app.core.config.realtime.enabled;
+    // 目录/挂载变化不会自动重启（要再输一次 polkit 密码），首页必须如实提示
+    // "改了但还没生效"，否则用户会以为新插的 U 盘已经在保护范围内。
+    //
+    // 挂载部分读的是**上一次检查的结论**（不在这里读 `/proc/self/mountinfo`）：
+    // 检查发生在窗口重获焦点、以及设置页实时监控 tab 可见时；之后这个状态会
+    // 一直保留到重启，所以首页提示不会漏、也不用自己轮询。
+    let restart_pending = app.core.realtime.mounts_changed()
+        || app.core.realtime.needs_restart(&app.core.config.realtime);
+    let (color, text): (Color32, String) = match &status {
+        Status::Running { .. } if restart_pending => (
+            colors::AMBER,
+            "Active — restart in Settings to apply folder or drive changes".to_string(),
+        ),
+        Status::Running { .. } => (
+            colors::GREEN,
+            "Active — files are scanned as they are opened".to_string(),
+        ),
+        Status::Starting => (colors::ACCENT_BLUE, "Starting…".to_string()),
+        Status::Off if enabled => (
+            colors::AMBER,
+            "Enabled, waiting for authorization in Settings".to_string(),
+        ),
+        Status::Off => (colors::TEXT_MUTED, "Off".to_string()),
+        Status::Degraded(msg) => (colors::AMBER, msg.clone()),
+        Status::Failed(msg) => (colors::RED, msg.clone()),
+        Status::Unavailable(msg) => (colors::AMBER, msg.clone()),
+        Status::NotInstalled => (
+            colors::TEXT_MUTED,
+            "Not available — install the ClamAV daemon package".to_string(),
+        ),
+    };
+
+    let mut goto_settings = false;
+    egui::Frame::default()
+        .fill(colors::BG_CARD)
+        .stroke(Stroke::new(1.0, colors::BORDER))
+        .corner_radius(crate::theme::radius::MD)
+        .inner_margin(egui::Margin::symmetric(16, 10))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            // 从右往左排：Configure 固定在右缘，左侧状态文字吃剩余宽度并截断，
+            // 不会因为路径/错误信息过长把按钮挤出卡片。
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if widgets::pill_button(ui, "Configure", false) {
+                    goto_settings = true;
+                }
+                ui.add_space(10.0);
+                ui.add(egui::Label::new(egui::RichText::new(text).color(color).small()).truncate());
+                ui.add_space(6.0);
+                widgets::bold_label(ui, "Real-time protection", 13.5, colors::TEXT_PRIMARY);
+                ui.add_space(2.0);
+                let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
+                ui.painter().circle_filled(dot.center(), 5.0, color);
+            });
+        });
+    if goto_settings {
+        app.navigate(Page::Settings);
+        app.core.settings.tab = crate::app::core::SettingsTab::Realtime;
+    }
 }
 
 /// 英雄卡状态：首次使用 / 安全 / 有威胁 / 扫描进行中。共用一张卡的骨架，
@@ -61,6 +189,8 @@ enum HeroFlavor {
     FirstRun,
     Secure,
     AtRisk,
+    /// 上次扫描有未完整扫描的文件——不能显示 Secure。
+    Incomplete,
     Running {
         /// 扫描进行中的是全盘扫描时，中心图形换主机图标（闪电扫描用闪电）。
         full: bool,
@@ -78,6 +208,9 @@ fn hero_card(ui: &mut egui::Ui, app: &mut App) {
         HeroFlavor::Running { full: full_running }
     } else if last_scan_threats(app) > 0 {
         HeroFlavor::AtRisk
+    } else if last_scan_incomplete(app) > 0 {
+        // 上次有文件没扫成，不能声称 "Secure"——那是虚假安全感。
+        HeroFlavor::Incomplete
     } else if first_run {
         HeroFlavor::FirstRun
     } else {
@@ -112,6 +245,12 @@ fn hero_card(ui: &mut egui::Ui, app: &mut App) {
             colors::RED,
             "System Status: At Risk".to_string(),
             "Threats were found in the last scan. Review them to restore protection.".to_string(),
+        ),
+        HeroFlavor::Incomplete => (
+            colors::AMBER,
+            "Partially scanned".to_string(),
+            "Some files could not be scanned in the last run. Results are not conclusive."
+                .to_string(),
         ),
         HeroFlavor::FirstRun => (
             colors::ACCENT_BLUE,
@@ -199,6 +338,7 @@ fn hero_text(ui: &mut egui::Ui, flavor: &HeroFlavor, title: &str, sub: &str) {
         HeroFlavor::FirstRun => colors::ACCENT_BLUE,
         HeroFlavor::Secure => colors::GREEN,
         HeroFlavor::AtRisk => colors::RED,
+        HeroFlavor::Incomplete => colors::AMBER,
         HeroFlavor::Running { .. } => colors::ACCENT_BLUE,
     };
     widgets::bold_label(ui, title, 20.0, color);
@@ -278,10 +418,10 @@ fn start_from_dashboard(app: &mut App, page: Page) {
         app.toast("Finish the current scan before starting another");
         return;
     }
-    let removable = app.core.config.scan_removable_drives;
+    let config = app.core.config.clone();
     match page {
-        Page::QuickScan => app.core.quick.start(removable),
-        Page::FullScan => app.core.full.start(removable),
+        Page::QuickScan => app.core.quick.start(&config),
+        Page::FullScan => app.core.full.start(&config),
         _ => unreachable!("只有扫描页能从这里启动"),
     }
 }
@@ -374,6 +514,9 @@ fn hero_ring(ui: &mut egui::Ui, flavor: &HeroFlavor, color: Color32) {
         HeroFlavor::FirstRun => icons::shield(&painter, glyph_rect, Stroke::new(2.4, color), None),
         HeroFlavor::Secure => icons::status_glyph_secure(&painter, glyph_rect, color),
         HeroFlavor::AtRisk => icons::status_glyph_at_risk(&painter, glyph_rect, color),
+        HeroFlavor::Incomplete => {
+            icons::warning_triangle(&painter, glyph_rect, Stroke::new(2.4, color), None)
+        }
         HeroFlavor::Running { full } => {
             if *full {
                 icons::computer(&painter, glyph_rect, Stroke::new(2.4, color));
@@ -405,6 +548,26 @@ fn last_scan_threats(app: &App) -> usize {
     .unwrap_or(0)
 }
 
+/// 上次扫描是否有未完整扫描的文件——有就不能声称"安全"。
+fn last_scan_incomplete(app: &App) -> usize {
+    [
+        app.core
+            .config
+            .last_quick_scan
+            .as_ref()
+            .map(|r| r.incomplete_count),
+        app.core
+            .config
+            .last_full_scan
+            .as_ref()
+            .map(|r| r.incomplete_count),
+    ]
+    .into_iter()
+    .flatten()
+    .max()
+    .unwrap_or(0)
+}
+
 /// 一张信息卡的展示数据。先把数据从 `app` 里读出来（全 owned），渲染闭包里
 /// 不再借用 app，点击后的 navigate 攒到渲染结束后统一处理——借用检查器友好。
 struct CardSpec {
@@ -427,12 +590,22 @@ fn stat_cards(ui: &mut egui::Ui, app: &mut App, today: &Timestamp) {
         let (value, detail) = match record {
             Some(r) => (
                 r.time.display_relative_to(today),
-                format!(
-                    "{} files · {} threat{}",
-                    crate::config::format_count(r.scanned_count),
-                    r.threats_found,
-                    if r.threats_found == 1 { "" } else { "s" }
-                ),
+                if r.incomplete_count > 0 {
+                    format!("{} not scanned", r.incomplete_count)
+                } else if r.skipped_count > 0 {
+                    format!(
+                        "{} files · {} skipped",
+                        crate::config::format_count(r.scanned_count),
+                        r.skipped_count
+                    )
+                } else {
+                    format!(
+                        "{} files · {} threat{}",
+                        crate::config::format_count(r.scanned_count),
+                        r.threats_found,
+                        if r.threats_found == 1 { "" } else { "s" }
+                    )
+                },
             ),
             // 空状态给"这项扫描能做什么 + 预计多久"，不再写 Never / Run a scan
             // to see results here——新用户需要的是下一步，而不是被提醒什么都没做。
@@ -453,8 +626,9 @@ fn stat_cards(ui: &mut egui::Ui, app: &mut App, today: &Timestamp) {
             value,
             detail,
             value_color: colors::TEXT_PRIMARY,
-            detail_color: match record.map(|r| r.threats_found) {
-                Some(n) if n > 0 => colors::RED,
+            detail_color: match record {
+                Some(r) if r.threats_found > 0 => colors::RED,
+                Some(r) if r.incomplete_count > 0 => colors::AMBER,
                 _ => colors::TEXT_MUTED,
             },
             page,
@@ -593,6 +767,11 @@ mod tests {
                     let app = app.get_or_insert_with(|| {
                         let mut app = App::new(ui.ctx(), None);
                         app.core.config = crate::config::AppConfig::default();
+                        // 组件探测固定为"全部已安装"：首页不该出现依赖提示条，
+                        // 布局也不随本机是否装了 ClamAV 漂移。
+                        app.core.virus_db.force_setup_probe(
+                            crate::system_setup::Detection::fixture(true, true, true),
+                        );
                         app.core.virus_db.db_version = Some("ClamAV 1.4.4/28088".to_string());
                         app
                     });
@@ -632,6 +811,11 @@ mod tests {
                     let app = app.get_or_insert_with(|| {
                         let mut app = App::new(ui.ctx(), None);
                         app.core.config = crate::config::AppConfig::default();
+                        // 组件探测固定为"全部已安装"：首页不该出现依赖提示条，
+                        // 布局也不随本机是否装了 ClamAV 漂移。
+                        app.core.virus_db.force_setup_probe(
+                            crate::system_setup::Detection::fixture(true, true, true),
+                        );
                         app.core.virus_db.db_version = Some("ClamAV 1.4.4/28088".to_string());
                         app
                     });
@@ -669,11 +853,17 @@ mod tests {
                         let app = app.get_or_insert_with(|| {
                             let mut app = App::new(ui.ctx(), None);
                             app.core.config = crate::config::AppConfig::default();
+                            // 组件探测固定为"全部已安装"：首页不该出现依赖提示条，
+                            // 布局也不随本机是否装了 ClamAV 漂移。
+                            app.core.virus_db.force_setup_probe(
+                                crate::system_setup::Detection::fixture(true, true, true),
+                            );
                             if !first_run {
                                 app.core.config.last_quick_scan = Some(crate::config::ScanRecord {
                                     time: Timestamp::now(),
                                     threats_found: 0,
                                     scanned_count: 1,
+                                    ..Default::default()
                                 });
                             }
                             app.core.virus_db.db_version = Some("ClamAV 1.4.4/28088".to_string());
@@ -698,5 +888,67 @@ mod tests {
 
         assert_order(true);
         assert_order(false);
+    }
+
+    /// 依赖自检条：缺组件时列出缺的是什么，Review 打开系统自检弹窗；
+    /// 组件齐全时不占位。两条路径都用固定探测结果，不依赖本机环境。
+    #[test]
+    fn dashboard_system_check_strip_opens_install_modal() {
+        // 组件齐全：没有自检条（只剩实时监控状态条）。
+        let mut clean = Harness::builder()
+            .with_size(egui::Vec2::new(900.0, 700.0))
+            .with_max_steps(10)
+            .build_ui_state(
+                |ui, app| {
+                    let app = app.get_or_insert_with(|| {
+                        let mut app = App::new(ui.ctx(), None);
+                        app.core.config = crate::config::AppConfig::default();
+                        app.core.virus_db.force_setup_probe(
+                            crate::system_setup::Detection::fixture(true, true, true),
+                        );
+                        app.core.virus_db.db_version = Some("ClamAV 1.4.4/28088".to_string());
+                        app
+                    });
+                    let ctx = ui.ctx().clone();
+                    dashboard_page(ui, &ctx, app);
+                },
+                None,
+            );
+        clean.run();
+        assert!(
+            clean.query_by_label("Review").is_none(),
+            "组件齐全时不应出现依赖提示条（Review 入口）"
+        );
+
+        // 缺 clamav-daemon（默认配置启用快速扫描 + 实时监控）：列出缺失项，
+        // Review 打开系统自检弹窗。
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(900.0, 700.0))
+            .with_max_steps(10)
+            .build_ui_state(
+                |ui, app| {
+                    let app = app.get_or_insert_with(|| {
+                        let mut app = App::new(ui.ctx(), None);
+                        app.core.config = crate::config::AppConfig::default();
+                        app.core.virus_db.force_setup_probe(
+                            crate::system_setup::Detection::fixture(true, true, false),
+                        );
+                        app.core.virus_db.db_version = Some("ClamAV 1.4.4/28088".to_string());
+                        app
+                    });
+                    let ctx = ui.ctx().clone();
+                    dashboard_page(ui, &ctx, app);
+                },
+                None,
+            );
+        harness.run();
+        harness.get_by_label("Review").click();
+        harness.run();
+        let app = harness.state().as_ref().expect("App 已创建");
+        assert_eq!(
+            app.core.virus_db.install_phase,
+            crate::app::core::InstallPhase::Confirm,
+            "Review 应打开系统自检安装弹窗"
+        );
     }
 }

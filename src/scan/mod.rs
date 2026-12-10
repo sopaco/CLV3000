@@ -7,18 +7,69 @@
 
 // 文件基因缓存（blake3 纯 Rust）。真实引擎复用它做"内容哈希 → 上次结果"的加速。
 pub mod cache;
+pub mod clamd;
 pub mod engine;
 pub mod full_scan;
 pub mod quick_scan;
 
+use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::time::Duration;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScanKind {
     Quick,
     Full,
+}
+
+/// 扫描触发来源——写进历史记录，让「自动扫描在后台做了什么」可审计。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScanTrigger {
+    Manual,
+    Boot,
+    Scheduled,
+    /// 第二实例 / 文件管理器「打开方式」转发过来的 `--scan-path`。
+    FileManager,
+    /// 威胁隔离后对原路径发起的验证扫描。
+    Verify,
+    /// 应用内「Scan a file or folder」手动指定的目标。
+    Custom,
+}
+
+impl Default for ScanKind {
+    fn default() -> Self {
+        Self::Quick
+    }
+}
+
+impl Default for ScanTrigger {
+    fn default() -> Self {
+        Self::Manual
+    }
+}
+
+impl ScanTrigger {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Manual => "Manual",
+            Self::Boot => "Startup",
+            Self::Scheduled => "Scheduled",
+            Self::FileManager => "Open with",
+            Self::Verify => "Verification",
+            Self::Custom => "Custom",
+        }
+    }
+}
+
+/// 文件未能真正扫描的原因。区分它是为了让"重试"有意义：
+/// - `Inaccessible`：权限/竞态导致打不开，稍后重试可能成功 → 可以排进 Retry 队列；
+/// - `TooLarge`：超过 `--max-filesize`，同样的配置下重试必然同样失败 → 不该提供
+///   "Retry"（否则用户会陷入点一次失败一次的死循环）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IncompleteReason {
+    Inaccessible,
+    TooLarge,
 }
 
 #[derive(Debug, Clone)]
@@ -60,10 +111,13 @@ pub enum ScanEvent {
     EngineLoading { remaining: usize },
     /// clamscan `-v` 的 `Scanning <path>` 行：文件已开始扫但尚未产出 OK/FOUND 行。
     ScanningFile { path: String },
-    /// clamscan 对一个文件给出了结果。
+    /// clamscan 对一个文件给出了结果。`incomplete` 非空表示该文件**未能被真正扫描**
+    /// （访问被拒绝、超时、超过大小上限等），必须跟"干净"区分开：
+    /// UI 不得把它计入"安全"的依据，历史记录也要记一笔。
     FileScanned {
         path: String,
         infected: Option<String>,
+        incomplete: Option<IncompleteReason>,
     },
     /// 扫描流程结束（正常完成或被取消）。
     Finished {
@@ -199,5 +253,19 @@ mod tests {
     fn current_exe_is_collectable_elf() {
         let exe = std::env::current_exe().expect("current_exe");
         assert!(is_collectable_elf(&exe), "当前测试可执行文件应是 ELF");
+    }
+
+    #[test]
+    fn trigger_labels_are_distinct() {
+        let all = [
+            ScanTrigger::Manual,
+            ScanTrigger::Boot,
+            ScanTrigger::Scheduled,
+            ScanTrigger::FileManager,
+            ScanTrigger::Verify,
+            ScanTrigger::Custom,
+        ];
+        let labels: std::collections::HashSet<_> = all.iter().map(|t| t.label()).collect();
+        assert_eq!(labels.len(), all.len(), "每种触发来源都要有独立标签");
     }
 }

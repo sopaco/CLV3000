@@ -63,14 +63,18 @@ pub(in crate::app) fn virus_db_page(ui: &mut egui::Ui, app: &mut App) {
         });
     });
     app.core.virus_db.content_height = content_height;
-    // 安装引导弹窗画在页面之上（与威胁弹窗同一套居中模态做法）。
-    install_modal(ui.ctx(), app);
+}
+
+/// 当前配置需要哪些 ClamAV 组件（决定自检清单里哪些是"必需"）。
+fn needs_for(app: &App) -> system_setup::Needs {
+    system_setup::Needs::from_config(&app.core.config)
 }
 
 /// 引擎缺失时的引导卡：说明 ClamAV 的作用、列出 apt 包状态，并提供
 /// 「一键安装」与「复制命令」两个入口。
 fn setup_card(ui: &mut egui::Ui, app: &mut App) {
     let detection = app.core.virus_db.setup().clone();
+    let needs = needs_for(app);
     let mut pending: Option<SetupAction> = None;
 
     egui::Frame::default()
@@ -103,22 +107,13 @@ fn setup_card(ui: &mut egui::Ui, app: &mut App) {
                         .color(colors::TEXT_SECONDARY),
                     );
                     ui.add_space(12.0);
-                    package_row(
-                        ui,
-                        "Scan engine",
-                        system_setup::CLAMSCAN_PACKAGE,
-                        detection.clamscan.is_some(),
-                    );
-                    ui.add_space(4.0);
-                    package_row(
-                        ui,
-                        "Update tool",
-                        system_setup::FRESHCLAM_PACKAGE,
-                        detection.freshclam.is_some(),
-                    );
-                    ui.add_space(14.0);
+                    for component in detection.components(needs) {
+                        component_row(ui, &component);
+                        ui.add_space(4.0);
+                    }
+                    ui.add_space(10.0);
 
-                    if detection.can_install() {
+                    if detection.can_install(needs) {
                         if widgets::primary_button_named(
                             ui,
                             "Install with apt",
@@ -152,7 +147,7 @@ fn setup_card(ui: &mut egui::Ui, app: &mut App) {
                             .small(),
                         );
                         ui.add_space(6.0);
-                        command_box(ui, &detection.install_display_command());
+                        command_box(ui, &detection.install_display_command(needs));
                         ui.add_space(10.0);
                         if action_button(ui, "Copy Command", |p, r, s| icons::folder(p, r, s)) {
                             pending = Some(SetupAction::Copy);
@@ -183,7 +178,7 @@ fn setup_card(ui: &mut egui::Ui, app: &mut App) {
     match pending {
         Some(SetupAction::Install) => app.core.virus_db.open_install(),
         Some(SetupAction::Copy) => {
-            ui.ctx().copy_text(detection.install_display_command());
+            ui.ctx().copy_text(detection.install_display_command(needs));
             app.toast("Install command copied");
         }
         Some(SetupAction::Recheck) => {
@@ -201,40 +196,17 @@ enum SetupAction {
     Recheck,
 }
 
-/// 一行「包名 + 状态」。用圆点而不是图标：两行并排时对齐更稳。
-fn package_row(ui: &mut egui::Ui, label: &str, package: &str, installed: bool) {
-    ui.horizontal(|ui| {
-        let color = if installed {
-            colors::GREEN
-        } else {
-            colors::AMBER
-        };
-        let (dot, painter) = ui.allocate_painter(Vec2::splat(10.0), egui::Sense::hover());
-        painter.circle_filled(dot.rect.center(), 4.0, color);
-        ui.add_space(6.0);
-        ui.label(RichText::new(label).color(colors::TEXT_SECONDARY).small());
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new(package)
-                .monospace()
-                .small()
-                .color(colors::TEXT_PRIMARY),
-        );
-        ui.add_space(6.0);
-        ui.label(
-            RichText::new(if installed { "installed" } else { "missing" })
-                .color(color)
-                .small(),
-        );
-    });
-}
-
 /// 分步安装引导弹窗：确认 → 安装中（实时日志）→ 成功/失败。
-fn install_modal(ctx: &egui::Context, app: &mut App) {
+///
+/// 这是一份**系统自检**结果：列出当前配置依赖的所有 ClamAV 组件与各自状态，
+/// 缺哪些就装哪些（包括 `clamav-daemon`）。由 `app_shell::run_ui` 统一渲染，
+/// 因此启动自检时无论在哪个页面都能弹出。
+pub(in crate::app) fn install_modal(ctx: &egui::Context, app: &mut App) {
     if app.core.virus_db.install_phase == InstallPhase::Idle {
         return;
     }
     let detection = app.core.virus_db.setup().clone();
+    let needs = needs_for(app);
     let phase = app.core.virus_db.install_phase;
     let error = app.core.virus_db.install_error.clone();
     let mut action: Option<ModalAction> = None;
@@ -244,11 +216,14 @@ fn install_modal(ctx: &egui::Context, app: &mut App) {
     }
 
     // 弹窗尺寸参考威胁弹窗：占屏幕约 62%，限制上下限，小屏不被裁切。
+    // 高度给得比旧版大一些（自检清单有 4 个组件），同时内容区可滚动，
+    // 保证 512px 高的最小窗口里按钮仍然可见。
     let screen = ctx.input(|i| i.viewport_rect());
     let size = Vec2::new(
         (screen.width() * 0.62).clamp(440.0, 640.0),
-        (screen.height() * 0.62).clamp(360.0, 520.0),
+        (screen.height() * 0.86).clamp(380.0, 620.0),
     );
+    let confirm_scroll_h = (size.y - 176.0).max(120.0);
 
     {
         let state = &app.core.virus_db;
@@ -295,7 +270,7 @@ fn install_modal(ctx: &egui::Context, app: &mut App) {
                                     colors::TEXT_PRIMARY,
                                 );
                                 ui.label(
-                                    RichText::new("Scan engine and virus definition updater")
+                                    RichText::new("System check — required ClamAV components")
                                         .color(colors::TEXT_SECONDARY)
                                         .small(),
                                 );
@@ -342,7 +317,7 @@ fn install_modal(ctx: &egui::Context, app: &mut App) {
                     .inner_margin(egui::Margin::symmetric(20, 16))
                     .show(ui, |ui| match phase {
                         InstallPhase::Confirm => {
-                            confirm_body(ui, &detection, &mut action);
+                            confirm_body(ui, &detection, needs, confirm_scroll_h, &mut action);
                         }
                         InstallPhase::Installing => {
                             ui.horizontal(|ui| {
@@ -362,16 +337,17 @@ fn install_modal(ctx: &egui::Context, app: &mut App) {
                         InstallPhase::Succeeded => {
                             widgets::bold_label(
                                 ui,
-                                "ClamAV installed successfully",
+                                "ClamAV components installed",
                                 16.0,
                                 colors::GREEN,
                             );
                             ui.add_space(6.0);
                             ui.label(
                                 RichText::new(
-                                    "The scan engine is ready. The clamav-freshclam service \
-                                     downloads virus definitions in the background; use \
-                                     \"Update Database\" if you want to trigger it now.",
+                                    "The components CLV3000 depends on are now available. The \
+                                     clamav-freshclam service downloads virus definitions in the \
+                                     background; use \"Update Database\" if you want to trigger \
+                                     it now.",
                                 )
                                 .color(colors::TEXT_SECONDARY),
                             );
@@ -403,7 +379,7 @@ fn install_modal(ctx: &egui::Context, app: &mut App) {
                                     .small(),
                             );
                             ui.add_space(4.0);
-                            command_box(ui, &detection.install_display_command());
+                            command_box(ui, &detection.install_display_command(needs));
                             ui.add_space(14.0);
                             ui.horizontal(|ui| {
                                 if widgets::primary_button_named(
@@ -432,12 +408,22 @@ fn install_modal(ctx: &egui::Context, app: &mut App) {
     }
 
     match action {
-        Some(ModalAction::Start | ModalAction::Retry) => app.core.virus_db.start_install(),
+        Some(ModalAction::Start | ModalAction::Retry) => app.core.virus_db.start_install(needs),
         Some(ModalAction::Copy) => {
-            ctx.copy_text(detection.install_display_command());
+            ctx.copy_text(detection.install_display_command(needs));
             app.toast("Install command copied");
         }
-        Some(ModalAction::Close) => app.core.virus_db.close_install(),
+        Some(ModalAction::Close) => {
+            let was_success = phase == InstallPhase::Succeeded;
+            let auto_opened = app.core.virus_db.auto_opened;
+            app.core.virus_db.close_install();
+            // 用户关掉**启动自检自动弹出**的引导（还没装 / 装失败）才记住
+            // "别再自动弹"；手动打开的、或安装成功的都不该改变这个标记。
+            if !was_success && auto_opened && !app.core.config.setup.auto_install_dismissed {
+                app.core.config.setup.auto_install_dismissed = true;
+                app.core.config.save();
+            }
+        }
         None => {}
     }
 }
@@ -450,58 +436,134 @@ enum ModalAction {
     Close,
 }
 
-/// 确认步骤：说明将要安装的包、展示命令、提示需要管理员授权。
+/// 确认步骤：展示自检清单（哪些组件已装、哪些要装）、安装命令与授权提示。
 fn confirm_body(
     ui: &mut egui::Ui,
     detection: &system_setup::Detection,
+    needs: system_setup::Needs,
+    max_scroll_h: f32,
     action: &mut Option<ModalAction>,
 ) {
-    ui.label(
-        RichText::new(
-            "CLV3000 will install the official ClamAV packages from your distribution's \
-             apt repository:",
-        )
-        .color(colors::TEXT_SECONDARY),
-    );
-    ui.add_space(8.0);
-    for package in detection.missing_packages() {
-        ui.horizontal(|ui| {
-            ui.add_space(6.0);
-            widgets::bold_label(ui, package, 13.0, colors::TEXT_PRIMARY);
-        });
-    }
-    ui.add_space(10.0);
-    ui.label(
-        RichText::new("Command to run:")
-            .color(colors::TEXT_MUTED)
-            .small(),
-    );
-    ui.add_space(4.0);
-    command_box(ui, &detection.install_display_command());
-    ui.add_space(12.0);
-    ui.label(
-        RichText::new(
-            "A system authentication prompt (polkit / pkexec) will ask for your \
-             administrator password. Nothing is installed without your approval.",
-        )
-        .color(colors::TEXT_MUTED)
-        .small(),
-    );
-    ui.add_space(16.0);
-    ui.horizontal(|ui| {
-        if widgets::primary_button_named(ui, "Install now", "Install ClamAV now", |p, r, s| {
-            icons::database(p, r, s)
+    let missing = detection.missing_packages(needs);
+    if missing.is_empty() {
+        // 防御性分支：组件已经被别的途径装上（用户在终端里手动 apt install、
+        // 或安装完成后残留的旧弹窗）。此时"Install now"只会立刻失败，给出
+        // 明确结论而不是让用户撞进 Failed 死循环。
+        ui.label(
+            RichText::new("All required ClamAV components are already installed.")
+                .color(colors::GREEN),
+        );
+        ui.add_space(12.0);
+        if widgets::primary_button_named(ui, "Done", "Close system check", |p, r, s| {
+            icons::shield(p, r, s, None)
         }) {
-            *action = Some(ModalAction::Start);
+            *action = Some(ModalAction::Close);
         }
-        ui.add_space(10.0);
-        if action_button(ui, "Copy Command", |p, r, s| icons::folder(p, r, s)) {
-            *action = Some(ModalAction::Copy);
+        return;
+    }
+
+    let can_install = detection.can_install(needs);
+    let has_apt = detection.apt_get.is_some();
+
+    egui::ScrollArea::vertical()
+        .max_height(max_scroll_h)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(
+                    "CLV3000 checked the components it depends on. Installed pieces are left \
+                     untouched; only the missing packages are added:",
+                )
+                .color(colors::TEXT_SECONDARY),
+            );
+            ui.add_space(10.0);
+            for component in detection.components(needs) {
+                component_row(ui, &component);
+                ui.add_space(4.0);
+            }
+            if !can_install && has_apt {
+                // 自动安装不可用（没有 pkexec）时，命令是用户唯一的出路，必须
+                // 直接可见；能一键装时不重复展示，避免把清单挤出可视区。
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Command to run:")
+                        .color(colors::TEXT_MUTED)
+                        .small(),
+                );
+                ui.add_space(4.0);
+                command_box(ui, &detection.install_display_command(needs));
+            }
+            ui.add_space(10.0);
+            let hint = if can_install {
+                "A system authentication prompt (polkit / pkexec) will ask for your \
+                 administrator password. Nothing is installed without your approval."
+            } else if has_apt {
+                "One-click installation needs pkexec (polkit). Run the command in a \
+                 terminal, then reopen this check."
+            } else {
+                "Automatic installation needs apt (Debian/Ubuntu). Install the packages \
+                 with your distribution's package manager, then reopen this check."
+            };
+            ui.label(RichText::new(hint).color(colors::TEXT_MUTED).small());
+        });
+    ui.add_space(12.0);
+    ui.horizontal(|ui| {
+        if can_install {
+            if widgets::primary_button_named(ui, "Install now", "Install ClamAV now", |p, r, s| {
+                icons::database(p, r, s)
+            }) {
+                *action = Some(ModalAction::Start);
+            }
+            ui.add_space(10.0);
         }
-        ui.add_space(10.0);
+        if has_apt {
+            if action_button(ui, "Copy Command", |p, r, s| icons::folder(p, r, s)) {
+                *action = Some(ModalAction::Copy);
+            }
+            ui.add_space(10.0);
+        }
         if widgets::ghost_button(ui, "Cancel", false) {
             *action = Some(ModalAction::Close);
         }
+    });
+}
+
+/// 自检清单的一行：圆点状态 + 组件名 + 包名 + 状态。
+fn component_row(ui: &mut egui::Ui, component: &system_setup::Component) {
+    let (color, status) = if component.installed {
+        (colors::GREEN, "installed")
+    } else if component.required {
+        (colors::AMBER, "missing")
+    } else {
+        (colors::TEXT_MUTED, "optional")
+    };
+    ui.horizontal(|ui| {
+        let (dot, painter) = ui.allocate_painter(Vec2::splat(10.0), egui::Sense::hover());
+        painter.circle_filled(dot.rect.center(), 4.0, color);
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(component.label)
+                .color(colors::TEXT_PRIMARY)
+                .small(),
+        );
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(component.package)
+                .monospace()
+                .small()
+                .color(colors::TEXT_MUTED),
+        );
+        ui.add_space(6.0);
+        ui.label(RichText::new(status).color(color).small());
+    });
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        ui.add_space(22.0);
+        ui.label(
+            RichText::new(component.detail)
+                .color(colors::TEXT_MUTED)
+                .small(),
+        );
     });
 }
 
@@ -639,10 +701,14 @@ fn db_card(ui: &mut egui::Ui, app: &mut App) {
                                  higher means newer virus definitions.",
                             );
                             ui.add_space(6.0);
+                            // 病毒库档位：用户可能只装了 daily（默认），也可能切到
+                            // 完整库/启发式。这里显示"实际加载哪一套"，避免病毒库
+                            // 页写着 daily 的版本号、用户却以为 main 也在生效。
+                            let summary = core.config.scan_options.database_profile.summary();
                             let status = match (available, date) {
                                 (false, _) => "Scan engine not found".to_string(),
-                                (true, Some(d)) => format!("Updated {d} · Database ready"),
-                                (true, None) => "Database ready".to_string(),
+                                (true, Some(d)) => format!("Updated {d} · {summary}"),
+                                (true, None) => format!("Definitions: {summary}"),
                             };
                             ui.label(
                                 egui::RichText::new(status)
@@ -659,9 +725,12 @@ fn db_card(ui: &mut egui::Ui, app: &mut App) {
                             );
                             ui.add_space(6.0);
                             let status = if available {
-                                "Database ready"
+                                format!(
+                                    "Definitions: {}",
+                                    core.config.scan_options.database_profile.summary()
+                                )
                             } else {
-                                "Scan engine not found"
+                                "Scan engine not found".to_string()
                             };
                             ui.label(
                                 egui::RichText::new(status)
@@ -832,6 +901,13 @@ mod tests {
                     let app = app.get_or_insert_with(|| {
                         let mut app = App::new(ui.ctx(), None);
                         app.core.config = crate::config::AppConfig::default();
+                        // 固定探测结果：本机装没装 ClamAV 不该决定弹窗内容
+                        // （全缺时才有 "Install ClamAV now" 可断言）。
+                        app.core
+                            .virus_db
+                            .force_setup_probe(system_setup::Detection::fixture(
+                                false, false, false,
+                            ));
                         app.core.virus_db.open_install();
                         app
                     });
@@ -844,6 +920,16 @@ mod tests {
 
         // 确认步骤必须同时给出「立即安装」与「取消」两个明确出口。
         harness.get_by_label("Install ClamAV now").rect();
+        // 自检清单必须把四个组件都列出来（不只是扫描器/更新器）：启用快速扫描
+        // 与实时监控时，clamav-daemon / clamonacc 同样是依赖。
+        for label in [
+            "Scan engine",
+            "Virus definition updater",
+            "Background scanner",
+            "Real-time protection",
+        ] {
+            harness.get_by_label(label).rect();
+        }
         harness.get_by_label("Cancel").click();
         harness.run();
 

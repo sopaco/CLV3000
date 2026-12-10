@@ -96,6 +96,21 @@ pub fn clamav_database_dir() -> PathBuf {
 /// 当所有候选都不含签名文件时，才退回第一个存在的目录（便于 `freshclam` 联网拉取后写入）。
 /// 都不存在时返回 `None`，此时 `engine` 不传 `--database=`，交给 clamscan 用其自身默认目录。
 pub fn resolved_clamav_database_dir() -> Option<PathBuf> {
+    let candidates = database_candidates();
+    // 优先：含签名文件的目录（开发机的空占位目录不会抢先）
+    for c in &candidates {
+        if has_signature_files(c) {
+            return Some(c.clone());
+        }
+    }
+    // 回退：都没有签名文件时，返回第一个存在的目录（供 freshclam 写入）
+    candidates.into_iter().find(|p| p.is_dir())
+}
+
+/// 病毒库目录的候选顺序（取决于实际选中的引擎，与 [`clamscan_path`] 一致）。
+/// [`resolved_clamav_database_dir`] 与 [`resolve_database`] 共用，避免两处各写
+/// 一份顺序、以后改一处漏一处。
+fn database_candidates() -> Vec<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if crate::system_setup::is_apt_managed(&clamscan_path()) {
         candidates.push(PathBuf::from("/var/lib/clamav"));
@@ -110,15 +125,127 @@ pub fn resolved_clamav_database_dir() -> Option<PathBuf> {
     if let Some(home) = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()) {
         candidates.push(home.join(".clamav"));
     }
-    // 优先：含签名文件的目录（开发机的空占位目录不会抢先）
-    for c in &candidates {
-        if has_signature_files(c) {
-            return Some(c.clone());
+    candidates
+}
+
+/// 某个病毒库档位在本机实际能加载的库文件集合。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DatabaseSelection {
+    /// 选中的库目录（所有候选目录都不存在时为 `None`）。
+    pub dir: Option<PathBuf>,
+    /// 该档位要加载的库文件（按 [`DatabaseProfile::db_stems`] 的顺序）。
+    /// 除官方 `.cvd/.cld` 外，还包含目录里用户自己放的其它签名文件
+    /// （`.hdb/.ndb/.ldb` 等）——`--database=<单个文件>` 只加载点名的那一个，
+    /// 漏掉它们会让「装了自定义签名」的用户静默失去那部分检测能力。
+    pub files: Vec<PathBuf>,
+    /// 该档位需要、但目录里没有的官方库基名（界面据此提示先更新病毒库）。
+    pub missing: Vec<&'static str>,
+}
+
+impl DatabaseSelection {
+    pub fn available(&self) -> bool {
+        !self.files.is_empty()
+    }
+}
+
+/// 按档位解析「这次扫描要加载哪些库文件」。
+///
+/// 选目录的规则与 [`resolved_clamav_database_dir`] 不同：这里优先选**该档位
+/// 需要的官方库文件命中最多**的目录（同分取候选顺序靠前者）。原因是 `Full`
+/// 档在只有 daily 的目录里会静默退化成 daily——界面写着「完整库」、实际却没
+/// 加载 main，正是这个项目一直在消灭的"假承诺"。
+pub fn resolve_database(profile: crate::config::DatabaseProfile) -> DatabaseSelection {
+    resolve_database_in(profile, &database_candidates())
+}
+
+/// [`resolve_database`] 的可测试内核：候选目录由参数给出。
+fn resolve_database_in(
+    profile: crate::config::DatabaseProfile,
+    candidates: &[PathBuf],
+) -> DatabaseSelection {
+    let stems = profile.db_stems();
+    let mut best: Option<DatabaseSelection> = None;
+    for dir in candidates {
+        if !dir.is_dir() {
+            continue;
+        }
+        let (files, missing) = match_profile_db_files(dir, stems);
+        let score = stems.len() - missing.len();
+        let better = match &best {
+            None => true,
+            // `missing` 里只记官方库，所以命中数 = 总数 − 缺失数。
+            Some(prev) => score > stems.len() - prev.missing.len(),
+        };
+        if better {
+            best = Some(DatabaseSelection {
+                dir: Some(dir.clone()),
+                files,
+                missing,
+            });
+        }
+        // 已经全部命中：后面的候选不可能更好，省掉剩余目录的 IO。
+        if score == stems.len() {
+            break;
         }
     }
-    // 回退：都没有签名文件时，返回第一个存在的目录（供 freshclam 写入）
-    candidates.into_iter().find(|p| p.is_dir())
+    best.unwrap_or(DatabaseSelection {
+        dir: None,
+        files: Vec::new(),
+        missing: stems.to_vec(),
+    })
 }
+
+/// 官方库按基名 + `.cld`/`.cvd` 精确取一个（增量更新后是 `.cld`，两者都在时
+/// 用 `.cld`——ClamAV 自己也优先用更新过的增量库）。其余签名文件原样收进来。
+fn match_profile_db_files(
+    dir: &std::path::Path,
+    stems: &[&'static str],
+) -> (Vec<PathBuf>, Vec<&'static str>) {
+    let mut files = Vec::new();
+    let mut missing = Vec::new();
+    for &stem in stems {
+        let cld = dir.join(format!("{stem}.cld"));
+        let cvd = dir.join(format!("{stem}.cvd"));
+        if cld.is_file() {
+            files.push(cld);
+        } else if cvd.is_file() {
+            files.push(cvd);
+        } else {
+            missing.push(stem);
+        }
+    }
+
+    // 用户自己放的签名文件（unofficial/local）：除了官方 cvd/cld，`--database=DIR`
+    // 原本会把它们全部加载，改成逐文件传参后必须显式带上，否则自定义签名会
+    // 静默失效。
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        let mut extra: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| {
+                            let e = e.to_ascii_lowercase();
+                            SUPPORTED_DB_EXTS.contains(&e.as_str())
+                                && !matches!(e.as_str(), "cvd" | "cld")
+                        })
+                        .unwrap_or(false)
+            })
+            .collect();
+        extra.sort();
+        files.extend(extra);
+    }
+    (files, missing)
+}
+
+/// `--database=DIR` 会加载的签名文件扩展名（不含官方 `.cvd/.cld`，它们按档位
+/// 单独挑）。漏掉任何一种都意味着用户装的自定义签名被静默忽略。
+const SUPPORTED_DB_EXTS: &[&str] = &[
+    "cud", "hdb", "hsb", "mdb", "msb", "ndb", "ndu", "ldb", "ldu", "sdb", "cdb", "idb", "pdb",
+    "wdb", "crb", "fp", "sfp", "cbc",
+];
 
 /// 目录里是否含任意病毒库签名文件（.cvd/.cld/.cud）。
 fn has_signature_files(dir: &std::path::Path) -> bool {
@@ -185,6 +312,216 @@ pub fn config_file_path() -> PathBuf {
     app_data_dir().join("config.toml")
 }
 
+// ───────────────────────── ClamAV 守护进程（clamd） ─────────────────────────
+
+/// `clamd`（守护进程本体）。Ubuntu/Debian 把它放在 `clamav-daemon` 包里，
+/// 路径是 `/usr/sbin/clamd`（不是 `/usr/bin`）。
+pub fn clamd_path() -> PathBuf {
+    let sbin = PathBuf::from("/usr/sbin/clamd");
+    if sbin.is_file() {
+        return sbin;
+    }
+    let bin = PathBuf::from("/usr/bin/clamd");
+    if bin.is_file() {
+        return bin;
+    }
+    let manual = PathBuf::from("/usr/local/clamav/sbin/clamd");
+    if manual.is_file() {
+        return manual;
+    }
+    PathBuf::from("clamd")
+}
+
+/// `clamdscan`：通过本地 socket 让 clamd 扫描的客户端。
+pub fn clamdscan_path() -> PathBuf {
+    let apt = PathBuf::from("/usr/bin/clamdscan");
+    if apt.is_file() {
+        return apt;
+    }
+    let bundled = clamav_dir().join("clamdscan");
+    if bundled.is_file() {
+        return bundled;
+    }
+    let manual = PathBuf::from("/usr/local/clamav/bin/clamdscan");
+    if manual.is_file() {
+        return manual;
+    }
+    PathBuf::from("clamdscan")
+}
+
+/// `clamonacc`：fanotify 实时监控前端（必须 root 运行）。Ubuntu 放在
+/// `/usr/bin/clamonacc`。
+pub fn clamonacc_path() -> PathBuf {
+    let apt = PathBuf::from("/usr/bin/clamonacc");
+    if apt.is_file() {
+        return apt;
+    }
+    let sbin = PathBuf::from("/usr/sbin/clamonacc");
+    if sbin.is_file() {
+        return sbin;
+    }
+    let manual = PathBuf::from("/usr/local/clamav/bin/clamonacc");
+    if manual.is_file() {
+        return manual;
+    }
+    PathBuf::from("clamonacc")
+}
+
+/// 应用自己拉起的用户级 clamd 的 socket / 配置 / pid / 日志。
+///
+/// 为什么不直接用系统的 `clamav-daemon`：那个服务需要 root 安装与启动；而
+/// clamdscan 只要求"某个 clamd 在这个 socket 上监听"。用**当前用户**拉起一个
+/// clamd（库目录只读、无需特权）就能拿到扫描加速，装没装 `clamav-daemon`
+/// 都不影响；实时监控才会另外走系统 daemon。
+///
+/// socket 优先放 `$XDG_RUNTIME_DIR`（`/run/user/<uid>/CLV3000/`）：Unix socket
+/// 路径有 ~108 字节上限，`~/.config/CLV3000/` 在长用户名/深家目录下可能超限。
+pub fn app_clamd_socket() -> PathBuf {
+    app_runtime_dir().join("clamd.sock")
+}
+
+/// 应用运行时目录：`$XDG_RUNTIME_DIR/CLV3000`，没有时退回配置目录。
+pub fn app_runtime_dir() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .map(|p| p.join("CLV3000"))
+        .unwrap_or_else(app_data_dir)
+}
+
+pub fn app_clamd_conf() -> PathBuf {
+    app_data_dir().join("clamd.conf")
+}
+
+/// 用户级 clamd 的「按档位挑选的病毒库目录」（软链农场，见
+/// `scan::clamd::prepare_db_dir`）。clamd.conf 只接受一个 `DatabaseDirectory`，
+/// 想只加载 daily 就必须给它一个只含 daily 的目录。
+pub fn app_clamd_db_dir() -> PathBuf {
+    app_data_dir().join("clamd-db")
+}
+
+pub fn app_clamd_pid() -> PathBuf {
+    app_data_dir().join("clamd.pid")
+}
+
+pub fn app_clamd_log() -> PathBuf {
+    app_data_dir().join("clamd.log")
+}
+
+/// 实时监控用到的状态文件（由 root 的 clamonacc 写日志、我们读）。
+pub fn realtime_log() -> PathBuf {
+    app_data_dir().join("clamonacc.log")
+}
+
+pub fn realtime_pid() -> PathBuf {
+    app_data_dir().join("clamonacc.pid")
+}
+
+pub fn realtime_include_list() -> PathBuf {
+    app_data_dir().join("clamonacc-include.txt")
+}
+
+pub fn realtime_exclude_list() -> PathBuf {
+    app_data_dir().join("clamonacc-exclude.txt")
+}
+
+/// clamonacc 读的配置（socket + OnAccess* 选项）。注意：它是**用户可写**的，
+/// 而 clamonacc 以 root 运行。我们只写死必要的键、不写 `VirusEvent`，并且
+/// 只用它来选择 socket / 排除规则；真正的监听目录与排除列表通过
+/// `--watch-list` / `--exclude-list` 传入。
+///
+/// 这是**没有 systemd 时的回退路径**：systemd 服务读的是
+/// [`realtime_system_conf`]（root 拥有，防止用户/恶意进程改配置后获得 root）。
+pub fn realtime_conf() -> PathBuf {
+    app_data_dir().join("clamonacc.conf")
+}
+
+/// systemd 服务使用的配置目录。放在 `/etc` 而不是用户家目录，是因为服务以
+/// root 运行：配置文件必须 root 拥有，否则任何用户进程都能改 `VirusEvent`
+/// 之类的键，等下一次开机由 systemd 以 root 执行。
+pub fn realtime_system_conf() -> PathBuf {
+    PathBuf::from("/etc/clv3000/clamonacc.conf")
+}
+
+/// systemd 服务读取的监听目录清单（root 拥有、世界可读）。
+pub fn realtime_system_watch_list() -> PathBuf {
+    PathBuf::from("/etc/clv3000/watch.txt")
+}
+
+/// systemd 服务读取的排除目录清单（root 拥有、世界可读）。
+pub fn realtime_system_exclude_list() -> PathBuf {
+    PathBuf::from("/etc/clv3000/exclude.txt")
+}
+
+/// systemd 服务写日志的位置。不能放用户家目录：root 写用户可替换的路径会
+/// 被 symlink 攻击利用（例如把日志换成 `/etc/shadow`）。
+pub fn realtime_system_log() -> PathBuf {
+    PathBuf::from("/var/log/clv3000/clamonacc.log")
+}
+
+/// 托管 clamonacc 的 systemd unit。
+pub fn realtime_service_unit() -> PathBuf {
+    PathBuf::from("/etc/systemd/system/clv3000-clamonacc.service")
+}
+
+/// 系统 clamd 的 socket：先看发行版惯例位置，再解析 `/etc/clamav/clamd.conf`
+/// 里的 `LocalSocket`（有些发行版会改到 `/run/clamd.<user>/`）。
+pub fn system_clamd_socket() -> Option<PathBuf> {
+    for p in [
+        "/run/clamav/clamd.ctl",
+        "/var/run/clamav/clamd.ctl",
+        "/run/clamd.scan/clamd.sock",
+        "/tmp/clamd.socket",
+    ] {
+        let path = PathBuf::from(p);
+        if path.exists() {
+            return Some(path);
+        }
+    }
+    for conf in ["/etc/clamav/clamd.conf", "/etc/clamd.conf"] {
+        if let Some(sock) = local_socket_from_conf(std::path::Path::new(conf))
+            && sock.exists()
+        {
+            return Some(sock);
+        }
+    }
+    None
+}
+
+/// 从 clamd.conf 里解析 `LocalSocket`（跳过注释行）。
+fn local_socket_from_conf(path: &std::path::Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(path).ok()?;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('#') {
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("LocalSocket") else {
+            continue;
+        };
+        let value = rest.trim().trim_start_matches('=').trim();
+        if !value.is_empty() {
+            return Some(PathBuf::from(value));
+        }
+    }
+    None
+}
+
+pub fn clamdscan_available() -> bool {
+    let p = clamdscan_path();
+    (p.is_absolute() && p.is_file()) || command_exists("clamdscan")
+}
+
+pub fn clamd_available() -> bool {
+    let p = clamd_path();
+    (p.is_absolute() && p.is_file()) || command_exists("clamd")
+}
+
+pub fn clamonacc_available() -> bool {
+    let p = clamonacc_path();
+    (p.is_absolute() && p.is_file()) || command_exists("clamonacc")
+}
+
 /// 隔离区目录：`<配置目录>/quarantine/`。威胁文件被「隔离」时移进这里（见
 /// `quarantine.rs`），不是删除——保留原文件内容，方便用户还原误报。
 pub fn quarantine_dir() -> PathBuf {
@@ -206,4 +543,106 @@ pub fn open_in_file_explorer(dir: &Path) -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|e| format!("Failed to open folder: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::DatabaseProfile;
+
+    fn tmp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("clv3000_paths_test_{name}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 只装了 daily 的目录里选「完整库」必须报缺 main，而不是假装已经完整。
+    #[test]
+    fn resolve_reports_missing_main_for_full_profile() {
+        let dir = tmp("missing_main");
+        std::fs::write(dir.join("daily.cvd"), b"d").unwrap();
+
+        let sel = resolve_database_in(DatabaseProfile::Full, std::slice::from_ref(&dir));
+        assert_eq!(sel.dir.as_deref(), Some(dir.as_path()));
+        assert_eq!(sel.files, vec![dir.join("daily.cvd")]);
+        assert_eq!(sel.missing, vec!["main"]);
+        assert!(sel.available());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 候选顺序靠前的目录只有 daily、靠后的目录有 main+daily：选「完整库」时
+    /// 必须跳过靠前的残缺目录。否则用户选了完整库，实际只加载了 daily。
+    #[test]
+    fn resolve_prefers_dir_with_more_profile_files() {
+        let daily_only = tmp("daily_only");
+        let full = tmp("full");
+        std::fs::write(daily_only.join("daily.cvd"), b"d").unwrap();
+        std::fs::write(full.join("daily.cvd"), b"d").unwrap();
+        std::fs::write(full.join("main.cvd"), b"m").unwrap();
+
+        let sel = resolve_database_in(DatabaseProfile::Full, &[daily_only.clone(), full.clone()]);
+        assert_eq!(sel.dir.as_deref(), Some(full.as_path()));
+        assert_eq!(
+            sel.files,
+            vec![full.join("main.cvd"), full.join("daily.cvd")],
+            "文件顺序跟随档位定义（main 在 daily 前）"
+        );
+        assert!(sel.missing.is_empty());
+
+        let _ = std::fs::remove_dir_all(&daily_only);
+        let _ = std::fs::remove_dir_all(&full);
+    }
+
+    /// 增量更新后官方库是 `.cld` 而不是 `.cvd`：必须优先用 `.cld`，否则
+    /// freshclam 更新完反而"找不到库"。
+    #[test]
+    fn resolve_prefers_incremental_cld() {
+        let dir = tmp("cld");
+        std::fs::write(dir.join("daily.cvd"), b"old").unwrap();
+        std::fs::write(dir.join("daily.cld"), b"new").unwrap();
+
+        let sel = resolve_database_in(DatabaseProfile::Daily, std::slice::from_ref(&dir));
+        assert_eq!(sel.files, vec![dir.join("daily.cld")]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 用户自己放的签名文件（.hdb/.ndb…）必须一起加载：`--database=<单个文件>`
+    /// 不会顺带读目录里的其它文件，漏掉它们等于静默关掉自定义签名。
+    #[test]
+    fn resolve_keeps_user_signature_files() {
+        let dir = tmp("user_sigs");
+        std::fs::write(dir.join("daily.cvd"), b"d").unwrap();
+        std::fs::write(dir.join("local.hdb"), b"h").unwrap();
+        std::fs::write(dir.join("local.ndb"), b"n").unwrap();
+        // 非签名文件（如 detached .sign、freshclam.dat）不能混进去当库加载。
+        std::fs::write(dir.join("daily-1.cvd.sign"), b"s").unwrap();
+        std::fs::write(dir.join("freshclam.dat"), b"f").unwrap();
+
+        let sel = resolve_database_in(DatabaseProfile::Daily, std::slice::from_ref(&dir));
+        assert_eq!(
+            sel.files,
+            vec![
+                dir.join("daily.cvd"),
+                dir.join("local.hdb"),
+                dir.join("local.ndb"),
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 没有任何候选目录时：目录为 None、所有官方库都算缺失，且没有可加载文件。
+    #[test]
+    fn resolve_without_any_dir_is_empty() {
+        let missing = std::env::temp_dir().join("clv3000_paths_test_absent_dir");
+        let _ = std::fs::remove_dir_all(&missing);
+
+        let sel = resolve_database_in(DatabaseProfile::Bytecode, &[missing]);
+        assert!(sel.dir.is_none());
+        assert!(!sel.available());
+        assert_eq!(sel.missing, vec!["bytecode", "daily"]);
+    }
 }

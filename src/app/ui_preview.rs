@@ -95,6 +95,11 @@ fn render_ui_preview() {
     // 子进程——AGENTS.md 禁止 harness 起子进程，预置跳过（见 dashboard_page）。
     with_app(&mut harness, |app| {
         reset_config(app);
+        // 组件探测固定成"扫描器/更新器已装、clamav-daemon 未装"：预览图不随
+        // 本机实际装了哪些 ClamAV 包变化（依赖条/自检清单才有稳定回归基线）。
+        app.core
+            .virus_db
+            .force_setup_probe(crate::system_setup::Detection::fixture(true, true, false));
         // 预置**生产形态**的版本串：`clamscan -V` 解析出来是
         // `28167 (Sat Oct 28 09:32:57 2026)`（clamav_info::parse_database_from_clamscan_v），
         // 不是 clamscan 的原始输出行——之前预置原始行，预览里量到的截断效果
@@ -119,11 +124,13 @@ fn render_ui_preview() {
             time: past_timestamp(9, 12),
             threats_found: 0,
             scanned_count: 342,
+            ..Default::default()
         });
         app.core.config.last_full_scan = Some(ScanRecord {
             time: past_timestamp(8, 30),
             threats_found: 0,
             scanned_count: 128_450,
+            ..Default::default()
         });
     });
     settle(&mut harness);
@@ -137,11 +144,57 @@ fn render_ui_preview() {
             time: past_timestamp(9, 12),
             threats_found: 3,
             scanned_count: 128_450,
+            ..Default::default()
         });
     });
     settle(&mut harness);
     let img = save(&mut harness, "02-dashboard-at-risk");
     analysis::ascii_preview("02-dashboard-at-risk", &img);
+
+    // 2b. 扫描历史（含威胁/未完整扫描两种条目）
+    with_app(&mut harness, |app| {
+        app.core.page = Page::History;
+        reset_config(app);
+        app.core.config.scan_history = vec![
+            ScanRecord {
+                time: past_timestamp(9, 12),
+                threats_found: 0,
+                scanned_count: 342,
+                elapsed_secs: 47.3,
+                skipped_count: 4,
+                ..Default::default()
+            },
+            ScanRecord {
+                time: past_timestamp(8, 30),
+                threats_found: 2,
+                scanned_count: 128_450,
+                elapsed_secs: 623.0,
+                threats: vec![
+                    crate::config::ThreatSnapshot {
+                        path: r"/home/saw/Downloads/keygen".to_string(),
+                        virus_name: "Win.Trojan.Xpack-5".to_string(),
+                    },
+                    crate::config::ThreatSnapshot {
+                        path: r"/home/saw/.local/bin/miner".to_string(),
+                        virus_name: "Linux.Coinminer-3".to_string(),
+                    },
+                ],
+                ..Default::default()
+            },
+            ScanRecord {
+                time: past_timestamp(7, 0),
+                threats_found: 0,
+                scanned_count: 98_100,
+                incomplete_count: 18,
+                elapsed_secs: 512.0,
+                ..Default::default()
+            },
+        ];
+        app.core.history_expanded = Some(1);
+    });
+    settle(&mut harness);
+    let img = save(&mut harness, "02b-scan-history");
+    analysis::ascii_preview("02b-scan-history", &img);
 
     // 3. 闪电扫描 · 空闲（简报卡预置上次记录，让卡片有内容可看）
     with_app(&mut harness, |app| {
@@ -151,6 +204,7 @@ fn render_ui_preview() {
             time: past_timestamp(9, 12),
             threats_found: 0,
             scanned_count: 342,
+            ..Default::default()
         });
     });
     settle(&mut harness);
@@ -207,6 +261,17 @@ fn render_ui_preview() {
     analysis::ascii_preview("07-quick-threats-modal", &img);
     analysis::probe_modal_center(&img);
 
+    // 7b. 闪电扫描 · 完成（有大文件因大小上限被跳过 → 绿色结论 + 灰色说明）
+    with_app(&mut harness, |app| {
+        app.core.quick.threats_modal_open = false;
+        app.core.quick.threats.clear();
+        app.core.quick.incomplete_count = 0;
+        app.core.quick.skipped_count = 5;
+    });
+    settle(&mut harness);
+    let img = save(&mut harness, "07b-quick-done-skipped");
+    analysis::ascii_preview("07b-quick-done-skipped", &img);
+
     // 8. 全盘扫描 · 空闲（同样预置上次记录，展示简报卡的有数据形态）
     with_app(&mut harness, |app| {
         app.core.quick = ScanPageState::new(ScanKind::Quick);
@@ -215,6 +280,7 @@ fn render_ui_preview() {
             time: past_timestamp(8, 30),
             threats_found: 2,
             scanned_count: 128_450,
+            ..Default::default()
         });
     });
     settle(&mut harness);
@@ -276,6 +342,7 @@ fn render_ui_preview() {
         app.core.config.ignored = vec![IgnoredEntry {
             path: r"/home/saw/Tools/eicar.com".to_string(),
             virus_name: "Eicar-Test-Signature".to_string(),
+            ignored_at: Some(crate::localtime::Timestamp::now()),
         }];
     });
     settle(&mut harness);
@@ -293,10 +360,35 @@ fn render_ui_preview() {
             minute: 30,
             scan_full: false,
         });
+        // 扫描范围改成列表后至少要有几行，才能看出「路径 + 行尾 −」的样子。
+        app.core.config.scan_options.extra_roots =
+            vec!["/mnt/data".to_string(), "/srv/backups".to_string()];
+        app.core.config.scan_options.exclude_paths =
+            vec!["/var/lib/docker".to_string(), "~/.cache".to_string()];
     });
     settle(&mut harness);
     let img = save(&mut harness, "12-settings-general");
     analysis::ascii_preview("12-settings-general", &img);
+
+    // 12b. 设置页 · Real-time（实时监控开关 + 状态 + 监听/排除列表）
+    with_app(&mut harness, |app| {
+        app.core.settings.tab = SettingsTab::Realtime;
+        app.core.config.realtime.watch_paths = vec![
+            "~/Downloads".to_string(),
+            "~/Desktop".to_string(),
+            "~/Documents".to_string(),
+            "/mnt/data".to_string(),
+        ];
+        app.core.config.realtime.exclude_paths = vec![
+            "/proc".to_string(),
+            "/sys".to_string(),
+            "/var/lib/docker".to_string(),
+            "~/.cache".to_string(),
+        ];
+    });
+    settle(&mut harness);
+    let img = save(&mut harness, "12b-settings-realtime");
+    analysis::ascii_preview("12b-settings-realtime", &img);
 
     // 13. Toast 浮层（右下角）
     with_app(&mut harness, |app| {
@@ -306,6 +398,7 @@ fn render_ui_preview() {
             time: past_timestamp(9, 12),
             threats_found: 0,
             scanned_count: 342,
+            ..Default::default()
         });
         app.toasts.push(crate::widgets::Toast::new(
             "Finish the current scan before starting another",

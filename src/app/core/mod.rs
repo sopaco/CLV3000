@@ -7,11 +7,11 @@ mod virus_db;
 
 pub(crate) use auto_scan::{AutoScanKind, AutoScanState};
 pub(crate) use scan_state::{ScanPageState, ScanPhase};
-pub(crate) use settings_state::{SettingsState, SettingsTab};
-pub(crate) use virus_db::{InstallPhase, UpdateOutcome, VirusDbState};
+pub(crate) use settings_state::{PathListTarget, PendingPick, SettingsState, SettingsTab};
+pub(crate) use virus_db::{InstallEvent, InstallPhase, UpdateOutcome, VirusDbState};
 
 use super::Page;
-use crate::config::{AppConfig, ScanRecord};
+use crate::config::{AppConfig, MAX_RECORDED_THREATS, ScanRecord, ThreatSnapshot};
 use crate::localtime::Timestamp;
 use crate::scan::ScanKind;
 use eframe::egui;
@@ -25,18 +25,55 @@ pub(crate) struct AppCore {
     pub(crate) settings: SettingsState,
     /// 自动扫描调度（开机 / 定时）。
     pub(crate) auto_scan: AutoScanState,
+    /// 实时监控（clamonacc）管理器：按配置启停、收集检出。
+    pub(crate) realtime: crate::realtime::RealtimeManager,
+    /// 历史页面当前展开的记录索引。
+    pub(crate) history_expanded: Option<usize>,
+}
+
+/// 扫描结束的一句话摘要（用于自动扫描的桌面通知/Toast）。把"打不开"（真实
+/// 缺口）和"超过大小上限被跳过"（策略性跳过）分开表述，避免把后者说成失败。
+fn scan_result_message(label: &str, threats: usize, incomplete: usize, skipped: usize) -> String {
+    let mut msg = format!("{label} finished: {threats} threat(s)");
+    if incomplete > 0 {
+        msg.push_str(&format!(", {incomplete} file(s) could not be scanned"));
+    }
+    if skipped > 0 {
+        msg.push_str(&format!(", {skipped} large file(s) skipped"));
+    }
+    msg
+}
+
+/// 桌面通知里只显示路径尾部：系统通知的正文宽度有限，一条 `/home/...` 的
+/// 完整路径会把病毒名挤出可视区。
+fn shorten_path(path: &str) -> String {
+    const MAX: usize = 60;
+    if path.chars().count() <= MAX {
+        return path.to_string();
+    }
+    let tail: String = {
+        let rev: Vec<char> = path.chars().rev().take(MAX - 1).collect();
+        rev.into_iter().rev().collect()
+    };
+    format!("…{tail}")
 }
 
 impl AppCore {
     pub(crate) fn new() -> Self {
+        // 陈旧的忽略项（30 天）在启动时清一次，避免"永久放行"绕过。放在这里
+        // 而不是每帧的 `poll_background`：忽略表可能上百条，没必要每秒扫 60 遍。
+        let mut config = AppConfig::load();
+        config.prune_expired_ignores();
         Self {
             page: Page::Dashboard,
-            config: AppConfig::load(),
+            config,
             quick: ScanPageState::new(ScanKind::Quick),
             full: ScanPageState::new(ScanKind::Full),
             virus_db: VirusDbState::new(),
             settings: SettingsState::new(),
             auto_scan: AutoScanState::new(),
+            realtime: crate::realtime::RealtimeManager::new(),
+            history_expanded: None,
         }
     }
 
@@ -46,6 +83,10 @@ impl AppCore {
 
     pub(crate) fn poll_background(&mut self, ctx: &egui::Context) -> Vec<String> {
         let mut toasts = Vec::new();
+        // 初始化自检：每次运行只做一次——探测当前配置依赖的 ClamAV 组件，
+        // 缺失且用户没关过引导时自动打开安装弹窗。放在逻辑帧而不是构造时，
+        // UI 预览/单元测试只渲染页面时不会被动弹窗。
+        self.virus_db.startup_self_check(&self.config);
         // 自动更新：启动后检查一次（本次运行只做一次，见 VirusDbState）。
         // 关闭开关后完全由用户手动点「Update Database」触发。
         if self.config.auto_update_definitions && self.virus_db.maybe_auto_update(ctx.clone()) {
@@ -53,29 +94,97 @@ impl AppCore {
         }
         if let Some((scanned, elapsed, cancelled)) = self.quick.poll(&self.config) {
             if !cancelled {
-                self.config.last_quick_scan = Some(ScanRecord {
-                    time: Timestamp::now(),
-                    threats_found: self.quick.threats.len(),
-                    scanned_count: scanned,
-                });
+                let record = self.make_scan_record(
+                    ScanKind::Quick,
+                    scanned,
+                    elapsed,
+                    &self.quick.threats,
+                    self.quick.incomplete_count,
+                );
+                // 复验/重试也跑在 quick 状态上，但不能覆盖"上次闪电扫描"摘要——
+                // 那会拿一次 5 个文件的复扫结果替换掉真正的全量结论。
+                if matches!(
+                    self.quick.trigger,
+                    crate::scan::ScanTrigger::Manual
+                        | crate::scan::ScanTrigger::Boot
+                        | crate::scan::ScanTrigger::Scheduled
+                ) {
+                    self.config.last_quick_scan = Some(record.clone());
+                }
+                self.config.record_scan(record);
                 self.config.save();
+                // 自动扫描在后台跑完时发桌面通知（手动扫描也有结果，但不打扰）。
+                if self.quick.trigger != crate::scan::ScanTrigger::Manual {
+                    let msg = scan_result_message(
+                        "Quick scan",
+                        self.quick.threats.len(),
+                        self.quick.incomplete_count,
+                        self.quick.skipped_count,
+                    );
+                    crate::notify::send(
+                        "CLV3000 scan finished",
+                        &msg,
+                        !self.quick.threats.is_empty(),
+                    );
+                    toasts.push(msg);
+                }
             }
-            let _ = elapsed;
         }
         if let Some((scanned, elapsed, cancelled)) = self.full.poll(&self.config) {
             if !cancelled {
-                self.config.last_full_scan = Some(ScanRecord {
-                    time: Timestamp::now(),
-                    threats_found: self.full.threats.len(),
-                    scanned_count: scanned,
-                });
+                let record = self.make_scan_record(
+                    ScanKind::Full,
+                    scanned,
+                    elapsed,
+                    &self.full.threats,
+                    self.full.incomplete_count,
+                );
+                // 验证/自定义扫描不覆盖"上次全盘扫描"摘要——那张信息卡+仪表盘
+                // 状态环展示的是全盘基线，不该被一次单文件扫描替换掉。
+                if matches!(
+                    self.full.trigger,
+                    crate::scan::ScanTrigger::Manual
+                        | crate::scan::ScanTrigger::Boot
+                        | crate::scan::ScanTrigger::Scheduled
+                ) {
+                    self.config.last_full_scan = Some(record.clone());
+                }
+                self.config.record_scan(record);
                 self.config.save();
+                if self.full.trigger != crate::scan::ScanTrigger::Manual {
+                    let msg = scan_result_message(
+                        "Full scan",
+                        self.full.threats.len(),
+                        self.full.incomplete_count,
+                        self.full.skipped_count,
+                    );
+                    crate::notify::send(
+                        "CLV3000 scan finished",
+                        &msg,
+                        !self.full.threats.is_empty(),
+                    );
+                    toasts.push(msg);
+                }
             }
-            let _ = elapsed;
         }
         // apt 安装引导：后台线程把 apt 输出逐行发回来，每帧排空。
-        if let Some(msg) = self.virus_db.poll_install(ctx) {
-            toasts.push(msg);
+        if let Some(event) = self.virus_db.poll_install(ctx) {
+            match event {
+                InstallEvent::Succeeded => {
+                    // 安装成功后重置"用户已忽略"：以后组件再缺失（例如卸载了
+                    // clamav-daemon）还能重新提醒。
+                    if self.config.setup.auto_install_dismissed {
+                        self.config.setup.auto_install_dismissed = false;
+                        self.config.save();
+                    }
+                    // 刚装上的 clamav-daemon 可能让实时监控从"未安装"变成可用。
+                    self.realtime.recheck_environment();
+                    toasts.push("ClamAV installed successfully".to_string());
+                }
+                InstallEvent::Failed(e) => {
+                    toasts.push(format!("Installation failed: {e}"));
+                }
+            }
         }
         if let Some(result) = self.virus_db.poll() {
             match result {
@@ -99,7 +208,100 @@ impl AppCore {
         if let Some(kind) = self.auto_scan.poll(&self.config) {
             self.start_auto_scan(kind, &mut toasts);
         }
+        // 实时监控：配置变化时启停；把检出转成桌面通知 + Toast。
+        self.realtime.sync(&self.config.realtime);
+        for hit in self.realtime.poll() {
+            let msg = format!(
+                "Real-time alert: {} — {}",
+                hit.virus,
+                shorten_path(&hit.path)
+            );
+            crate::notify::send("CLV3000 blocked a threat", &msg, true);
+            toasts.push(msg);
+        }
+        // 授权被拒绝（用户取消 polkit 密码框）：把 authorized 退回 false，
+        // 否则下次开应用又会静默弹一次密码框。其它失败（clamd 还没起来、
+        // 服务正在退避重试）保留授权，下次启动/重试后自动恢复。
+        if let crate::realtime::Status::Failed(msg) = self.realtime.status()
+            && self.config.realtime.authorized
+            && crate::realtime::failure_clears_authorization(msg)
+        {
+            self.config.realtime.authorized = false;
+            self.config.save();
+        }
+        // 威胁弹窗里排进来的复验 / 「Retry unscannable」：合并成一批交给同一个
+        // clamscan 进程（每个文件单独起一次引擎 = 每次重载病毒库，几十个文件
+        // 就会空等几分钟）。用**发起方所在的页面状态**跑，用户才能看到进度，
+        // 而不是点了按钮后什么都没发生。应用内自定义目标仍然单独走目标扫描。
+        if !self.full.is_running() && !self.quick.is_running() {
+            let quick_batch: Vec<std::path::PathBuf> = self
+                .quick
+                .verification_queue
+                .drain(..)
+                .chain(self.quick.retry_queue.drain(..))
+                .collect();
+            let full_batch: Vec<std::path::PathBuf> = self
+                .full
+                .verification_queue
+                .drain(..)
+                .chain(self.full.retry_queue.drain(..))
+                .collect();
+            let config = self.config.clone();
+            if !quick_batch.is_empty() {
+                self.quick
+                    .start_paths(quick_batch, &config, crate::scan::ScanTrigger::Verify);
+            } else if !full_batch.is_empty() {
+                self.full
+                    .start_paths(full_batch, &config, crate::scan::ScanTrigger::Verify);
+            } else if let Some(path) = self
+                .full
+                .custom_scan_request
+                .take()
+                .or_else(|| self.quick.custom_scan_request.take())
+            {
+                self.page = Page::FullScan;
+                self.full.start_custom(path, &config);
+            }
+        }
         toasts
+    }
+
+    fn state_for(&self, kind: ScanKind) -> &ScanPageState {
+        if kind == ScanKind::Quick {
+            &self.quick
+        } else {
+            &self.full
+        }
+    }
+
+    fn make_scan_record(
+        &self,
+        kind: ScanKind,
+        scanned: usize,
+        elapsed: std::time::Duration,
+        threats: &[crate::scan::Threat],
+        incomplete_count: usize,
+    ) -> ScanRecord {
+        let state = self.state_for(kind);
+        ScanRecord {
+            time: Timestamp::now(),
+            threats_found: threats.len(),
+            scanned_count: scanned,
+            kind,
+            trigger: state.trigger,
+            elapsed_secs: elapsed.as_secs_f64(),
+            incomplete_count,
+            skipped_count: state.skipped_count,
+            threats: threats
+                .iter()
+                .take(MAX_RECORDED_THREATS)
+                .map(|t| ThreatSnapshot {
+                    path: t.path.display().to_string(),
+                    virus_name: t.virus_name.clone(),
+                })
+                .collect(),
+            target: state.target.as_ref().map(|p| p.display().to_string()),
+        }
     }
 
     /// 发起一次自动扫描。定时计划按用户选的"闪电 / 全盘"走，开机扫描固定
@@ -116,11 +318,14 @@ impl AppCore {
                 .unwrap_or(false),
             _ => false,
         };
-        let removable = self.config.scan_removable_drives;
+        let trigger = match kind {
+            AutoScanKind::Boot => crate::scan::ScanTrigger::Boot,
+            AutoScanKind::Scheduled => crate::scan::ScanTrigger::Scheduled,
+        };
         if full {
-            self.full.start(removable);
+            self.full.start_with_options(&self.config, trigger);
         } else {
-            self.quick.start(removable);
+            self.quick.start_with_options(&self.config, trigger);
         }
         toasts.push(format!("{} started", kind.label()));
     }

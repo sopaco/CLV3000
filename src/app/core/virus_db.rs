@@ -2,7 +2,7 @@
 
 use crate::clamav_info::ClamAvInfo;
 use crate::paths;
-use crate::system_setup::{self, Detection, InstallMsg};
+use crate::system_setup::{self, Detection, InstallMsg, Needs};
 use eframe::egui;
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
@@ -14,6 +14,13 @@ use super::super::freshclam::run_freshclam;
 pub(crate) enum UpdateOutcome {
     Updated,
     AlreadyUpToDate,
+}
+
+/// 安装线程结束后，排空日志时返回给 UI 的结果。
+#[derive(Debug, Clone)]
+pub(crate) enum InstallEvent {
+    Succeeded,
+    Failed(String),
 }
 
 /// apt 安装引导的界面阶段。`Confirm` 是用户刚点「Install with apt」、
@@ -43,12 +50,16 @@ pub(crate) struct VirusDbState {
     /// 本次运行是否已经发起过一次自动检查。自动检查只在启动后做一次
     /// （结果与「上次检查」时间一起展示），不做高频轮询。
     auto_check_done: bool,
+    /// 启动自检是否已经跑过（每次运行只探测/弹一次）。
+    self_check_done: bool,
     /// 系统里 ClamAV / apt / pkexec / 更新服务的存在性探测（惰性缓存）。
     setup_probe: Option<Detection>,
     pub(crate) install_phase: InstallPhase,
     pub(crate) install_log: Vec<String>,
     pub(crate) install_error: Option<String>,
     install_rx: Option<Receiver<InstallMsg>>,
+    /// 本次引导是否由启动自检自动打开（只有这种才在用户关闭时记 "别再弹")。
+    pub(crate) auto_opened: bool,
 }
 
 impl VirusDbState {
@@ -61,11 +72,13 @@ impl VirusDbState {
             db_version: None,
             engine_probe: None,
             auto_check_done: false,
+            self_check_done: false,
             setup_probe: None,
             install_phase: InstallPhase::Idle,
             install_log: Vec::new(),
             install_error: None,
             install_rx: None,
+            auto_opened: false,
         }
     }
 
@@ -77,6 +90,12 @@ impl VirusDbState {
 
     pub(crate) fn invalidate_setup_probe(&mut self) {
         self.setup_probe = None;
+    }
+
+    /// 测试注入：固定探测结果，避免 UI 测试依赖本机是否装了 ClamAV。
+    #[cfg(test)]
+    pub(crate) fn force_setup_probe(&mut self, detection: Detection) {
+        self.setup_probe = Some(detection);
     }
 
     /// 用户在应用外手动安装/卸载 ClamAV 后，重新探测引擎与版本。
@@ -95,6 +114,38 @@ impl VirusDbState {
     pub(crate) fn open_install(&mut self) {
         self.install_phase = InstallPhase::Confirm;
         self.install_error = None;
+        // 手动打开的不算"启动自检"，用户关掉时不该记住"别再弹"。
+        self.auto_opened = false;
+    }
+
+    /// 启动自检：探测当前配置依赖的 ClamAV 组件，缺东西就打开安装引导。
+    ///
+    /// 只在每次运行的第一次逻辑帧执行一次；用户主动关过引导（`auto_install_dismissed`）
+    /// 时不再自动弹出，但首页/病毒库页仍会持续提示。返回是否自动打开了引导。
+    pub(crate) fn startup_self_check(&mut self, config: &crate::config::AppConfig) -> bool {
+        if self.self_check_done {
+            return false;
+        }
+        self.self_check_done = true;
+        if self.is_installing() || self.install_phase != InstallPhase::Idle {
+            return false;
+        }
+        let detection = self.setup().clone();
+        self.apply_self_check(&detection, config)
+    }
+
+    /// 根据一次探测结果决定是否自动打开安装引导（纯状态变更，便于单测）。
+    fn apply_self_check(
+        &mut self,
+        detection: &Detection,
+        config: &crate::config::AppConfig,
+    ) -> bool {
+        if !should_auto_open(detection, config) {
+            return false;
+        }
+        self.open_install();
+        self.auto_opened = true;
+        true
     }
 
     pub(crate) fn close_install(&mut self) {
@@ -105,16 +156,17 @@ impl VirusDbState {
         self.install_log.clear();
         self.install_error = None;
         self.install_rx = None;
+        self.auto_opened = false;
     }
 
     /// 用户确认后，在后台线程执行 apt 安装。失败（例如没有 pkexec）直接进入
     /// `Failed` 阶段，界面上仍能看到可复制的手动命令。
-    pub(crate) fn start_install(&mut self) {
+    pub(crate) fn start_install(&mut self, needs: Needs) {
         if self.is_installing() {
             return;
         }
         let detection = self.setup().clone();
-        let plan = match detection.install_plan() {
+        let plan = match detection.install_plan(needs) {
             Ok(plan) => plan,
             Err(e) => {
                 self.install_phase = InstallPhase::Failed;
@@ -130,11 +182,11 @@ impl VirusDbState {
         std::thread::spawn(move || system_setup::run_install(plan, tx));
     }
 
-    /// 每帧排空安装日志；完成时刷新引擎/版本探测。返回给用户的 Toast 文案。
-    pub(crate) fn poll_install(&mut self, ctx: &egui::Context) -> Option<String> {
+    /// 每帧排空安装日志；完成时刷新引擎/版本探测。返回本次的安装结果。
+    pub(crate) fn poll_install(&mut self, ctx: &egui::Context) -> Option<InstallEvent> {
         let rx = self.install_rx.take()?;
         let mut finished = false;
-        let mut toast = None;
+        let mut outcome = None;
         loop {
             match rx.try_recv() {
                 Ok(InstallMsg::Line(line)) => {
@@ -153,12 +205,12 @@ impl VirusDbState {
                             self.engine_probe = None;
                             self.db_version = None;
                             self.refresh_db_version(ctx.clone());
-                            toast = Some("ClamAV installed successfully".to_string());
+                            outcome = Some(InstallEvent::Succeeded);
                         }
                         Err(e) => {
                             self.install_phase = InstallPhase::Failed;
                             self.install_error = Some(e.clone());
-                            toast = Some(format!("Installation failed: {e}"));
+                            outcome = Some(InstallEvent::Failed(e));
                         }
                     }
                     break;
@@ -167,8 +219,9 @@ impl VirusDbState {
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     finished = true;
                     self.install_phase = InstallPhase::Failed;
-                    self.install_error = Some("Installer stopped unexpectedly".to_string());
-                    toast = Some("Installation failed".to_string());
+                    let msg = "Installer stopped unexpectedly".to_string();
+                    self.install_error = Some(msg.clone());
+                    outcome = Some(InstallEvent::Failed(msg));
                     break;
                 }
             }
@@ -176,7 +229,7 @@ impl VirusDbState {
         if !finished {
             self.install_rx = Some(rx);
         }
-        toast
+        outcome
     }
 
     pub(crate) fn engine_probe(&mut self) -> &EngineProbe {
@@ -292,5 +345,82 @@ impl VirusDbState {
         }
 
         update_result
+    }
+}
+
+/// 启动时是否应该自动打开安装引导。
+///
+/// 两个条件同时成立才弹：配置依赖的组件确实缺失，且用户没有明确要求
+/// "别再自动弹"。首页/病毒库页的常驻提示不受这个标记影响。
+fn should_auto_open(detection: &Detection, config: &crate::config::AppConfig) -> bool {
+    !config.setup.auto_install_dismissed && !detection.requirements_met(Needs::from_config(config))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::system_setup::{DAEMON_PACKAGE, Detection};
+
+    fn detection(engine: bool, updater: bool, daemon: bool) -> Detection {
+        Detection::fixture(engine, updater, daemon)
+    }
+
+    /// 基础模式（不启用快速扫描/实时监控）：装好扫描器与更新器就该安静。
+    #[test]
+    fn no_prompt_when_required_components_are_present() {
+        let mut config = crate::config::AppConfig::default();
+        config.scan_options.use_clamd = false;
+        config.realtime.enabled = false;
+        assert!(!should_auto_open(&detection(true, true, false), &config));
+        assert!(should_auto_open(&detection(true, false, false), &config));
+        assert!(should_auto_open(&detection(false, false, false), &config));
+    }
+
+    /// 默认配置同时要求 clamd 与 clamonacc：缺 clamav-daemon 必须提醒。
+    #[test]
+    fn default_config_requires_daemon() {
+        let config = crate::config::AppConfig::default();
+        assert!(config.scan_options.use_clamd);
+        assert!(config.realtime.enabled);
+        assert!(should_auto_open(&detection(true, true, false), &config));
+        assert!(!should_auto_open(&detection(true, true, true), &config));
+        assert_eq!(
+            detection(true, true, false).missing_packages(Needs::ALL),
+            vec![DAEMON_PACKAGE]
+        );
+    }
+
+    /// 用户关过一次引导后不再自动弹；重新启用（安装成功后重置标记）会再弹。
+    #[test]
+    fn dismissal_suppresses_auto_open_only() {
+        let mut config = crate::config::AppConfig::default();
+        config.setup.auto_install_dismissed = true;
+        assert!(!should_auto_open(&detection(false, false, false), &config));
+        config.setup.auto_install_dismissed = false;
+        assert!(should_auto_open(&detection(false, false, false), &config));
+    }
+
+    /// 自动弹出的引导关闭时必须记下"别再弹"，否则每次启动都骚扰用户。
+    #[test]
+    fn auto_opened_modal_is_marked_and_reset_on_close() {
+        let mut state = VirusDbState::new();
+        let mut config = crate::config::AppConfig::default();
+        config.scan_options.use_clamd = false;
+        config.realtime.enabled = false;
+        assert!(state.apply_self_check(&detection(false, false, false), &config));
+        assert_eq!(state.install_phase, InstallPhase::Confirm);
+        assert!(state.auto_opened);
+        state.close_install();
+        assert_eq!(state.install_phase, InstallPhase::Idle);
+        assert!(!state.auto_opened, "关闭后不应残留自动弹出标记");
+    }
+
+    /// 手动打开不是"自动弹出"：关闭时不能因此把用户后续的提醒永久关掉。
+    #[test]
+    fn manual_open_does_not_set_auto_flag() {
+        let mut state = VirusDbState::new();
+        state.open_install();
+        assert!(!state.auto_opened);
+        assert_eq!(state.install_phase, InstallPhase::Confirm);
     }
 }

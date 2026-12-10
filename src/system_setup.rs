@@ -4,7 +4,9 @@
 //! 便于单测断言而不真正执行；实际执行由后台线程完成。
 //!
 //! 安装策略（用户 2026-12 明确要求）：
-//! - Debian/Ubuntu 上通过 `apt-get` 安装发行版的 `clamav` 与 `clamav-freshclam`；
+//! - Debian/Ubuntu 上通过 `apt-get` 安装发行版包：基础组件是 `clamav` 与
+//!   `clamav-freshclam`；启用快速扫描或实时监控时再加上 `clamav-daemon`
+//!   （提供 `clamd` / `clamdscan` / `clamonacc`）。缺什么装什么，不整包重装；
 //! - GUI 里用 `pkexec` 弹出系统授权框完成提权（已是 root 时直接执行）；
 //! - 更新病毒库优先走系统的 `clamav-freshclam` 服务，避免与常驻守护进程抢
 //!   `/var/lib/clamav` 的锁。
@@ -17,12 +19,105 @@ use std::sync::mpsc::Sender;
 pub const CLAMSCAN_PACKAGE: &str = "clamav";
 /// 病毒库更新器包名（提供 `/usr/bin/freshclam` 与 `clamav-freshclam` 服务）。
 pub const FRESHCLAM_PACKAGE: &str = "clamav-freshclam";
+/// 守护进程包名：提供 `clamd` / `clamdscan`（快速扫描）与 `clamonacc`（实时监控）。
+pub const DAEMON_PACKAGE: &str = "clamav-daemon";
+
+/// 当前配置需要哪些**可选**组件。基础组件（扫描器 + 更新器）始终必需。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Needs {
+    /// 快速扫描优先走常驻 clamd（`scan_options.use_clamd`）。
+    pub daemon: bool,
+    /// 实时监控（`realtime.enabled`）。
+    pub realtime: bool,
+}
+
+#[cfg(test)]
+impl Needs {
+    /// 只要求基础组件（不启用加速/实时监控）。
+    pub const BASE: Needs = Needs {
+        daemon: false,
+        realtime: false,
+    };
+    /// 所有组件都必需。
+    pub const ALL: Needs = Needs {
+        daemon: true,
+        realtime: true,
+    };
+}
+
+impl Needs {
+    /// 从用户配置推导：快速扫描是否走 clamd、实时监控是否启用。
+    pub fn from_config(config: &crate::config::AppConfig) -> Self {
+        Self {
+            daemon: config.scan_options.use_clamd,
+            realtime: config.realtime.enabled,
+        }
+    }
+}
+
+/// 一个 ClamAV 依赖组件的稳定身份。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComponentId {
+    /// `clamscan`（apt 包 `clamav`）。
+    Engine,
+    /// `freshclam`（apt 包 `clamav-freshclam`）。
+    Updater,
+    /// `clamd` + `clamdscan`（apt 包 `clamav-daemon`）。
+    Daemon,
+    /// `clamonacc`（同样由 `clamav-daemon` 提供）。
+    RealTime,
+}
+
+/// 自检清单里的一行。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Component {
+    pub id: ComponentId,
+    /// 界面上的名字。
+    pub label: &'static str,
+    /// 提供它的 apt 包（用于安装命令与状态文案）。
+    pub package: &'static str,
+    /// 一句话说明它负责什么。
+    pub detail: &'static str,
+    pub installed: bool,
+    /// 当前配置是否依赖它。未安装且必需 = 必须处理。
+    pub required: bool,
+}
+
+impl Component {
+    /// 必需但没装：自检/首页需要提示用户处理。
+    pub fn needs_attention(&self) -> bool {
+        self.required && !self.installed
+    }
+}
+
+#[cfg(test)]
+impl Detection {
+    /// 测试用固定探测结果：不访问真实系统（本机装没装 ClamAV 与断言无关）。
+    pub fn fixture(engine: bool, updater: bool, daemon: bool) -> Self {
+        let bin = |name: &str| Some(PathBuf::from(format!("/usr/bin/{name}")));
+        let daemon_bin = |name: &str| daemon.then(|| PathBuf::from(format!("/usr/sbin/{name}")));
+        Self {
+            clamscan: engine.then(|| PathBuf::from("/usr/bin/clamscan")),
+            freshclam: updater.then(|| PathBuf::from("/usr/bin/freshclam")),
+            clamd: daemon_bin("clamd"),
+            clamdscan: daemon.then(|| PathBuf::from("/usr/bin/clamdscan")),
+            clamonacc: daemon.then(|| PathBuf::from("/usr/bin/clamonacc")),
+            apt_get: bin("apt-get"),
+            pkexec: bin("pkexec"),
+            is_root: false,
+            freshclam_service: updater,
+        }
+    }
+}
 
 /// 一次系统探测的结果。只做文件存在性判断与 `geteuid`，不 spawn 子进程。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Detection {
     pub clamscan: Option<PathBuf>,
     pub freshclam: Option<PathBuf>,
+    pub clamd: Option<PathBuf>,
+    pub clamdscan: Option<PathBuf>,
+    pub clamonacc: Option<PathBuf>,
     pub apt_get: Option<PathBuf>,
     pub pkexec: Option<PathBuf>,
     pub is_root: bool,
@@ -38,6 +133,9 @@ impl Detection {
             // 更新器实际使用的二进制永远一致（便携版也不会被误判为缺失）。
             clamscan: resolve_executable("clamscan", crate::paths::clamscan_path()),
             freshclam: resolve_executable("freshclam", crate::paths::freshclam_path()),
+            clamd: resolve_executable("clamd", crate::paths::clamd_path()),
+            clamdscan: resolve_executable("clamdscan", crate::paths::clamdscan_path()),
+            clamonacc: resolve_executable("clamonacc", crate::paths::clamonacc_path()),
             apt_get: find_executable("apt-get", &["/usr/bin/apt-get", "/bin/apt-get"]),
             pkexec: find_executable("pkexec", &["/usr/bin/pkexec", "/bin/pkexec"]),
             is_root: is_root(),
@@ -45,8 +143,50 @@ impl Detection {
         }
     }
 
-    /// 还缺哪些 apt 包（空表示扫描器和更新器都已安装）。
-    pub fn missing_packages(&self) -> Vec<&'static str> {
+    /// 自检清单：四个组件 + 各自是否已安装、当前配置是否必需。
+    ///
+    /// 顺序固定（扫描器 → 更新器 → 后台扫描 → 实时监控），界面照这个顺序渲染，
+    /// 用户能一眼看到"哪个环节缺东西"。
+    pub fn components(&self, needs: Needs) -> Vec<Component> {
+        let daemon_installed = self.clamd.is_some() && self.clamdscan.is_some();
+        vec![
+            Component {
+                id: ComponentId::Engine,
+                label: "Scan engine",
+                package: CLAMSCAN_PACKAGE,
+                detail: "clamscan — performs the actual virus scan",
+                installed: self.clamscan.is_some(),
+                required: true,
+            },
+            Component {
+                id: ComponentId::Updater,
+                label: "Virus definition updater",
+                package: FRESHCLAM_PACKAGE,
+                detail: "freshclam — downloads signature updates",
+                installed: self.freshclam.is_some(),
+                required: true,
+            },
+            Component {
+                id: ComponentId::Daemon,
+                label: "Background scanner",
+                package: DAEMON_PACKAGE,
+                detail: "clamd + clamdscan — keeps signatures loaded for fast rescans",
+                installed: daemon_installed,
+                required: needs.daemon,
+            },
+            Component {
+                id: ComponentId::RealTime,
+                label: "Real-time protection",
+                package: DAEMON_PACKAGE,
+                detail: "clamonacc — scans files as they are opened",
+                installed: self.clamonacc.is_some(),
+                required: needs.realtime,
+            },
+        ]
+    }
+
+    /// 还缺哪些 apt 包（按安装顺序去重：clamav → clamav-freshclam → clamav-daemon）。
+    pub fn missing_packages(&self, needs: Needs) -> Vec<&'static str> {
         let mut missing = Vec::new();
         if self.clamscan.is_none() {
             missing.push(CLAMSCAN_PACKAGE);
@@ -54,19 +194,30 @@ impl Detection {
         if self.freshclam.is_none() {
             missing.push(FRESHCLAM_PACKAGE);
         }
+        // `clamav-daemon` 同时提供 clamd/clamdscan（快速扫描）与 clamonacc（实时监控）。
+        let daemon_missing = (needs.daemon && (self.clamd.is_none() || self.clamdscan.is_none()))
+            || (needs.realtime && self.clamonacc.is_none());
+        if daemon_missing {
+            missing.push(DAEMON_PACKAGE);
+        }
         missing
     }
 
+    /// 当前配置依赖的组件是否都已就位。
+    pub fn requirements_met(&self, needs: Needs) -> bool {
+        self.missing_packages(needs).is_empty()
+    }
+
     /// 是否具备「应用内一键安装」的条件：有 apt、有提权手段、且确实缺包。
-    pub fn can_install(&self) -> bool {
+    pub fn can_install(&self, needs: Needs) -> bool {
         self.apt_get.is_some()
             && (self.is_root || self.pkexec.is_some())
-            && !self.missing_packages().is_empty()
+            && !self.missing_packages(needs).is_empty()
     }
 
     /// 给用户复制/手动执行的完整命令（不带 pkexec，用常见的 sudo 形式）。
-    pub fn install_display_command(&self) -> String {
-        let missing = self.missing_packages();
+    pub fn install_display_command(&self, needs: Needs) -> String {
+        let missing = self.missing_packages(needs);
         if missing.is_empty() {
             return String::new();
         }
@@ -79,12 +230,12 @@ impl Detection {
 
     /// 构建安装命令。提权顺序：root 直接跑 → `pkexec sh -c ...` → 报错并给出
     /// 可手动执行的命令（例如没有 polkit 认证代理的精简桌面）。
-    pub fn install_plan(&self) -> Result<CommandPlan, String> {
-        let missing = self.missing_packages();
+    pub fn install_plan(&self, needs: Needs) -> Result<CommandPlan, String> {
+        let missing = self.missing_packages(needs);
         if missing.is_empty() {
             return Err("ClamAV is already installed.".to_string());
         }
-        let apt = self.apt_get.as_ref().ok_or_else(|| missing_apt_message())?;
+        let apt = self.apt_get.as_ref().ok_or_else(missing_apt_message)?;
         // 先刷新包索引再安装：新装系统/长期没更新的机器上包索引常常是空的。
         // 用 `;` 而不是 `&&`：索引刷新失败时如果本地缓存还能装，就继续装。
         let script = format!(
@@ -93,7 +244,7 @@ impl Detection {
             shell_quote(&apt.display().to_string()),
             missing.join(" ")
         );
-        self.elevated(script, self.install_display_command())
+        self.elevated(script, self.install_display_command(needs))
     }
 
     /// 构建病毒库更新命令。
@@ -151,7 +302,7 @@ impl Detection {
         self.elevated(script, display)
     }
 
-    fn elevated(&self, script: String, display: String) -> Result<CommandPlan, String> {
+    pub(crate) fn elevated(&self, script: String, display: String) -> Result<CommandPlan, String> {
         if self.is_root {
             return Ok(CommandPlan::new(
                 PathBuf::from("/bin/sh"),
@@ -281,7 +432,7 @@ pub fn is_apt_managed(path: &Path) -> bool {
         .any(|prefix| path.starts_with(prefix))
 }
 
-fn is_root() -> bool {
+pub(crate) fn is_root() -> bool {
     // SAFETY: geteuid 只读当前进程的有效 UID，无参数、无副作用。
     unsafe { libc::geteuid() == 0 }
 }
@@ -364,6 +515,9 @@ mod tests {
         Detection {
             clamscan: None,
             freshclam: freshclam.map(PathBuf::from),
+            clamd: None,
+            clamdscan: None,
+            clamonacc: None,
             apt_get: Some(PathBuf::from("/usr/bin/apt-get")),
             pkexec: pkexec.then(|| PathBuf::from("/usr/bin/pkexec")),
             is_root: root,
@@ -375,22 +529,83 @@ mod tests {
     fn missing_packages_reflects_detected_binaries() {
         let mut detection = apt_detection(None, false, false, true);
         assert_eq!(
-            detection.missing_packages(),
+            detection.missing_packages(Needs::BASE),
             vec![CLAMSCAN_PACKAGE, FRESHCLAM_PACKAGE]
         );
 
         detection.clamscan = Some(PathBuf::from("/usr/bin/clamscan"));
-        assert_eq!(detection.missing_packages(), vec![FRESHCLAM_PACKAGE]);
+        assert_eq!(
+            detection.missing_packages(Needs::BASE),
+            vec![FRESHCLAM_PACKAGE]
+        );
 
         detection.freshclam = Some(PathBuf::from("/usr/bin/freshclam"));
-        assert!(detection.missing_packages().is_empty());
-        assert!(!detection.can_install());
+        assert!(detection.missing_packages(Needs::BASE).is_empty());
+        assert!(!detection.can_install(Needs::BASE));
+    }
+
+    /// 启用快速扫描/实时监控时，缺 clamav-daemon 必须被自检识别出来；且
+    /// 两个功能指向同一个包，安装清单里只能出现一次。
+    #[test]
+    fn daemon_is_required_once_for_fast_scans_and_realtime() {
+        let mut detection = apt_detection(Some("/usr/bin/freshclam"), false, false, true);
+        detection.clamscan = Some(PathBuf::from("/usr/bin/clamscan"));
+
+        // 基础组件齐全：不启用可选组件时无需安装。
+        assert!(detection.missing_packages(Needs::BASE).is_empty());
+
+        // 启用后台扫描：clamd/clamdscan 缺失 → 需要 clamav-daemon。
+        assert_eq!(
+            detection.missing_packages(Needs {
+                daemon: true,
+                realtime: false
+            }),
+            vec![DAEMON_PACKAGE]
+        );
+
+        // 只启用实时监控（不用 daemon 加速）：clamonacc 缺失同样要装。
+        assert_eq!(
+            detection.missing_packages(Needs {
+                daemon: false,
+                realtime: true
+            }),
+            vec![DAEMON_PACKAGE]
+        );
+
+        // 两者都启用也只列一次。
+        assert_eq!(detection.missing_packages(Needs::ALL), vec![DAEMON_PACKAGE]);
+
+        // 组件清单如实反映"哪个缺"。
+        let components = detection.components(Needs::ALL);
+        let attention: Vec<ComponentId> = components
+            .iter()
+            .filter(|c| c.needs_attention())
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(
+            attention,
+            vec![ComponentId::Daemon, ComponentId::RealTime],
+            "已安装的扫描器/更新器不应再被标记为需要处理"
+        );
+        detection.clamd = Some(PathBuf::from("/usr/sbin/clamd"));
+        detection.clamdscan = Some(PathBuf::from("/usr/bin/clamdscan"));
+        let components = detection.components(Needs::ALL);
+        let daemon = components
+            .iter()
+            .find(|c| c.id == ComponentId::Daemon)
+            .unwrap();
+        assert!(daemon.installed);
+        let realtime = components
+            .iter()
+            .find(|c| c.id == ComponentId::RealTime)
+            .unwrap();
+        assert!(!realtime.installed, "clamonacc 仍缺失");
     }
 
     #[test]
     fn install_plan_uses_pkexec_when_not_root() {
         let detection = apt_detection(None, false, false, true);
-        let plan = detection.install_plan().expect("plan");
+        let plan = detection.install_plan(Needs::BASE).expect("plan");
         assert_eq!(plan.program, PathBuf::from("/usr/bin/pkexec"));
         assert_eq!(plan.args[0], "sh");
         assert_eq!(plan.args[1], "-c");
@@ -403,7 +618,7 @@ mod tests {
     #[test]
     fn install_plan_runs_directly_as_root() {
         let detection = apt_detection(None, false, true, false);
-        let plan = detection.install_plan().expect("plan");
+        let plan = detection.install_plan(Needs::BASE).expect("plan");
         assert_eq!(plan.program, PathBuf::from("/bin/sh"));
         assert!(!plan.display.starts_with("sudo"));
     }
@@ -411,12 +626,28 @@ mod tests {
     #[test]
     fn install_plan_requires_elevation_tool() {
         let detection = apt_detection(None, false, false, false);
-        let err = detection.install_plan().expect_err("needs elevation");
+        let err = detection
+            .install_plan(Needs::BASE)
+            .expect_err("needs elevation");
         assert!(err.contains("pkexec"), "{err}");
         assert!(
             err.contains("apt-get install -y clamav clamav-freshclam"),
             "{err}"
         );
+    }
+
+    /// 启用可选组件时，一键安装命令必须带上 clamav-daemon。
+    #[test]
+    fn install_plan_includes_daemon_package_when_needed() {
+        let detection = apt_detection(Some("/usr/bin/freshclam"), false, false, true);
+        // 用不带 clamscan 的探测来断言完整清单。
+        let plan = detection.install_plan(Needs::ALL).expect("plan");
+        let script = &plan.args[2];
+        assert!(
+            script.contains("install -y clamav clamav-daemon"),
+            "{script}"
+        );
+        assert!(plan.display.contains("clamav-daemon"));
     }
 
     #[test]
@@ -454,6 +685,9 @@ mod tests {
         let detection = Detection {
             clamscan: None,
             freshclam: Some(PathBuf::from("/tmp/bundle/clamav/freshclam")),
+            clamd: None,
+            clamdscan: None,
+            clamonacc: None,
             apt_get: None,
             pkexec: None,
             is_root: false,

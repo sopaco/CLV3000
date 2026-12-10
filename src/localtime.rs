@@ -31,6 +31,13 @@ impl Timestamp {
         ((days + 3).rem_euclid(7)) as u8
     }
 
+    /// 粗略的 UNIX 秒数（分钟精度，用于忽略条目 30 天过期判定；
+    /// 容差 ±30 分钟远小于 TTL，足够安全）。
+    pub fn stamp(&self) -> i64 {
+        let days = days_from_civil(self.year as i64, self.month as i64, self.day as i64);
+        days * 86400 + self.hour as i64 * 3600 + self.minute as i64 * 60
+    }
+
     /// 渲染成「Today 09:12」/「08/08 09:12」这种展示文案，`today` 用于判断是否是当天。
     pub fn display_relative_to(&self, today: &Timestamp) -> String {
         if self.year == today.year && self.month == today.month && self.day == today.day {

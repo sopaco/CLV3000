@@ -1,11 +1,12 @@
-//! 设置页：两个 tab——隔离区/忽略列表管理，和一个统一的「General」（开机自启动 +
-//! 右键菜单[仅 Windows]，未来同类应用级开关也归这里，不再按功能各开一个 tab）。
+//! 设置页：三个 tab——General（应用级开关）、Real-time（实时监控）和
+//! Quarantine & Ignore（隔离区/忽略列表）。前两个是日常会调的开关，排在最前；
+//! 隔离区/忽略列表是出事后才去翻的管理型内容，放在最后。
 //! 跟仪表盘/扫描页那种"内容居中"的视觉语言不同：这里是列表/开关为主的工具型
 //! 页面，走常规的顶部对齐布局（标题 → tab 栏 → 内容），不套 `vertically_centered`。
 
 use super::App;
-use super::core::SettingsTab;
-use crate::config::{IgnoredEntry, QuarantineEntry};
+use super::core::{PathListTarget, PendingPick, SettingsTab};
+use crate::config::{DatabaseProfile, IgnoredEntry, QuarantineEntry};
 use crate::icons;
 use crate::localtime::Timestamp;
 use crate::theme::colors;
@@ -14,6 +15,10 @@ use eframe::egui;
 use egui::{Stroke, Vec2};
 
 pub(super) fn settings_page(ui: &mut egui::Ui, app: &mut App) {
+    // 先把上一帧发起、已经返回的原生目录选择结果收进来（用户可能停在对话框里
+    // 很久，不能阻塞渲染帧）。
+    poll_pending_pick(app);
+
     // 页头跟其他四个页面同一套（图标砖 + 标题 + 副标题），取代原来孤零零一行
     // 20px 标题——五个页面的头部锚点统一，页面各自的差异化在页内做。
     ui.add_space(20.0);
@@ -21,7 +26,7 @@ pub(super) fn settings_page(ui: &mut egui::Ui, app: &mut App) {
         ui,
         icons::gear,
         "Settings",
-        "Preferences, quarantine, and ignore lists",
+        "Preferences, real-time protection, quarantine and ignore lists",
         |_| {},
     );
     ui.add_space(14.0);
@@ -29,16 +34,22 @@ pub(super) fn settings_page(ui: &mut egui::Ui, app: &mut App) {
     let tab = app.core.settings.tab;
     ui.horizontal(|ui| {
         ui.add_space(widgets::PAGE_INSET);
+        // 应用级开关与实时监控是用户最常调整的两项，排在最前；隔离区/忽略
+        // 列表属于"出事后才去翻"的管理型内容，放最后。
+        if tab_button(ui, "General", tab == SettingsTab::General) {
+            app.core.settings.tab = SettingsTab::General;
+        }
+        ui.add_space(4.0);
+        if tab_button(ui, "Real-time", tab == SettingsTab::Realtime) {
+            app.core.settings.tab = SettingsTab::Realtime;
+        }
+        ui.add_space(4.0);
         if tab_button(
             ui,
             "Quarantine & Ignore",
             tab == SettingsTab::QuarantineIgnore,
         ) {
             app.core.settings.tab = SettingsTab::QuarantineIgnore;
-        }
-        ui.add_space(4.0);
-        if tab_button(ui, "General", tab == SettingsTab::General) {
-            app.core.settings.tab = SettingsTab::General;
         }
     });
     ui.add_space(20.0);
@@ -49,12 +60,16 @@ pub(super) fn settings_page(ui: &mut egui::Ui, app: &mut App) {
             ui.vertical(|ui| {
                 ui.set_width((ui.available_width() - widgets::PAGE_INSET).max(200.0));
                 match app.core.settings.tab {
-                    SettingsTab::QuarantineIgnore => quarantine_ignore_tab(ui, app),
                     SettingsTab::General => general_tab(ui, app),
+                    SettingsTab::Realtime => realtime_tab(ui, app),
+                    SettingsTab::QuarantineIgnore => quarantine_ignore_tab(ui, app),
                 }
             });
         });
     });
+    if app.core.settings.manual_entry.is_some() {
+        manual_entry_modal(ui.ctx(), app);
+    }
 }
 
 /// tab 栏的文字胶囊按钮：当前 tab 用 `ACCENT_BLUE_BG` 填充高亮，跟侧栏 active 态
@@ -358,6 +373,22 @@ fn general_tab(ui: &mut egui::Ui, app: &mut App) {
             row_divider(ui);
             ui.add_space(14.0);
             removable_drives_row(ui, app);
+            ui.add_space(14.0);
+            row_divider(ui);
+            ui.add_space(14.0);
+            deep_scan_row(ui, app);
+            ui.add_space(14.0);
+            row_divider(ui);
+            ui.add_space(14.0);
+            database_profile_row_ui(ui, app);
+            ui.add_space(14.0);
+            row_divider(ui);
+            ui.add_space(14.0);
+            clamd_row(ui, app);
+            ui.add_space(14.0);
+            row_divider(ui);
+            ui.add_space(14.0);
+            scan_paths_row(ui, app);
         });
 }
 
@@ -535,6 +566,554 @@ fn removable_drives_row(ui: &mut egui::Ui, app: &mut App) {
     }
 }
 
+/// 深度扫描模式：打开 bytecode / PUA / 归档 / 文档解析并放宽大小/超时限制，
+/// 能覆盖脚本/文档载荷与压缩包木马，代价是明显更慢。
+fn deep_scan_row(ui: &mut egui::Ui, app: &mut App) {
+    let mut deep = app.core.config.scan_options.deep_mode;
+    if widgets::toggle_setting_row(
+        ui,
+        &mut deep,
+        "Deep scan mode",
+        "Also scan scripts, documents and archives — slower, but catches more threats",
+        true,
+    ) {
+        app.core.config.scan_options.deep_mode = deep;
+        app.core.config.save();
+    }
+}
+
+/// 病毒库档位：daily-only（默认，快）/ main+daily（全）/ daily+bytecode（启发式）。
+///
+/// 拆成「纯渲染 + 返回选择」的小函数，`general_tab` 只负责落盘：这样 kittest
+/// 可以点选 chip 验证状态机，而不会触发写 config 的副作用。
+fn database_profile_row(ui: &mut egui::Ui, current: DatabaseProfile) -> Option<DatabaseProfile> {
+    let mut chosen: Option<DatabaseProfile> = None;
+
+    widgets::bold_label(ui, "Virus database", 14.0, colors::TEXT_PRIMARY);
+    ui.add_space(2.0);
+    ui.label(
+        egui::RichText::new("Which ClamAV definitions scans load")
+            .color(colors::TEXT_SECONDARY)
+            .small(),
+    );
+    ui.add_space(10.0);
+
+    // 三个档位并排；窄窗口自动换行，不把第三个选项挤出卡片。
+    ui.horizontal_wrapped(|ui| {
+        for profile in DatabaseProfile::ALL {
+            if widgets::toggle_chip(
+                ui,
+                profile.chip_label(),
+                profile.accessible_label(),
+                profile == current,
+            ) {
+                chosen = Some(profile);
+            }
+        }
+    });
+
+    ui.add_space(8.0);
+    ui.label(
+        egui::RichText::new(current.description())
+            .color(colors::TEXT_MUTED)
+            .small(),
+    );
+
+    // 选了「完整库」却只装了 daily 时必须当场说清楚：否则界面写着完整，
+    // 实际扫描仍是 daily 的检测能力，用户不会知道。
+    let selection = crate::paths::resolve_database(current);
+    if !selection.missing.is_empty() && selection.dir.is_some() {
+        let files = selection
+            .missing
+            .iter()
+            .map(|s| format!("{s}.cvd"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(format!(
+                "{files} is not installed — update the database to use this mode."
+            ))
+            .color(colors::AMBER)
+            .small(),
+        );
+    }
+
+    ui.add_space(4.0);
+    ui.label(
+        egui::RichText::new(
+            "Applies to scans started from CLV3000. Real-time protection follows your \
+             system clamd configuration.",
+        )
+        .color(colors::TEXT_MUTED)
+        .small(),
+    );
+
+    chosen.filter(|p| *p != current)
+}
+
+/// 把 [`database_profile_row`] 的选择落地。
+///
+/// 不在这里直接停私有 clamd：用户可能正好在扫描，杀掉守护进程会让这一批扫描
+/// 失败。下一次扫描开始时 `clamd::ensure_for_scan` 会发现配置里的库目录/档位
+/// 跟常驻实例不一致，自己重启——空闲期多占一点内存，换掉"改设置打断扫描"。
+fn database_profile_row_ui(ui: &mut egui::Ui, app: &mut App) {
+    let current = app.core.config.scan_options.database_profile;
+    if let Some(profile) = database_profile_row(ui, current) {
+        app.core.config.scan_options.database_profile = profile;
+        app.core.config.save();
+        app.toast(format!("Virus database set to {}", profile.summary()));
+    }
+}
+
+/// 是否走常驻 clamd（`clamdscan`）。守护进程把病毒库常驻内存，重复扫描不用
+/// 每次重新加载几秒；没装 `clamav-daemon` 时开关置灰并给出安装提示——否则用户
+/// 打开开关却毫无效果，比不给开关更糟。
+fn clamd_row(ui: &mut egui::Ui, app: &mut App) {
+    let available = crate::scan::clamd::installed();
+    let mut use_clamd = app.core.config.scan_options.use_clamd;
+    if widgets::toggle_setting_row(
+        ui,
+        &mut use_clamd,
+        "Use the background scanner",
+        "Keeps the virus database loaded so repeat scans start instantly (clamd)",
+        available,
+    ) {
+        app.core.config.scan_options.use_clamd = use_clamd;
+        app.core.config.save();
+    }
+    if !available {
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(
+                "Requires the ClamAV daemon package: sudo apt install clamav-daemon",
+            )
+            .color(colors::TEXT_MUTED)
+            .small(),
+        );
+    }
+}
+
+/// 用户自定义扫描范围：额外根目录（如 `/mnt/data`）+ 排除目录。
+///
+/// 之前是「一行逗号分隔的文本框」——用户得自己记得分隔符、手打绝对路径、还得
+/// 猜格式对不对。现在改成列表：每条路径一行，行尾「−」删除，列表下方「+」
+/// 直接弹系统原生的选文件夹对话框。
+fn scan_paths_row(ui: &mut egui::Ui, app: &mut App) {
+    path_list_editor(
+        ui,
+        app,
+        PathListTarget::ScanInclude,
+        "Add folders you want extra scans to cover.",
+    );
+    ui.add_space(14.0);
+    path_list_editor(
+        ui,
+        app,
+        PathListTarget::ScanExclude,
+        "Folders that scans always skip (caches, containers, private data).",
+    );
+}
+
+/// 一张「路径列表」编辑卡：标题 + 说明 + 每行一条路径 + 底部的「+」。
+fn path_list_editor(ui: &mut egui::Ui, app: &mut App, target: PathListTarget, description: &str) {
+    let (title, list) = match target {
+        PathListTarget::ScanInclude => (
+            "Scan these folders",
+            &app.core.config.scan_options.extra_roots,
+        ),
+        PathListTarget::ScanExclude => (
+            "Skip these folders",
+            &app.core.config.scan_options.exclude_paths,
+        ),
+        PathListTarget::RealtimeWatch => (
+            "Monitor these folders",
+            &app.core.config.realtime.watch_paths,
+        ),
+        PathListTarget::RealtimeExclude => (
+            "Ignore these folders",
+            &app.core.config.realtime.exclude_paths,
+        ),
+    };
+    let mut list = list.clone();
+
+    ui.horizontal(|ui| {
+        widgets::bold_label(ui, title, 13.5, colors::TEXT_PRIMARY);
+    });
+    ui.add_space(2.0);
+    ui.label(
+        egui::RichText::new(description)
+            .color(colors::TEXT_SECONDARY)
+            .small(),
+    );
+    ui.add_space(8.0);
+
+    if list.is_empty() {
+        ui.label(
+            egui::RichText::new("No folders yet.")
+                .color(colors::TEXT_MUTED)
+                .small(),
+        );
+        ui.add_space(6.0);
+    }
+
+    let mut remove: Option<usize> = None;
+    for (i, path) in list.iter().enumerate() {
+        egui::Frame::default()
+            .fill(colors::BG_APP)
+            .stroke(Stroke::new(1.0, colors::BORDER))
+            .corner_radius(crate::theme::radius::SM)
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let minus = widgets::icon_button(ui, icons::minus, "Remove this folder");
+                    ui.add_space(2.0);
+                    // 路径可能很长：占满剩余宽度，超出部分由 Label 截断（保留
+                    // 开头，方便看清是哪个根目录下的路径）。
+                    let text = egui::RichText::new(path).color(colors::TEXT_PRIMARY);
+                    ui.add(egui::Label::new(text).truncate().halign(egui::Align::LEFT));
+                    if minus {
+                        remove = Some(i);
+                    }
+                });
+            });
+        ui.add_space(4.0);
+    }
+
+    if let Some(i) = remove {
+        list.remove(i);
+        commit_path_list(app, target, list);
+        return;
+    }
+
+    ui.horizontal(|ui| {
+        if widgets::icon_button(ui, icons::plus, "Add a folder…") {
+            begin_pick(app, target);
+        }
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new("Add a folder")
+                .color(colors::TEXT_SECONDARY)
+                .small(),
+        );
+    });
+}
+
+/// 打开原生目录选择；没有可用选择器时退回手输弹窗。
+fn begin_pick(app: &mut App, target: PathListTarget) {
+    if !app.core.settings.picker_available() {
+        app.core.settings.manual_entry = Some((target, String::new()));
+        return;
+    }
+    let initial = crate::config::expand_home("~");
+    app.core.settings.picker = Some(PendingPick {
+        target,
+        rx: crate::folder_picker::spawn(initial),
+    });
+}
+
+/// 收上一帧发起的目录选择结果。绝不阻塞渲染帧：用户可能把对话框开着很久。
+pub(super) fn poll_pending_pick(app: &mut App) {
+    let Some(pending) = app.core.settings.picker.as_ref() else {
+        return;
+    };
+    let outcome = match pending.rx.try_recv() {
+        Ok(result) => result,
+        Err(std::sync::mpsc::TryRecvError::Empty) => return,
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+            Err("The folder picker closed unexpectedly.".to_string())
+        }
+    };
+    let PendingPick { target, .. } = app.core.settings.picker.take().unwrap();
+    match outcome {
+        Ok(Some(path)) => {
+            let mut list = list_for(app, target).to_vec();
+            let entry = path.display().to_string();
+            if !list.iter().any(|p| p == &entry) {
+                list.push(entry);
+                commit_path_list(app, target, list);
+            }
+        }
+        Ok(None) => {} // 用户取消：不是错误。
+        Err(msg) => {
+            app.toast(msg);
+            // 选择器坏了（装了但打不开）也要让用户能继续配置。
+            app.core.settings.manual_entry = Some((target, String::new()));
+        }
+    }
+}
+
+fn list_for(app: &App, target: PathListTarget) -> &[String] {
+    match target {
+        PathListTarget::ScanInclude => &app.core.config.scan_options.extra_roots,
+        PathListTarget::ScanExclude => &app.core.config.scan_options.exclude_paths,
+        PathListTarget::RealtimeWatch => &app.core.config.realtime.watch_paths,
+        PathListTarget::RealtimeExclude => &app.core.config.realtime.exclude_paths,
+    }
+}
+
+fn commit_path_list(app: &mut App, target: PathListTarget, list: Vec<String>) {
+    match target {
+        PathListTarget::ScanInclude => app.core.config.scan_options.extra_roots = list,
+        PathListTarget::ScanExclude => app.core.config.scan_options.exclude_paths = list,
+        PathListTarget::RealtimeWatch => app.core.config.realtime.watch_paths = list,
+        PathListTarget::RealtimeExclude => app.core.config.realtime.exclude_paths = list,
+    }
+    app.core.config.save();
+}
+
+/// 没有原生目录选择器时的兜底输入框（窗口而不是内联输入框：它只在校验失败/
+/// 环境缺失时出现，不该在正常流程里占空间）。
+fn manual_entry_modal(ctx: &egui::Context, app: &mut App) {
+    let Some((target, mut text)) = app.core.settings.manual_entry.clone() else {
+        return;
+    };
+    let mut close = false;
+    let mut submit = false;
+    egui::Window::new("Add a folder")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.label(
+                egui::RichText::new("Type an absolute path (or one starting with ~/).")
+                    .color(colors::TEXT_SECONDARY)
+                    .small(),
+            );
+            ui.add_space(6.0);
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut text)
+                    .hint_text("/home/you/Downloads")
+                    .desired_width(f32::INFINITY),
+            );
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                submit = true;
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if widgets::pill_button(ui, "Add", true) {
+                    submit = true;
+                }
+                if widgets::pill_button(ui, "Cancel", false) {
+                    close = true;
+                }
+            });
+        });
+
+    app.core.settings.manual_entry = Some((target, text.clone()));
+    if close {
+        app.core.settings.manual_entry = None;
+        return;
+    }
+    if submit {
+        match crate::config::expand_home(text.trim()) {
+            Some(path) if path.is_absolute() => {
+                let mut list = list_for(app, target).to_vec();
+                let entry = path.display().to_string();
+                if !list.iter().any(|p| p == &entry) {
+                    list.push(entry);
+                    commit_path_list(app, target, list);
+                }
+                app.core.settings.manual_entry = None;
+            }
+            _ => app.toast("Enter an absolute path (or one starting with ~/)."),
+        }
+    }
+}
+
+/// 「Real-time」tab：实时监控开关 + 状态 + 监听/排除目录 + 最近检出。
+fn realtime_tab(ui: &mut egui::Ui, app: &mut App) {
+    // 挂载表只在"要看这个提示的时候"才读：这一页是唯一会展示可移动盘变更的
+    // 地方（首页状态条读的是这里算出的结论），所以刷新放在这里，而不是每帧
+    // 后台轮询 /proc/self/mountinfo。
+    app.core.realtime.refresh_mounts();
+
+    egui::Frame::default()
+        .fill(colors::BG_CARD)
+        .stroke(Stroke::new(1.0, colors::BORDER))
+        .corner_radius(crate::theme::radius::MD)
+        .inner_margin(egui::Margin::same(16))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+
+            let status = app.core.realtime.status().clone();
+            let installed = !matches!(status, crate::realtime::Status::NotInstalled);
+            let systemd = crate::realtime_service::supported();
+            let mut enabled = app.core.config.realtime.enabled;
+            let description = if systemd {
+                "Scans files as they are opened or changed. Runs as a background \
+                 system service, so protection continues after CLV3000 is closed."
+            } else {
+                "Scans files as they are opened or changed (ClamAV on-access, clamonacc)."
+            };
+            let changed = widgets::toggle_setting_row(
+                ui,
+                &mut enabled,
+                "Real-time protection",
+                description,
+                installed,
+            );
+            if changed {
+                app.core.config.realtime.enabled = enabled;
+                if enabled {
+                    // 用户这次点击就是一次显式授权：之后启动应用才能静默拉起，
+                    // 不必每次再弹 polkit 密码框。
+                    app.core.config.realtime.authorized = true;
+                    app.core.config.save();
+                    app.core.realtime.request_start(&app.core.config.realtime);
+                } else {
+                    app.core.config.realtime.authorized = false;
+                    app.core.config.save();
+                    app.core.realtime.request_stop();
+                }
+            }
+
+            ui.add_space(10.0);
+            realtime_status_row(ui, &status, enabled);
+
+            let authorized = app.core.config.realtime.authorized;
+            // 默认 `enabled = true` 但还没授权过：给出一个明确的「启用」动作，
+            // 而不是只显示一句"等待授权"让用户自己猜怎么授权。
+            if installed && enabled && !authorized {
+                ui.add_space(8.0);
+                if widgets::pill_button(ui, "Enable protection", true) {
+                    app.core.config.realtime.authorized = true;
+                    app.core.config.save();
+                    app.core.realtime.request_start(&app.core.config.realtime);
+                }
+                ui.add_space(4.0);
+                let note = if systemd {
+                    "You will be asked for your password once to install the \
+                     background service. After that it starts automatically at boot."
+                } else {
+                    "You will be asked for your password to start the on-access scanner."
+                };
+                ui.label(egui::RichText::new(note).color(colors::TEXT_MUTED).small());
+            }
+            // systemd 托管时进程异常退出会自动重启；如果 systemd 已放弃
+            // （配置错误等），给用户一个显式重试入口。
+            if installed && enabled && matches!(status, crate::realtime::Status::Degraded(_)) {
+                ui.add_space(8.0);
+                if widgets::pill_button(ui, "Restart protection", false) {
+                    app.core.realtime.request_restart(&app.core.config.realtime);
+                }
+            }
+            // 列表改动后需要重启才会生效；不自动重启（杀 root 进程要再输密码），
+            // 由用户显式确认一次。
+            let needs_restart = app.core.realtime.needs_restart(&app.core.config.realtime);
+            let mounts_changed = app.core.realtime.mounts_changed();
+            if installed && enabled && (needs_restart || mounts_changed) {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let message = match (needs_restart, mounts_changed) {
+                        (true, true) => "Folder and drive changes apply after a restart.",
+                        (false, true) => "A drive was mounted or removed — restart to include it.",
+                        _ => "Folder changes apply after a restart.",
+                    };
+                    ui.label(egui::RichText::new(message).color(colors::AMBER).small());
+                    if widgets::pill_button(ui, "Apply", false) {
+                        app.core.realtime.request_restart(&app.core.config.realtime);
+                    }
+                });
+            }
+
+            if matches!(status, crate::realtime::Status::NotInstalled) {
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Real-time protection needs the ClamAV daemon package: \
+                         sudo apt install clamav-daemon",
+                    )
+                    .color(colors::AMBER)
+                    .small(),
+                );
+            }
+
+            ui.add_space(14.0);
+            row_divider(ui);
+            ui.add_space(14.0);
+            path_list_editor(
+                ui,
+                app,
+                PathListTarget::RealtimeWatch,
+                "Watched by default: Downloads, Desktop, Documents, your applications \
+                 and removable drives. Add extra folders here.",
+            );
+            ui.add_space(14.0);
+            row_divider(ui);
+            ui.add_space(14.0);
+            path_list_editor(
+                ui,
+                app,
+                PathListTarget::RealtimeExclude,
+                "Folders that must never be scanned on access, even inside a watched \
+                 folder (pseudo-filesystems, caches, private data).",
+            );
+
+            if !app.core.realtime.recent().is_empty() {
+                ui.add_space(14.0);
+                row_divider(ui);
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    widgets::bold_label(
+                        ui,
+                        "Recent real-time detections",
+                        13.5,
+                        colors::TEXT_PRIMARY,
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} total",
+                            app.core.realtime.total_detections()
+                        ))
+                        .color(colors::TEXT_MUTED)
+                        .small(),
+                    );
+                });
+                ui.add_space(6.0);
+                for hit in app.core.realtime.recent() {
+                    ui.label(
+                        egui::RichText::new(format!("{} — {}", hit.virus, hit.path))
+                            .color(colors::RED)
+                            .small(),
+                    );
+                }
+            }
+        });
+}
+
+fn realtime_status_row(ui: &mut egui::Ui, status: &crate::realtime::Status, enabled: bool) {
+    use crate::realtime::Status;
+    let (color, detail) = match status {
+        Status::Running { pid } => (colors::GREEN, format!("Running (pid {pid})")),
+        Status::Starting => (colors::ACCENT_BLUE, "Starting…".to_string()),
+        Status::Off if enabled => (
+            colors::AMBER,
+            "Waiting for your approval — click Enable protection below".to_string(),
+        ),
+        Status::Off => (colors::TEXT_MUTED, "Off".to_string()),
+        Status::Degraded(msg) => (colors::AMBER, msg.clone()),
+        Status::Failed(msg) => (colors::RED, msg.clone()),
+        Status::Unavailable(msg) => (colors::AMBER, msg.clone()),
+        Status::NotInstalled => (colors::TEXT_MUTED, "Not installed".to_string()),
+    };
+    ui.horizontal(|ui| {
+        let (dot, _) = ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+        ui.painter().circle_filled(dot.center(), 4.0, color);
+        ui.add_space(2.0);
+        ui.label(egui::RichText::new(status.summary()).color(color).small());
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(detail)
+                .color(colors::TEXT_MUTED)
+                .small(),
+        );
+    });
+}
+
 /// 行间细分割线：跟卡片描边同色（`BORDER`），比 egui 默认 `ui.separator()` 更淡，
 /// 只在这一张卡片内部区分"两条设置"，不是 `Panel` 级的硬分割线（design skill
 /// 坑 4 说的是面板边缘那种，这里是同一张卡片里主动想要的行间分隔，两者不矛盾）。
@@ -555,7 +1134,8 @@ fn autostart_row(ui: &mut egui::Ui, app: &mut App) {
         ui,
         &mut checked,
         "Start CLV3000 automatically at login",
-        "Starts CLV3000 automatically when you log in.",
+        "Shows the CLV3000 window at login. Real-time protection is a separate \
+         system service and keeps running even when CLV3000 is closed.",
         true,
     );
     if changed {
@@ -570,10 +1150,133 @@ fn autostart_row(ui: &mut egui::Ui, app: &mut App) {
 mod tests {
     //! egui_kittest 驱动**真实**组件的 UI 测试（见 AGENTS.md「UI 代码验证流程」）。
 
-    use super::schedule_editor;
-    use crate::config::ScheduleConfig;
+    use super::{database_profile_row, realtime_status_row, realtime_tab, schedule_editor};
+    use crate::app::App;
+    use crate::config::{DatabaseProfile, ScheduleConfig};
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
+
+    /// 病毒库档位选择器：三个 chip 都要在树上（读屏/键盘可达），点一下就要
+    /// 返回新档位——这是"选中了但没生效"最容易出错的地方。只驱动纯渲染函数，
+    /// 不触碰 `general_tab` 的保存/停守护进程副作用。
+    #[test]
+    fn database_profile_chips_select_and_return_new_value() {
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(700.0, 400.0))
+            .with_max_steps(10)
+            .build_ui_state(
+                |ui, state: &mut (DatabaseProfile, Option<DatabaseProfile>)| {
+                    if let Some(selected) = database_profile_row(ui, state.0) {
+                        state.1 = Some(selected);
+                    }
+                },
+                (DatabaseProfile::Daily, None),
+            );
+        crate::theme::apply(&harness.ctx);
+        harness.run();
+
+        for profile in DatabaseProfile::ALL {
+            assert!(
+                harness.query_by_label(profile.accessible_label()).is_some(),
+                "档位 {:?} 必须出现在选择器里",
+                profile
+            );
+        }
+        // 默认档位下点自己：不产生变更（避免每次重绘都写一次配置）。
+        harness
+            .get_by_label(DatabaseProfile::Daily.accessible_label())
+            .click();
+        harness.run();
+        assert_eq!(harness.state().1, None);
+
+        // 点「完整库」：必须返回 Full，而不是悄悄忽略。
+        harness
+            .get_by_label(DatabaseProfile::Full.accessible_label())
+            .click();
+        harness.run();
+        assert_eq!(harness.state().1, Some(DatabaseProfile::Full));
+    }
+
+    /// 实时监控 tab：两个路径列表都必须渲染成「每行路径 + 行尾 −」+ 底部「+」，
+    /// 而不是旧的逗号分隔文本框。只做只读断言，不点任何会落盘 config 的按钮。
+    #[test]
+    fn realtime_tab_renders_editable_folder_lists() {
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(900.0, 900.0))
+            .with_max_steps(10)
+            .build_ui_state(
+                |ui, app: &mut Option<App>| {
+                    let app = app.get_or_insert_with(|| {
+                        let mut app = App::new(ui.ctx(), None);
+                        app.core.config = crate::config::AppConfig::default();
+                        app
+                    });
+                    realtime_tab(ui, app);
+                },
+                None,
+            );
+        crate::theme::apply(&harness.ctx);
+        harness.run();
+
+        assert!(
+            harness.query_by_label("Real-time protection").is_some(),
+            "实时监控开关必须存在"
+        );
+        // 路径本身是标准 `egui::Label`，会进 accesskit 树；`bold_label` 是自绘
+        // 文本（不进树），所以这里断言"列表里有真实路径条目"而不是标题。
+        assert!(
+            harness.query_by_label("~/Downloads").is_some(),
+            "默认监听目录 ~/Downloads 必须以一行路径的形式出现"
+        );
+        assert!(
+            harness.query_by_label("/proc").is_some(),
+            "默认排除目录 /proc 必须出现在列表里"
+        );
+
+        // 默认监听清单 + 默认排除清单，每行一个「−」按钮。
+        let remove_buttons = harness.get_all_by_label("Remove this folder").count();
+        let expected = crate::config::RealtimeOptions::default().watch_paths.len()
+            + crate::config::RealtimeOptions::default()
+                .exclude_paths
+                .len();
+        assert_eq!(remove_buttons, expected, "每一条路径都应该有一个删除按钮");
+        // 每个列表下方一个「+」。
+        assert_eq!(
+            harness.get_all_by_label("Add a folder…").count(),
+            2,
+            "监听与排除两个列表各需要一个添加按钮"
+        );
+    }
+
+    /// 服务中断（systemd 正在退避重试 / 已放弃）时，状态行必须显示"保护中断"
+    /// 和具体原因，而不是笼统的 Off——用户需要知道保护当前没生效。
+    #[test]
+    fn realtime_status_row_shows_degraded_reason() {
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(900.0, 200.0))
+            .with_max_steps(10)
+            .build_ui(|ui| {
+                realtime_status_row(
+                    ui,
+                    &crate::realtime::Status::Degraded(
+                        "Real-time protection stopped (systemd result: exit-code).".to_string(),
+                    ),
+                    true,
+                );
+            });
+        crate::theme::apply(&harness.ctx);
+        harness.run();
+        assert!(
+            harness.query_by_label("Protection interrupted").is_some(),
+            "中断状态必须显示总览文案"
+        );
+        assert!(
+            harness
+                .query_by_label("Real-time protection stopped (systemd result: exit-code).")
+                .is_some(),
+            "中断状态必须带上具体原因，便于用户/支持人员定位"
+        );
+    }
 
     /// 计划编辑器里"小时 / 分钟"两个下拉框必须上下对齐。
     ///

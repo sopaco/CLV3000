@@ -211,6 +211,11 @@ pub(super) fn sidebar(ui: &mut egui::Ui, _ctx: &egui::Context, app: &mut App) {
             draw: |p, r, s| icons::database(p, r, s),
         },
         SidebarItem {
+            page: Page::History,
+            label: "Scan History",
+            draw: |p, r, s| icons::clock(p, r, s),
+        },
+        SidebarItem {
             page: Page::Settings,
             label: "Settings",
             draw: |p, r, s| icons::gear(p, r, s),

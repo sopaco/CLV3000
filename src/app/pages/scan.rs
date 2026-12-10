@@ -163,8 +163,16 @@ fn scan_page(
                                     "Finish the current scan before starting another",
                                 ));
                             } else {
-                                state.start(config.scan_removable_drives);
+                                state.start(config);
                             }
+                        }
+                    });
+                    // 自定义目标入口：应用内直接指定文件/文件夹，无需离开 App 去
+                    // 文件管理器走「打开方式」。扫描所有文件类型 + 强制 deep mode。
+                    ui.add_space(10.0);
+                    ui.vertical_centered(|ui| {
+                        if widgets::ghost_button(ui, "Scan a file or folder…", false) {
+                            state.custom_target_dialog_open = true;
                         }
                     });
                 }
@@ -310,7 +318,9 @@ fn scan_page(
                     cancelled,
                 } => {
                     let has_threats = !state.threats.is_empty();
-                    let color = if has_threats {
+                    let has_incomplete = state.incomplete_count > 0;
+                    let has_skipped = state.skipped_count > 0;
+                    let color = if has_threats || has_incomplete {
                         colors::RED
                     } else {
                         colors::GREEN
@@ -331,7 +341,7 @@ fn scan_page(
                     painter.circle_stroke(center, radius, Stroke::new(3.0, color));
                     let glyph_rect =
                         egui::Rect::from_center_size(center, Vec2::splat(DIAMETER * 0.46));
-                    if has_threats {
+                    if has_threats || has_incomplete {
                         icons::status_glyph_at_risk(&painter, glyph_rect, color);
                     } else {
                         icons::status_glyph_secure(&painter, glyph_rect, color);
@@ -345,6 +355,8 @@ fn scan_page(
                             state.threats.len(),
                             if state.threats.len() == 1 { "" } else { "s" }
                         )
+                    } else if has_incomplete {
+                        "Partially scanned".to_string()
                     } else {
                         "No threats found".to_string()
                     };
@@ -352,14 +364,53 @@ fn scan_page(
                     ui.add_space(10.0);
                     // 结果摘要用胶囊行（原来是一行小字，扫了多少文件/花了多久读不出
                     // 层级）。
-                    widgets::centered_stat_pills(
-                        ui,
-                        &[
-                            (scanned.to_string(), "files scanned"),
-                            (format_duration(*elapsed), "duration"),
-                            (state.threats.len().to_string(), "threats"),
-                        ],
-                    );
+                    let mut pills = vec![
+                        (scanned.to_string(), "files scanned"),
+                        (format_duration(*elapsed), "duration"),
+                        (state.threats.len().to_string(), "threats"),
+                    ];
+                    if has_incomplete {
+                        pills.push((state.incomplete_count.to_string(), "not scanned"));
+                    }
+                    if has_skipped {
+                        pills.push((state.skipped_count.to_string(), "skipped"));
+                    }
+                    widgets::centered_stat_pills(ui, &pills);
+                    if has_incomplete {
+                        ui.add_space(8.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} file(s) could not be scanned (access denied / read errors / timeout). \
+                                     Results are not a clean bill of health.",
+                                    state.incomplete_count
+                                ))
+                                .color(colors::AMBER)
+                                .small(),
+                            );
+                            if !state.incomplete_paths.is_empty()
+                                && widgets::ghost_button(ui, "Retry unscannable", false)
+                            {
+                                for p in &state.incomplete_paths {
+                                    state.retry_queue.push(std::path::PathBuf::from(p));
+                                }
+                            }
+                        });
+                    }
+                    if has_skipped {
+                        ui.add_space(8.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} large file(s) were skipped (over the scan size limit). \
+                                     Deep scan mode in Settings raises the limit to 1 GB.",
+                                    state.skipped_count
+                                ))
+                                .color(colors::TEXT_MUTED)
+                                .small(),
+                            );
+                        });
+                    }
                     if has_threats {
                         ui.add_space(10.0);
                         if threats_entry_button(ui, state.threats.len()) {
@@ -375,7 +426,7 @@ fn scan_page(
                                 "Finish the current scan before starting another",
                             ));
                         } else {
-                            state.start(config.scan_removable_drives);
+                            state.start(config);
                         }
                     }
                 }
@@ -398,6 +449,9 @@ fn scan_page(
     // 居中模态弹窗里查看完整列表并直接处理隔离/忽略。
     if state.threats_modal_open {
         threats_modal(ui.ctx(), state, config, toasts);
+    }
+    if state.custom_target_dialog_open {
+        custom_target_dialog(ui.ctx(), state, toasts);
     }
 }
 
@@ -546,6 +600,8 @@ fn threats_modal(
     let mut close_requested = false;
     let mut ignore_target: Option<usize> = None;
     let mut quarantine_target: Option<usize> = None;
+    let mut rescan_all = false;
+    let mut rescan_target: Option<usize> = None;
 
     // 弹窗尺寸随屏幕自适应：约占 72%，同时限制上下限——小屏不裁切、大屏不空旷。
     // egui 0.36 里 `Context::screen_rect` 已移到 `InputState::viewport_rect`。
@@ -658,6 +714,7 @@ fn threats_modal(
                                     match action {
                                         ThreatAction::Ignore => ignore_target = Some(i),
                                         ThreatAction::Quarantine => quarantine_target = Some(i),
+                                        ThreatAction::Rescan => rescan_target = Some(i),
                                         ThreatAction::None => {}
                                     }
                                 });
@@ -665,12 +722,14 @@ fn threats_modal(
                             }
                         });
                     ui.add_space(12.0);
-                    ui.vertical_centered(|ui| {
+                    ui.horizontal_centered(|ui| {
+                        if widgets::ghost_button(ui, "Re-scan all", false) {
+                            rescan_all = true;
+                        }
+                        ui.add_space(12.0);
                         // 用应用自己的 ghost_button，而不是 egui 标准 Button：
                         // 标准 Button 的圆角是 egui 默认的 2~3px，跟全应用
                         // 12px 圆角的按钮放在一起像个"外来件"（2026-10 视觉走查）。
-                        // ghost_button = 透明底 + BORDER 描边 + 次要文字色、
-                        // hover 转红提示后果，跟扫描页 "Cancel Scan" 同一套语言。
                         if widgets::ghost_button(ui, "Close", true) {
                             close_requested = true;
                         }
@@ -691,12 +750,94 @@ fn threats_modal(
         match crate::quarantine::quarantine_file(&t.path, &t.virus_name) {
             Ok(entry) => {
                 config.add_quarantined(entry);
+                let path = state.threats[i].path.clone();
                 state.threats.remove(i);
-                toasts.push(Toast::new("File moved to quarantine"));
+                // 隔离后自动把原路径排进验证队列：文件被 rename 掉但进程仍可能
+                // 映射着旧 inode，必须复扫确认威胁已清除（见威胁处置闭环设计）。
+                state.verification_queue.push(path);
+                toasts.push(Toast::new("File moved to quarantine — verifying…"));
             }
             Err(e) => {
                 toasts.push(Toast::new(e));
             }
+        }
+    }
+    if rescan_all {
+        for t in &state.threats {
+            state.verification_queue.push(t.path.clone());
+        }
+        state.threats_modal_open = false;
+    }
+    if let Some(i) = rescan_target {
+        let path = state.threats[i].path.clone();
+        state.verification_queue.push(path);
+        state.threats_modal_open = false;
+    }
+}
+
+/// 自定义扫描目标输入弹窗。不引入 `rfd` 依赖（项目定位小体积），
+/// 用文本输入 + 粘贴路径，用户也可以从文件管理器地址栏复制绝对路径。
+fn custom_target_dialog(ctx: &egui::Context, state: &mut ScanPageState, toasts: &mut Vec<Toast>) {
+    let mut close = false;
+    let mut submit = false;
+    egui::Window::new("Scan a file or folder")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.set_min_width(420.0);
+            ui.label(
+                egui::RichText::new(
+                    "Enter an absolute path to a file or folder.\n\
+                     This scans all file types (scripts, documents, archives) with deep detection.",
+                )
+                .color(colors::TEXT_SECONDARY)
+                .small(),
+            );
+            ui.add_space(10.0);
+            let response = ui.text_edit_singleline(&mut state.custom_target_input);
+            if response.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+                submit = true;
+            }
+            ui.add_space(8.0);
+            if !state.custom_target_input.trim().is_empty() {
+                let path = std::path::Path::new(state.custom_target_input.trim());
+                if !path.is_absolute() {
+                    ui.label(
+                        egui::RichText::new("Please enter an absolute path (starting with /).")
+                            .color(colors::AMBER)
+                            .small(),
+                    );
+                } else if !path.exists() {
+                    ui.label(
+                        egui::RichText::new("Path does not exist.")
+                            .color(colors::AMBER)
+                            .small(),
+                    );
+                }
+            }
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if widgets::primary_button(ui, "Start Scan", |p, r, s| icons::bolt(p, r, s.color)) {
+                    submit = true;
+                }
+                ui.add_space(8.0);
+                if widgets::ghost_button(ui, "Cancel", false) {
+                    close = true;
+                }
+            });
+        });
+    if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        state.custom_target_dialog_open = false;
+    }
+    if submit {
+        let path = std::path::PathBuf::from(state.custom_target_input.trim());
+        if !path.is_absolute() || !path.exists() {
+            toasts.push(Toast::new("Enter a valid absolute path that exists"));
+        } else {
+            state.custom_scan_request = Some(path);
+            state.custom_target_dialog_open = false;
+            state.custom_target_input.clear();
         }
     }
 }
@@ -892,6 +1033,7 @@ mod tests {
                 time: crate::localtime::Timestamp::now(),
                 threats_found: 0,
                 scanned_count: 342,
+                ..Default::default()
             });
         }
         harness.run();
