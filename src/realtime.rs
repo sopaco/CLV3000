@@ -63,11 +63,25 @@ pub struct Detection {
     pub virus: String,
 }
 
+impl Detection {
+    /// 去重键：`path|virus`。NUL 分隔，路径里不可能出现 NUL，拼不出歧义。
+    ///
+    /// GUI（`AppCore`）与后台代理（`realtime_agent`）共用同一个键，避免两边
+    /// 各自拼一个"看起来一样"的字符串、去重语义却不同。
+    pub(crate) fn key(&self) -> String {
+        format!("{}\u{0}{}", self.path, self.virus)
+    }
+}
+
 /// worker → UI 的事件。
 #[derive(Debug)]
 enum Event {
     Status(Status),
     Detection(Detection),
+    /// worker 已经读到日志的哪个字节偏移。UI 退出时用这个游标把"已读但还没
+    /// 轮询到"之后的行交给后台代理，避免从头重读整份日志（历史行会被重复
+    /// 隔离/通知，尤其是用户从隔离区恢复过的文件）。
+    Cursor(u64),
 }
 
 /// UI → worker 的命令。
@@ -116,6 +130,8 @@ pub struct RealtimeManager {
     recent: Vec<Detection>,
     /// 累计检出次数（不随列表淘汰）。
     total_detections: usize,
+    /// worker 已经读到日志的字节偏移（见 [`Event::Cursor`]）。
+    log_cursor: u64,
 }
 
 /// 设置页最多回显多少条实时检出。
@@ -151,6 +167,27 @@ impl RealtimeManager {
             upgrade_check: None,
             recent: Vec::new(),
             total_detections: 0,
+            log_cursor: 0,
+        }
+    }
+
+    /// 测试用：只接事件接收端的 manager，不启动 worker 线程。用来验证
+    /// `poll()` 对事件通道的处理（挂载/状态都无关）。
+    #[cfg(test)]
+    fn with_events(tx: Sender<Cmd>, rx: Receiver<Event>) -> Self {
+        Self {
+            tx,
+            rx,
+            status: Status::Off,
+            desired: None,
+            started_with: None,
+            started_mounts: None,
+            mounts_changed: false,
+            last_mount_check: None,
+            upgrade_check: None,
+            recent: Vec::new(),
+            total_detections: 0,
+            log_cursor: 0,
         }
     }
 
@@ -347,6 +384,7 @@ impl RealtimeManager {
         loop {
             match self.rx.try_recv() {
                 Ok(Event::Status(s)) => self.status = s,
+                Ok(Event::Cursor(pos)) => self.log_cursor = pos,
                 Ok(Event::Detection(d)) => {
                     self.total_detections += 1;
                     self.recent.insert(0, d.clone());
@@ -358,6 +396,14 @@ impl RealtimeManager {
             }
         }
         fresh
+    }
+
+    /// worker 最近一次读日志的位置（字节偏移）。
+    ///
+    /// 只在退出交接时使用：必须**先** [`poll`](Self::poll) 排空事件，否则
+    /// worker 已读、事件还在通道里的行会被这里当成"已处理"跳过。
+    pub fn log_cursor(&self) -> u64 {
+        self.log_cursor
     }
 
     /// 按需对比挂载表：可移动盘在 clamonacc 启动之后才挂载时，fanotify 标记
@@ -1001,6 +1047,7 @@ impl Runner {
         for d in read_new_detections(&self.log_path, &mut self.log_pos) {
             let _ = ev.send(Event::Detection(d));
         }
+        let _ = ev.send(Event::Cursor(self.log_pos));
         None
     }
 
@@ -1009,6 +1056,7 @@ impl Runner {
         for d in read_new_detections(&self.log_path, &mut self.log_pos) {
             let _ = ev.send(Event::Detection(d));
         }
+        let _ = ev.send(Event::Cursor(self.log_pos));
         if self
             .last_service_check
             .is_some_and(|t| t.elapsed() < SERVICE_CHECK_INTERVAL)
@@ -1097,6 +1145,20 @@ impl Runner {
         }
         let _ = std::fs::remove_file(paths::realtime_pid());
         true
+    }
+}
+
+/// 当前真正在写的 clamonacc 日志。
+///
+/// systemd 托管时日志在 `/var/log/clv3000`（root 写，用户只读）；没有 systemd
+/// （或服务还没装好）时退回旧的 `~/.config/CLV3000/clamonacc.log`。GUI 的
+/// worker 与退出后接管的 [`crate::realtime_agent`] 必须选同一份文件，否则代理
+/// 会盯着一份永远不更新的日志空转。
+pub fn active_log_path() -> PathBuf {
+    if crate::realtime_service::supported() && crate::realtime_service::installed() {
+        paths::realtime_system_log()
+    } else {
+        paths::realtime_log()
     }
 }
 
@@ -1219,7 +1281,10 @@ fn log_tail(path: &Path) -> String {
 }
 
 /// 读日志里自 `pos` 之后新增的内容，按行解析检出。
-fn read_new_detections(path: &Path, pos: &mut u64) -> Vec<Detection> {
+///
+/// 只消费到最后一个完整行（见函数体注释）。`crate::realtime_agent` 也用这个
+/// 读取器持续推进退出后的游标，两边对"半行"的处理必须一致。
+pub(crate) fn read_new_detections(path: &Path, pos: &mut u64) -> Vec<Detection> {
     let Ok(mut file) = std::fs::File::open(path) else {
         return Vec::new();
     };
@@ -1246,6 +1311,27 @@ fn read_new_detections(path: &Path, pos: &mut u64) -> Vec<Detection> {
         .lines()
         .filter_map(parse_detection)
         .collect()
+}
+
+/// 把整份日志读到最后一个完整行，返回检出与游标（字节偏移）。
+///
+/// 只在测试里用来复现"从日志开头读到结尾"的场景；生产路径用
+/// [`read_new_detections`]（GUI 退出交接走 worker 游标，后台代理走传入游标）。
+#[cfg(test)]
+fn snapshot_detections(path: &Path) -> (Vec<Detection>, u64) {
+    let Ok(bytes) = std::fs::read(path) else {
+        return (Vec::new(), 0);
+    };
+    let Some(end) = bytes.iter().rposition(|&b| b == b'\n') else {
+        // 还没有完整行：游标停在 0，代理从行首重新读。
+        return (Vec::new(), 0);
+    };
+    let cursor = (end + 1) as u64;
+    let hits = String::from_utf8_lossy(&bytes[..=end])
+        .lines()
+        .filter_map(parse_detection)
+        .collect();
+    (hits, cursor)
 }
 
 fn write_lines(path: &Path, lines: &[PathBuf]) -> Result<(), String> {
@@ -1379,6 +1465,63 @@ mod tests {
         assert_eq!(after_rotate[0].path, "/x");
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// 退出时的日志快照：游标必须停在最后一个完整行之后。半行留给后台代理
+    /// 从游标处继续读，否则它从半行中间开始就再也拼不出那条检出。
+    #[test]
+    fn snapshot_stops_at_last_complete_line() {
+        let dir = std::env::temp_dir().join(format!("clv3000-snap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("clamonacc.log");
+        let complete = "/home/u/a.com: Eicar-Test-Signature FOUND\n\
+                        /home/u/b.com: Win.Trojan.X FOUND\n";
+        std::fs::write(&path, format!("{complete}/home/u/half")).unwrap();
+
+        let (hits, cursor) = snapshot_detections(&path);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].path, "/home/u/a.com");
+        assert_eq!(hits[1].path, "/home/u/b.com");
+        assert_eq!(
+            cursor,
+            complete.len() as u64,
+            "游标必须停在最后一条完整行之后，半行交给代理"
+        );
+
+        // 代理从该游标继续读：半行补完后能读到，且不会重复前面的行。
+        let mut pos = cursor;
+        assert!(read_new_detections(&path, &mut pos).is_empty());
+        std::fs::write(
+            &path,
+            format!("{complete}/home/u/half.com: Win.Trojan.Half FOUND\n"),
+        )
+        .unwrap();
+        let tail = read_new_detections(&path, &mut pos);
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].path, "/home/u/half.com");
+
+        // 没有完整行时游标为 0，代理从头读。
+        std::fs::write(&path, "no newline yet").unwrap();
+        let (empty, cursor) = snapshot_detections(&path);
+        assert!(empty.is_empty());
+        assert_eq!(cursor, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// GUI 与后台代理共用同一个去重键，路径/病毒名任一不同都不能串。
+    #[test]
+    fn detection_key_is_shared_and_unambiguous() {
+        let a = Detection {
+            path: "/home/u/a".to_string(),
+            virus: "X".to_string(),
+        };
+        let b = Detection {
+            path: "/home/u/a".to_string(),
+            virus: "Y".to_string(),
+        };
+        assert_ne!(a.key(), b.key());
+        assert_eq!(a.key(), a.clone().key());
     }
 
     /// 同一文件一次 open 会被重复记录多行；去重窗口内只处理第一条。
@@ -1554,6 +1697,22 @@ mod tests {
         // 同一个路径换了挂载实例（拔插）→ 快照不同。
         let reinserted = text.replace("36 35", "41 35");
         assert_ne!(mounts, mounts_under(&reinserted, &watch, &[]));
+    }
+
+    /// 退出交接依赖 worker 上报的游标：`poll()` 必须把 `Event::Cursor` 收进
+    /// `log_cursor()`，否则 GUI 只能从头重读整份日志，把历史检出再处理一遍
+    /// （典型症状：用户刚恢复的文件在退出瞬间又被隔离）。
+    #[test]
+    fn poll_records_worker_cursor() {
+        let (cmd_tx, _cmd_rx) = channel();
+        let (ev_tx, ev_rx) = channel();
+        let mut m = RealtimeManager::with_events(cmd_tx, ev_rx);
+        assert_eq!(m.log_cursor(), 0, "没有读到任何事件时游标为 0");
+
+        ev_tx.send(Event::Cursor(4096)).unwrap();
+        ev_tx.send(Event::Cursor(8192)).unwrap();
+        let _ = m.poll();
+        assert_eq!(m.log_cursor(), 8192, "以最后一次上报的偏移为准");
     }
 
     /// 被忽略/排除的检出即使已经进入「最近检出」，也要能撤回并扣减计数，

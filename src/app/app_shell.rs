@@ -120,6 +120,9 @@ impl App {
 
 impl Drop for App {
     fn drop(&mut self) {
+        // 关闭窗口不等于关闭实时防护：先把日志尾部的检出补处理掉，再把后续
+        // 工作交给 headless 代理；systemd 的 clamonacc 继续拦截。
+        self.core.shutdown();
         crate::wakeup::unregister_ctx();
     }
 }

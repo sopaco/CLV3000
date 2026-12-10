@@ -417,6 +417,22 @@ pub fn realtime_pid() -> PathBuf {
     app_data_dir().join("clamonacc.pid")
 }
 
+/// 退出后接管日志的 headless 代理（见 `realtime_agent.rs`）。
+pub fn realtime_agent_pid() -> PathBuf {
+    app_data_dir().join("realtime-agent.pid")
+}
+
+/// GUI 启动时写的"请代理退出"标记；代理每轮检查后自行结束。
+pub fn realtime_agent_stop() -> PathBuf {
+    app_data_dir().join("realtime-agent.stop")
+}
+
+/// 代理自己的诊断日志（隔离/通知失败原因）。与 clamonacc 日志分开：后者由
+/// root 写，代理只读。
+pub fn realtime_agent_log() -> PathBuf {
+    app_data_dir().join("realtime-agent.log")
+}
+
 pub fn realtime_include_list() -> PathBuf {
     app_data_dir().join("clamonacc-include.txt")
 }

@@ -603,8 +603,16 @@ impl AppConfig {
     pub fn save(&self) {
         let dir = paths::app_data_dir();
         paths::ensure_dir(&dir);
-        if let Ok(text) = toml::to_string_pretty(self) {
-            let _ = std::fs::write(paths::config_file_path(), text);
+        let Ok(text) = toml::to_string_pretty(self) else {
+            return;
+        };
+        let path = paths::config_file_path();
+        // 先写临时文件再 rename：GUI 与退出后的后台代理都可能写配置。直接
+        // `write` 中途被杀（注销、崩溃）会留下半截 TOML，下次 `load` 解析失败
+        // 会把整份配置退回默认值，等于把用户的设置与隔离记录一起清空。
+        let tmp = path.with_extension("toml.tmp");
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
         }
     }
 

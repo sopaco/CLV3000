@@ -993,7 +993,9 @@ fn realtime_tab(ui: &mut egui::Ui, app: &mut App) {
             let mut enabled = app.core.config.realtime.enabled;
             let description = if systemd {
                 "Scans files as they are opened or changed. Runs as a background \
-                 system service, so protection continues after CLV3000 is closed."
+                 system service, so blocking continues after CLV3000 is closed; a \
+                 small background helper keeps quarantining new detections and \
+                 sending alerts until you reopen the app."
             } else {
                 "Scans files as they are opened or changed (ClamAV on-access, clamonacc)."
             };

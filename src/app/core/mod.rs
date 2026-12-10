@@ -47,20 +47,6 @@ fn scan_result_message(label: &str, threats: usize, incomplete: usize, skipped: 
     msg
 }
 
-/// 桌面通知里只显示路径尾部：系统通知的正文宽度有限，一条 `/home/...` 的
-/// 完整路径会把病毒名挤出可视区。
-fn shorten_path(path: &str) -> String {
-    const MAX: usize = 60;
-    if path.chars().count() <= MAX {
-        return path.to_string();
-    }
-    let tail: String = {
-        let rev: Vec<char> = path.chars().rev().take(MAX - 1).collect();
-        rev.into_iter().rev().collect()
-    };
-    format!("…{tail}")
-}
-
 impl AppCore {
     pub(crate) fn new() -> Self {
         // 陈旧的忽略项（30 天）在启动时清一次，避免"永久放行"绕过。放在这里
@@ -217,45 +203,8 @@ impl AppCore {
         // 继续被访问，用户也会在通知消失后忘了它。隔离失败（文件已被删、权限不足、
         // 只读挂载）不回滚阻断状态，只把"已阻断、未能隔离"如实说出来。
         self.realtime.sync(&self.config.realtime);
-        for hit in self.realtime.poll() {
-            let key = format!("{}\u{0}{}", hit.path, hit.virus);
-            if crate::realtime::is_duplicate_detection(
-                &mut self.realtime_seen,
-                &key,
-                std::time::Instant::now(),
-            ) {
-                continue;
-            }
-            // 用户明确忽略过的（路径 + 病毒名）不要再弹一次：实时日志会在每次
-            // 应用启动时补读，忽略项否则会变成"每次开机都报"的噪声。落在排除
-            // 目录里的检出同理：那是用户划走的范围，不能告警也不能隔离。
-            if self.config.suppresses_detection(&hit.path, &hit.virus) {
-                self.realtime.forget(&hit);
-                continue;
-            }
-            // 已隔离/已删除的文件会留下历史日志行（尤其启动时补读旧日志）：
-            // 路径不存在就没有可处置对象，重复弹"隔离失败"只会制造噪声。
-            if std::fs::symlink_metadata(&hit.path).is_err() {
-                continue;
-            }
-            let shown = shorten_path(&hit.path);
-            match crate::quarantine::quarantine_file(std::path::Path::new(&hit.path), &hit.virus) {
-                Ok(entry) => {
-                    self.config.add_quarantined(entry);
-                    let msg = format!("Blocked and quarantined: {shown} — {}", hit.virus);
-                    crate::notify::send("CLV3000 blocked a threat", &msg, true);
-                    toasts.push(msg);
-                }
-                Err(err) => {
-                    let msg = format!(
-                        "Blocked but could not quarantine: {shown} — {} ({err})",
-                        hit.virus
-                    );
-                    crate::notify::send("CLV3000 blocked a threat", &msg, true);
-                    toasts.push(msg);
-                }
-            }
-        }
+        let hits = self.realtime.poll();
+        self.handle_realtime_detections(hits, true, &mut toasts);
         // 授权被拒绝（用户取消 polkit 密码框）：把 authorized 退回 false，
         // 否则下次开应用又会静默弹一次密码框。其它失败（clamd 还没起来、
         // 服务正在退避重试）保留授权，下次启动/重试后自动恢复。
@@ -301,6 +250,102 @@ impl AppCore {
             }
         }
         toasts
+    }
+
+    /// 处理实时检出：去重、跳过忽略/排除、隔离或如实报告，并通知。
+    ///
+    /// `from_poll` 区分来源：`realtime.poll()` 已经把它们记进「最近检出」和累计
+    /// 计数，被忽略时要 `forget` 撤回；退出前从日志补读的检出没有记过账，不能
+    /// 调 `forget`（会凭空扣减计数、也会让「最近检出」少一条本来就不在里面的）。
+    fn handle_realtime_detections(
+        &mut self,
+        hits: Vec<crate::realtime::Detection>,
+        from_poll: bool,
+        toasts: &mut Vec<String>,
+    ) {
+        for hit in hits {
+            if crate::realtime::is_duplicate_detection(
+                &mut self.realtime_seen,
+                &hit.key(),
+                std::time::Instant::now(),
+            ) {
+                continue;
+            }
+            // 用户明确忽略过的（路径 + 病毒名）不要再弹一次：实时日志会在每次
+            // 应用启动时补读，忽略项否则会变成"每次开机都报"的噪声。落在排除
+            // 目录里的检出同理：那是用户划走的范围，不能告警也不能隔离。
+            if self.config.suppresses_detection(&hit.path, &hit.virus) {
+                if from_poll {
+                    self.realtime.forget(&hit);
+                }
+                continue;
+            }
+            // 已隔离/已删除的文件会留下历史日志行（尤其启动时补读旧日志）：
+            // 路径不存在就没有可处置对象，重复弹"隔离失败"只会制造噪声。
+            if std::fs::symlink_metadata(&hit.path).is_err() {
+                continue;
+            }
+            let shown = crate::notify::shorten_path(&hit.path);
+            match crate::quarantine::quarantine_file(std::path::Path::new(&hit.path), &hit.virus) {
+                Ok(entry) => {
+                    self.config.add_quarantined(entry);
+                    let msg = format!("Blocked and quarantined: {shown} — {}", hit.virus);
+                    crate::notify::send("CLV3000 blocked a threat", &msg, true);
+                    toasts.push(msg);
+                }
+                Err(err) => {
+                    let msg = format!(
+                        "Blocked but could not quarantine: {shown} — {} ({err})",
+                        hit.virus
+                    );
+                    crate::notify::send("CLV3000 blocked a threat", &msg, true);
+                    toasts.push(msg);
+                }
+            }
+        }
+    }
+
+    /// 应用退出前的收尾：把 GUI 还没来得及处理的日志行处理掉，再留下后台代理。
+    ///
+    /// 顺序是刻意的：**先取游标、再补处理、最后把游标交给代理**。这样"处理期间"
+    /// clamonacc 新写入的行一定落在游标之后，代理会读到，不会漏。
+    ///
+    /// 这里只隔离与通知，不改 `authorized`、不调用 `request_stop`——关闭窗口
+    /// 不等于关闭实时防护，systemd 托管的 clamonacc 必须继续拦截。
+    pub(crate) fn shutdown(&mut self) {
+        // 测试/UI 预览会构造真实 `App` 并在结束时 Drop；不能让它们读真实系统
+        // 日志、隔离用户文件或拉起后台进程。退出交接只在发布二进制里发生。
+        if cfg!(test) {
+            return;
+        }
+        if !crate::realtime_agent::should_run(&self.config.realtime) {
+            return;
+        }
+        // 组件缺失/环境不可用/启动失败时没有可读的日志，也没有正在拦截的
+        // clamonacc；留一个空转代理只会多一个常驻进程。`Degraded` 除外：
+        // 服务已安装、systemd 正在重试，恢复后代理要立刻接上。
+        if matches!(
+            self.realtime.status(),
+            crate::realtime::Status::NotInstalled
+                | crate::realtime::Status::Unavailable(_)
+                | crate::realtime::Status::Failed(_)
+        ) {
+            return;
+        }
+        let log = crate::realtime::active_log_path();
+        let mut toasts = Vec::new();
+        // 先把 worker 已经读到日志、但 GUI 还没来得及轮询的事件处理掉。必须
+        // 先用 `poll()` 排空事件、再取游标：否则 worker 游标已经越过这些行，
+        // 而事件还堆在通道里，退出时就会被当成"已处理"直接丢掉。
+        let pending = self.realtime.poll();
+        self.handle_realtime_detections(pending, true, &mut toasts);
+        // 再补"worker 最后一次读取之后才写进日志"的尾部。用 worker 游标而不是
+        // 从头读整份日志：历史行会被重复隔离/通知（典型是用户刚从隔离区恢复
+        // 的文件，会在退出瞬间又被隔离回去）。
+        let mut cursor = self.realtime.log_cursor();
+        let tail = crate::realtime::read_new_detections(&log, &mut cursor);
+        self.handle_realtime_detections(tail, false, &mut toasts);
+        crate::realtime_agent::spawn(cursor);
     }
 
     fn state_for(&self, kind: ScanKind) -> &ScanPageState {

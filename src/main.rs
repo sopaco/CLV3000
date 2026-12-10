@@ -21,6 +21,7 @@ mod notify;
 mod paths;
 mod quarantine;
 mod realtime;
+mod realtime_agent;
 mod realtime_service;
 mod scan;
 mod single_instance;
@@ -33,6 +34,13 @@ mod widgets;
 use cli::parse_scan_path;
 
 fn main() {
+    // 后台代理必须在单实例锁之前分流：它是 GUI 退出后留下的 headless 进程，
+    // 若继续往下走会撞上"已经有实例在运行"直接退出。代理只做文件隔离与通知，
+    // 不创建任何窗口。
+    if realtime_agent::is_agent_invocation() {
+        realtime_agent::run(cli::parse_agent_cursor());
+    }
+
     // 第二个实例启动时不能简单退出：把扫描请求（`--scan-path`）或「显示窗口」请求
     // 转发给已经在跑的那个实例（见 `single_instance::forward_*`）。所以要在
     // `acquire()` 之前先解析好扫描路径。
@@ -51,6 +59,11 @@ fn main() {
         }
         return;
     }
+
+    // 上一次退出留下的后台代理可能还在读改写 config.toml（新增隔离记录）。
+    // 必须在 `App::new` 加载配置之前请它退出，否则 GUI 的整文件保存会把代理
+    // 刚写入的隔离记录覆盖掉。
+    realtime_agent::stop_running();
 
     // 事件驱动的 UI 唤醒通道（IPC 请求 → 转发线程 → request_repaint）。
     // 必须在 eframe 会话启动之前初始化。

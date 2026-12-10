@@ -28,6 +28,20 @@ pub fn send(title: &str, body: &str, urgent: bool) {
         .spawn();
 }
 
+/// 通知里只显示路径尾部：正文宽度有限，一条 `/home/...` 的完整路径会把病毒名
+/// 挤出可视区。实时监控的 GUI 与后台代理共用，避免两处文案长度不一致。
+pub fn shorten_path(path: &str) -> String {
+    const MAX: usize = 60;
+    if path.chars().count() <= MAX {
+        return path.to_string();
+    }
+    let tail: String = {
+        let rev: Vec<char> = path.chars().rev().take(MAX - 1).collect();
+        rev.into_iter().rev().collect()
+    };
+    format!("…{tail}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
