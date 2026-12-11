@@ -1,11 +1,11 @@
 ---
 type: project
 project: clv3000
-title: CLV3000
+title: clv3000
 source: .
 ---
 
-# CLV3000
+# clv3000
 
 
 
@@ -19,41 +19,50 @@ source: .
 
 ## Structure
 
+  - packaging/
+    - build-deb.sh
+  - Cargo.toml
+  - LICENSE
+  - Cargo.lock
+  - build.rs
+  - README.md
   - AGENTS.md
   - assets/
+    - snapshots/
     - backgrounds/
     - icons/
     - introduce_clv3000.png
-    - snapshots/
-  - build.rs
-  - Cargo.lock
-  - Cargo.toml
   - CLAUDE.md
-  - LICENSE
-  - README.md
-  - scripts/
-    - bundle-macos.sh
   - src/
-    - about_dialog.rs
-    - app/
+    - notify.rs
     - autostart.rs
-    - clamav_info.rs
-    - clv3000_plus.rs
-    - config.rs
-    - context_menu.rs
+    - auto_scan.rs
     - icons.rs
+    - app/
+    - folder_picker.rs
+    - bin/
+    - config.rs
+    - lib.rs
+    - realtime.rs
     - icon_data.rs
-    - lifecycle.rs
-    - localtime.rs
-    - macos_reopen.rs
-    - main.rs
-    - paths.rs
-    - quarantine.rs
-    - scan/
-    - single_instance.rs
     - sysmon.rs
+    - paths.rs
     - theme.rs
-    - tray.rs
+    - realtime_service.rs
+    - clamav_info.rs
     - wakeup.rs
+    - scan/
+    - agent_client.rs
+    - freshclam.rs
+    - ftsfix.c
+    - about_dialog.rs
+    - realtime_view.rs
+    - localtime.rs
+    - main.rs
+    - agent.rs
+    - securenet.rs
+    - quarantine.rs
+    - system_setup.rs
     - widgets.rs
-    - windows_chrome.rs
+    - cli.rs
+    - single_instance.rs

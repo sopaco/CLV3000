@@ -7,132 +7,126 @@ source: .
 
 ## 项目概览
 
-CLV3000 是面向 Windows 与 macOS 的便携式按需杀毒扫描器，使用 Rust 编写，由 ClamAV 驱动。面向应急/救援场景：从 U 盘直接运行、免安装，发现可疑行为后立即扫描，再隔离或忽略结果。使用者包括终端用户、IT 运维和离线救援人员（在 WinPE 或脚本中通过 `--scan-path` 调用）。
+CLV3000 是一个 Rust 编写的**系统级安全防护**开源免费桌面应用，以 ClamAV 为检测引擎，面向 Linux（Debian/Ubuntu 为主，兼容非 systemd 环境的降级路径）。具备驱动级高性能实时监控、闪电杀毒、全盘杀毒、家庭网络净化，检出后支持隔离、还原、删除、忽略与 SecureNet DNS 过滤。
 
-关键约束：**便携优先**（路径相对可执行文件解析）；**流水线架构**（枚举 → 预过滤 → ClamAV 子进程 → UI 事件）；**非阻塞 GUI**（后台线程 + `ScanEvent` 通道）；**小体积发布**（`opt-level = "s"`、LTO、strip）。不是实时/常驻防护：扫描由用户发起，或由用户显式开启的自动计划（开机、每周定时、病毒库更新后）触发。
+关键约束：
+
+- **进程分离是硬约束**：GUI 不直接执行任何 ClamAV 操作，全部由常驻代理 `clv3000-agent` 通过 Unix socket IPC 完成；GUI 关闭后防护与定时调度必须继续生效。
+- **不允许「假干净」**：超过大小上限、读不到的文件必须计为 `skipped` / `incomplete`，不得静默报 OK。
+- **低端机友好**：release 用 `opt-level="s"` + `lto` + `panic=abort` + `strip`，缓存有容量与 TTL 上限。
+- 不捆绑 ClamAV 二进制，优先使用 apt 安装的发行版包。
 
 ## 架构设计
 
-| 容器 | 分层 | 职责 |
-|------|------|------|
-| App UI | 表现层 + 应用层 | egui 页面、`AppCore`/`ScanPageState`、设置、病毒库视图、关于独占窗口 |
-| Auto Scan Scheduler | 应用层 | 开机/定时/更新后自动扫描的到点判定与去重 |
-| Scan Engine | 领域层 | 路径枚举、预扫缓存/签名、ClamAV 封装 |
-| Threat Management | 领域层 | 隔离区、忽略列表、还原 |
-| Persistence | 基础设施层 | TOML 配置、TSV 扫描缓存、路径解析 |
-| Platform Layer | 基础设施层 | 托盘、单实例 IPC、开机自启、右键菜单 |
-| ClamAV | 外部子进程 | 可执行文件旁的 `clamscan` / `freshclam` |
+两个可执行目标共用同一个库 crate（`src/lib.rs`），形成「GUI 客户端 + 特权代理」的经典双进程分层。
 
-**模式：** 带类型事件的扫描流水线；`ScanPhase` 状态机（Idle → Enumerating → Scanning → Done）；`AppCore::poll_background` 每帧轮询自动更新与自动扫描计划（内部节流）；生命周期视图对账（主窗 / 托盘 / 关于独占窗口，切换视口可见性与尺寸）；`#[cfg(...)]` 平台策略，Linux 下用 mock 支持 UI 预览；单实例锁 + 扫描/显示请求转发。
+| 容器 | 职责 | 入口 |
+|---|---|---|
+| `clv3000`（GUI） | eframe/egui 渲染与交互、单实例转发、只读镜像代理状态 | `src/main.rs` → `src/app/app_shell.rs` |
+| `clv3000-agent`（代理） | **唯一**拥有 clamscan/freshclam/clamd/clamonacc、自动扫描与自动更新调度、实时检出处置 | `src/bin/clv3000-agent.rs` → `src/agent.rs::run` |
+| 共享 lib | 配置、路径、扫描编排、缓存、隔离、系统集成 | `src/lib.rs` |
 
-**主要依赖：** eframe/egui 0.36（glow）、sysinfo、walkdir、blake3、muda/tray-icon、windows crate（Win32）、objc2（macOS）；测试用 egui_kittest 0.36.1。
+分层（自上而下）：
 
-```
-User/CLI → lifecycle (main.rs) → App UI ←ScanEvent— Scan thread
-                                    ↓   ↑            ↓
-                         AppCore 自动扫描调度   quick_scan/full_scan
-                                    ↓                  ↓
-                            config/quarantine   engine (prescan → clamscan)
-```
+- **表现层** `src/app/`：`app_shell.rs`（`App` 与 `eframe::App` 实现）、`chrome.rs`（无边框自绘标题栏与缩放手柄）、`pages/`（Dashboard / Scan / VirusDb / SecureNet / History 页面渲染）、`settings.rs`（设置页）、`core/`（跨帧业务状态 `AppCore` 与各页子状态）、`events.rs`（转发请求消费）。
+- **领域服务层** `src/scan/`（引擎适配 + 目标枚举 + 缓存）、`src/realtime.rs`、`src/quarantine.rs`、`src/securenet.rs`、`src/freshclam.rs`、`src/auto_scan.rs`。
+- **平台集成层** `src/paths.rs`、`src/config.rs`、`src/system_setup.rs`、`src/realtime_service.rs`、`src/autostart.rs`、`src/single_instance.rs`、`src/wakeup.rs`、`src/notify.rs`、`src/sysmon.rs`。
+- **IPC 层** `src/agent.rs`（协议 + 服务端）/ `src/agent_client.rs`（客户端 + 订阅线程）。
+
+主要依赖方向：`app/*` → `agent_client` / `realtime_view` / `config` / `sysmon`；`agent` → `scan` / `realtime` / `freshclam` / `quarantine` / `auto_scan` / `config`；`scan` → `paths` / `config` / `cache`。GUI 与代理之间**无共享内存**，只有 socket 上逐行 JSON。
 
 ## 模块地图
 
 | 模块 | 职责 | 主要路径 |
-|------|------|----------|
-| app | UI 外壳、页面路由、扫描编排、设置 | `src/app/`, `src/app/app_shell.rs`, `src/app/pages/` |
-| app/core | 跨帧状态：路由、配置、扫描阶段、设置页、病毒库、自动扫描调度 | `src/app/core/` |
-| about | 托盘触发的「关于」独占窗口；预留主窗内覆盖层模态 | `src/about_dialog.rs` |
-| scan | 枚举、引擎流水线、内容缓存、Authenticode 跳过 | `src/scan/` |
-| quarantine | 威胁文件移入隔离区；还原 | `src/quarantine.rs` |
-| persistence | 用户配置（TOML）与便携路径布局 | `src/config.rs`, `src/paths.rs` |
-| lifecycle | CLI 解析、启动模式、运行/托盘切换 | `src/lifecycle.rs`, `src/main.rs` |
-| platform | 托盘、IPC、开机自启、资源管理器右键菜单、唤醒 | `src/tray.rs`, `src/single_instance.rs`, `src/autostart.rs`, `src/context_menu.rs`, `src/wakeup.rs` |
-| system-integration | ClamAV 探测、病毒库更新（freshclam）、版本查询 | `src/app/freshclam.rs`, `src/clamav_info.rs`, `src/app/core/virus_db.rs` |
-| ui-infra | 主题、控件、图标与品牌图、资源监视、平台窗口外壳 | `src/theme.rs`, `src/widgets.rs`, `src/icons.rs`, `src/icon_data.rs`, `src/sysmon.rs`, `src/windows_chrome.rs`, `src/app/chrome.rs` |
-| ui-testing | 无头 egui_kittest 测试与 PNG 视觉预览 | `src/app/ui_preview.rs`, 组件同文件 `mod tests` |
-| build/packaging | macOS 打包脚本、Windows 资源 | `build.rs`, `scripts/bundle-macos.sh` |
+|---|---|---|
+| 代理与 IPC 协议 | `Request`/`Response`/`AgentEvent`、socket 服务端、心跳、订阅推送 | `src/agent.rs`, `src/agent_client.rs`, `src/bin/clv3000-agent.rs` |
+| 扫描引擎适配 | 一次性 spawn `clamscan`（`--file-list` 临时文件、`-v --stdout`）、看门狗取消、clamd 后端选择 | `src/scan/engine.rs`, `src/scan/clamd.rs` |
+| 扫描目标枚举 | 闪电扫描读 `/proc/<pid>/{exe,maps}`
+ 按 inode 去重；全盘扫描按挂载表 + 风险类型过滤并边遍历边写盘 | `src/scan/quick_scan.rs`, `src/scan/full_scan.rs` |
+| 文件基因缓存 | BLAKE3 内容哈希 → 上次结果；绑定 `db_revision` + TTL + LRU 上限；路径索引加速 | `src/scan/cache.rs` |
+| 实时防护 | `clamonacc` 生命周期（`pkexec` 或 systemd unit）、fanotify 特权的现实约束、快照与去重键 | `src/realtime.rs`, `src/realtime_service.rs`, `src/realtime_view.rs`, `src/ftsfix.c` |
+| GUI 壳与状态 | `App` 装配、`AppCore` 跨帧状态、代理事件分发、托盘/转发的等价处理、Toast | `src/app/app_shell.rs`, `src/app/core/`, `src/app/events.rs` |
+| GUI 页面与设置 | 五大页面渲染、设置页分 tab、历史展开、窗口尺寸持久化 | `src/app/pages/`, `src/app/settings.rs`, `src/app/chrome.rs` |
+| 配置与路径 | `config.toml` 读写与 `flock` 跨进程锁、历史记录上限、XDG 目录解析 | `src/config.rs`, `src/paths.rs`, `src/localtime.rs` |
+| 威胁处置 | 隔离区搬移（blake3 命名）、还原、永久删除、失败可回退 | `src/quarantine.rs` |
+| 病毒库与系统依赖 | `freshclam` 提权执行与服务避让、apt 安装引导、组件探测 | `src/freshclam.rs`, `src/system_setup.rs`, `src/clamav_info.rs` |
+| SecureNet | `/etc/resolv.conf` 三档预设读写、备份与恢复、提权方案 `CommandPlan` | `src/securenet.rs`, `src/app/core/securenet.rs` |
+| 平台集成与 UI 基建 | XDG 自启动、单实例 socket、事件驱动重绘、桌面通知、资源采样、主题/图标/控件 | `src/autostart.rs`, `src/single_instance.rs`, `src/wakeup.rs`, `src/notify.rs`, `src/sysmon.rs`, `src/theme.rs`, `src/widgets.rs`, `src/icons.rs`, `src/cli.rs` |
 
 ## 核心流程
 
-### 1. 应用启动与第二实例转发
+### 1. 手动闪电扫描
 
-1. 解析 CLI（`--tray-only`、`--show`、`--scan-path`，Windows 专用 `--force-quarantine` 在单实例检查前直接执行提权隔离子进程并退出）。
-2. 尝试 `single_instance::acquire`；若锁被占用，则把扫描/显示请求写入 IPC（Windows：`scan_request.txt` + 事件；macOS：Unix socket）后退出，转发失败时提示“已在运行”。
-3. 初始化 `wakeup`、启动请求监听线程、构建系统托盘。
-4. 解析 `InitialMode`（`ShowWindow` / `TrayOnly` / `QuickScan` / `About` / `ScanPath`）；Windows 托盘启动时在 eframe 之外运行 Win32 消息循环（`wait_in_tray`），避免闪窗；托盘菜单「关于」以 `About` 模式启动。
-5. 启动 `eframe::run_native`，用 `&egui::Context` 构造 `App`；`TrayOnly` 与 `About` 均以隐藏姿态创建，首帧由 `reconcile_lifecycle` 对账可见性与视口尺寸（主窗 900×600、关于窗 480×512），之后每帧 `App::logic` 调用 `AppCore::poll_background` 处理自动更新与自动扫描。
-6. 关闭关于独占窗（OK / Esc / 标题栏关闭）后：原为托盘模式则 `hide_to_tray` 回到托盘，否则恢复主窗尺寸。
+1. 用户在扫描页点 Start，`AppCore` 通过 `agent_client::request_scan` 发送 `Request::StartScan{kind: Quick, trigger, ...}`；若代理不可达，先 `ensure_running()` 尝试拉起同目录 `clv3000-agent`。
+2. 代理在后台线程起 `quick_scan::run`：`snapshot_pids()` 快照全部 PID，逐个读 `/proc/<pid>/exe` 与 `maps`，以 `(st_dev, st_ino)` 去重（防止 snap 多路径重复扫描），先算出确切总数以便 UI 画进度环。
+3. 路径列表交给 `engine::run`：按 `DatabaseProfile` 选病毒库文件，通过 `--file-list=<临时文件>` 一次性提交 `clamscan`（或走 `clamdscan` 加速）。
+4. `-v --stdout` 的每行输出被解析为 `ScanEvent::{Progress, Threat, Incomplete, Skipped}`，经 `tx` 回到代理主循环。
+5. 代理把 `ScanEvent` 转成 `AgentEvent` 推给所有订阅者；GUI 侧 `poll_background` 消费并刷新 `ScanPageState`，同时 `wakeup::wake()` 触发重绘。
+6. 扫描结束写 `ScanRecord` 进 `config.toml`（含 `threats_found` / `unresolved` / `cancelled` 等），用户按 `ScanAction`（Quarantine / Delete / Report）处置。
 
-### 2. 闪电扫描
+### 2. 全盘扫描与取消/暂停
 
-1. 用户触发闪电扫描；`ScanPageState` 启动带取消标志的后台线程。
-2. `quick_scan::run` 快照进程列表、枚举已加载模块/DLL，去重路径。
-3. 发出 `ScanEvent::Enumerating` / `ScanStarted`，以 `PathSource::InMemory` 进入引擎。
-4. `engine::prescan` 并行检查 blake3 缓存与代码签名；命中时直接发 `FileScanned`。
-5. 剩余路径批量写入临时文件列表，启动单个 `clamscan` 子进程，逐行解析 stdout 为事件。
-6. UI 通过 `apply_scan_event` 更新状态；`ScanPhase` 进入 Done，威胁可隔离/忽略。
+1. `full_scan::run` 解析挂载表，启动盘固定为 `/`，可移动盘从 `/proc/self/mounts` 识别，剪掉网络挂载与内核虚拟文件系统。
+2. walk 阶段用 `WalkListWriter` **边发现边追加写临时文件**，内存只保留计数器；每累计约 100 个文件上报一次 `WalkProgress`。
+3. walk 完成后 `engine` 读回路径列表，分块给多个 worker 做预筛与缓存查询，命中者直接复用结果，未命中者入批扫描。
+4. 取消：GUI 发 `CancelScan`，代理置位 `CancelFlag`，看门狗线程 kill 子进程，stdout 管道关闭后读取循环自然退出；暂停/恢复用 `SIGSTOP` / `SIGCONT`。
 
-### 3. 全盘扫描
+### 3. 实时防护启动与检出处置
 
-1. 用户启动全盘扫描；是否包含可移动盘由 `AppConfig.scan_removable_drives` 决定。
-2. `full_scan::run` 遍历固定磁盘，通过 `WalkListWriter` 流式写入临时文件（避免 10 万+ 路径常驻内存）。
-3. 枚举阶段发出 `WalkProgress`；随后复用引擎预扫 → 单批 `clamscan`。
-4. 结果写入配置（`last_full_scan`）与 TSV 缓存，供后续复扫。
+1. 用户在设置页启用：GUI 发 `Request::Realtime{action: Start}`；代理 `RealtimeManager` 先做环境预检（`clamonacc` 与系统 `clamd` 是否安装、polkit 是否可用）。
+2. systemd 可用时走 `realtime_service`：写入 unit 与配置到 `/etc/clv3000`（root 拥有、用户只读）、日志到 `/var/log/clv3000`，参数以 base64 传递避免 root shell 解释路径；不可用时退回 `pkexec` 逐次拉起 `clamonacc`。
+3. 代理后台 worker 独占子进程与日志游标，定期（5s）刷新挂载表以发现新插入的 U 盘；状态机 `NotInstalled / Unavailable / Off / Starting / Running / Degraded / Failed` 通过快照推送 GUI。
+4. 检出上报后代理执行 `handle_detection`：按 `path|virus` 去重键入库（写历史 `ScanRecord` 风格的实时条目）、按配置隔离并 `notify::send` 通知（正文只含计数，不带路径/病毒名）。
 
-### 4. 自动扫描调度（开机 / 定时 / 更新后）
+### 4. 病毒库更新与自动调度
 
-1. `AutoScanState` 挂在 `AppCore`，由 `poll_background` 每帧询问；时间判定节流为 10 秒一次。
-2. 开机扫描：启动 5 秒后若 `auto_scan_on_boot` 开启则触发一次（每次运行仅一次）。
-3. 定时扫描：`ScheduleConfig` 用星期位掩码（bit0=周一）+ 时/分描述；到点后 5 分钟宽限窗口内补扫，同一天同一档位用日期戳去重。
-4. 病毒库更新：`freshclam` 成功后若 `auto_scan_after_update` 开启则触发；自动检查每次运行只发起一次。
-5. `start_auto_scan` 在已有扫描运行时跳过；定时计划按 `scan_full` 选择全盘/闪电，其余两种固定闪电扫描，并通过 Toast 提示触发来源。
+1. 代理启动 30s 后首次检查更新，此后每 24h 一次；**启动失败**（如未装 freshclam）改为 1h 重试，避免用户装好后白等一天。
+2. `freshclam::run_freshclam` 先记录数据库目录签名，检测 `clamav-freshclam.service` 是否活跃——活跃则先停服务、同步执行 freshclam、再拉起，避免抢 `/var/lib/clamav` 锁；apt 版需 `pkexec` 提权。
+3. 用跑前/跑后目录签名比对区分 `Updated` 与 `AlreadyUpToDate`（freshclam 在「已是最新」时也返回 0）。
+4. 更新成功后 `db_revision` 变化，`scan/cache.rs` 中所有旧条目自动按未命中处理，保证新签名能重新判定旧缓存为干净的文件。
+5. `auto_scan::AutoScanState::due` 依据配置决定开机扫描/定时扫描，`mark_started` 记录，触发来源写入 `ScanTrigger` 使历史可审计。
 
 ## 技术选型
 
-- **语言：** Rust 2024 edition（v0.7.8）
-- **GUI：** eframe 0.36 + egui 0.36（glow 后端，默认字体）
-- **测试：** egui_kittest 0.36.1（dev-dependency，`snapshot` feature）；组件同文件无头 UI 测试；`src/app/ui_preview.rs` 将真实 `App` 的 18 个状态（含关于独占窗口）渲染为 `target/ui_preview/*.png`（`#[ignore]`）
-- **扫描引擎：** ClamAV 子进程（`clamscan`、`freshclam`）——不走 libclamav FFI
-- **进程枚举：** sysinfo；Windows Toolhelp32 通过 `windows` crate
-- **签名预过滤：** Windows WinVerifyTrust / macOS codesign（`src/scan/authenticode.rs`）
-- **内容缓存：** blake3 哈希，扁平 TSV，按病毒库修订号做 TTL
-- **持久化：** TOML（`serde` + `toml`）保存配置；TSV 保存扫描缓存
-- **时间：** Windows `GetLocalTime`；非 Windows 用 `SystemTime` + Howard Hinnant 公历换算（UTC，仅预览用），`Timestamp::weekday` 支持定时计划
-- **系统集成：** tray-icon、muda 菜单；Win32 注册表；macOS LaunchAgents + objc2
-- **发布：** `opt-level = "s"`、LTO、`panic = "abort"`、strip；winresource 写入 Windows 元数据
-- **开发基础设施：** Terrain 知识库 `.terrain/`；CodeGraph 索引 `.codegraph/`
+- **语言/构建**：Rust `edition = "2024"`，`version 0.7.8`；`build.rs` 在 Linux 上用系统 `cc` 编译 `src/ftsfix.c` 为 `libclv3000_ftsfix.so`（`has_ftsfix` cfg），失败降级不阻断构建。
+- **GUI**：`eframe 0.36.1`（`glow` 后端，显式启用 `x11` + `wayland`）、`egui 0.36.1`；无原生标题栏，边框热区自绘；`image 0.25`（仅 png）加载图标。
+- **序列化/配置**：`serde` + `serde_json`（IPC 逐行 JSON）、`toml 1.1`（`config.toml`，新增字段一律 `#[serde(default)]` 保兼容）。
+- **文件遍历/哈希**：`walkdir 2.5`、`blake3 1`（内容哈希「文件基因」、隔离文件名）。
+- **系统信息**：`sysinfo 0.39.6`（CPU/内存采样）、`libc`（`localtime_r` 等）、`directories 6`（XDG 目录）。
+- **测试**：`egui_kittest 0.36.1`（`snapshot` 特性）做无头 UI 渲染与视觉回归，CPU 光栅化，不进 release。
+- **发布/分发**：`packaging/build-deb.sh` 生成 `.deb`；release profile 体积优先（`opt-level="s"`、`lto=true`、`codegen-units=1`、`panic="abort"`、`strip=true`）。
+- **外部程序**：ClamAV 全家桶（`clamscan` / `freshclam` / `clamd` / `clamdscan` / `clamonacc`）、`pkexec`、`systemctl`、`apt-get`、`notify-send`。
 
 ## 系统边界
 
-| 边界 | 参与者 / 系统 | 接口 | 信任模型 |
-|------|----------------|------|----------|
-| ClamAV 引擎 | 外部子进程 | 启动 `clamscan`/`freshclam`；位于 `<exe>/clamav/` 或 macOS `Contents/Resources/clamav/` | 受信任的扫描权威；引擎缺失时 UI 报错、不崩溃 |
-| 本地文件系统 | 操作系统 | 读取扫描目标；写入隔离区、缓存 TSV、临时文件列表 | 用户文件；错误以 Toast/`ScanEvent::Error` 呈现 |
-| 用户配置 | Windows `%APPDATA%/CLV3000/config.toml`；macOS `~/Library/Application Support/CLV3000/` | TOML：忽略/隔离记录、扫描历史、可移动盘/自动更新/自动扫描计划等设置 | 应用自有；不加密 |
-| 系统本地时钟 | 操作系统 | `GetLocalTime` / `SystemTime`；定时扫描按本地星期几与时刻判定 | 信任系统时钟；时间异常只会导致不触发或宽限窗口内补触发 |
-| CLI | 用户 / 资源管理器 / 脚本 | `--tray-only`、`--show`、`--scan-path`、`--force-quarantine`（Windows UAC 内部助手） | `--force-quarantine` 不面向直接用户 |
-| 单实例 IPC | 第二个进程 | 互斥量 + 事件 + `scan_request.txt`（Windows）；`clv3000.sock`（macOS） | 仅同用户本地 |
-| 注册表 / LaunchAgents | 设置页开关 | 开机自启（`--tray-only`）；资源管理器右键菜单（Windows） | 需用户通过设置页授权 |
-| 环境变量 | 仅开发者 | `CLV3000_ALLOW_MULTIPLE_INSTANCES` 绕过单实例锁 | 仅调试 |
-
-**范围之外：** 网络/云扫描、常驻实时防护、Linux 生产扫描（Linux 构建使用 mock 供 UI 开发）。
+| 边界 | 交互方式 | 信任与约束 |
+|---|---|---|
+| ClamAV 引擎 | 子进程 `clamscan`（临时 file-list）、本地 socket `clamdscan` | clamscan stdout 是**不可信输入**，解析失败不得升级为「干净」结论 |
+| system clamd | `clamonacc` 必须连系统 clamd（`OnAccessExcludeUname` 需 daemon 与用户不同 uid） | 不用发行版默认配置扫描——其 `MaxFileSize` 过低会导致超限文件直接报 OK |
+| root 特权 | `pkexec` / systemd unit（`/etc/clv3000` 配置、`/var/log/clv3000` 日志） | 用户可写的 `~/.config/CLV3000/config.toml` 仅为「意图」，须经 polkit 授权后才落 `/etc`；参数 base64 传递防注入 |
+| 文件系统 | `/proc/<pid>/{exe,maps}`、`/proc/self/mounts`、`/etc/resolv.conf` | 受保护进程路径在枚举阶段即跳过，不计入 incomplete；写 `/etc/resolv.conf` 前备份为 `.clv3000.bak` |
+| 包管理/服务 | `apt-get` 安装 `clamav` / `clamav-freshclam` / `clamav-daemon`；`systemctl` 停起 `clamav-freshclam` | 缺什么装什么，不整包重装；`/var/lib/clamav` 锁冲突靠先停服务规避 |
+| 桌面集成 | XDG autostart `~/.config/autostart/clv3000-agent.desktop`、`notify-send` | 自启动的是代理而非 GUI；通知失败完全静默，正文不含路径/病毒名 |
+| 本地持久化 | `~/.config/CLV3000/{config.toml, scan_cache.tsv, scan_cache_paths.tsv, scan_cache_deep.tsv, agent.log, agent.pid}`、`clv3000.sock`；运行时目录 `agent.sock` | GUI 与代理都会整文件写 config，用 `flock`（`config.lock`）串行化；socket 放运行时目录以规避 108 字节路径上限 |
+| 浏览器/GUI 会话 | 无 `DISPLAY` / `WAYLAND_DISPLAY` 时不发通知 | 通知为附加反馈，永不阻塞扫描主流程 |
 
 ## 代码映射索引
 
 | 概念 | 位置 | 说明 |
-|------|------|------|
-| 进程入口与 eframe 启动 | `src/main.rs` | 托盘循环、视口、强制隔离助手 |
-| CLI 参数与运行模式 | `src/lifecycle.rs` | `InitialMode`、`RunMode`、`Lifecycle` |
-| 便携路径解析 | `src/paths.rs` | `exe_dir`、`clamscan_path`、病毒库目录 |
-| 用户配置 | `src/config.rs` | `AppConfig`、`ScheduleConfig`、忽略/隔离记录、自动扫描开关 |
-| 扫描事件类型 | `src/scan/mod.rs` | `ScanEvent`、`ScanKind`、`Threat`、`PathSource` |
-| ClamAV 子进程封装 | `src/scan/engine.rs` | 预扫、批量 clamscan、取消看门狗 |
-| 内容缓存与签名跳过 | `src/scan/cache.rs`, `src/scan/authenticode.rs` | `ScanCache`、不可变 `CacheSnapshot`、受信任发布者判断 |
-| 闪电/全盘枚举 | `src/scan/quick_scan.rs`, `src/scan/full_scan.rs` | 进程模块枚举；磁盘遍历与流式路径列表 |
-| 扫描 UI 状态机 | `src/app/core/scan_state.rs` | `ScanPhase`、`apply_scan_event`、`threats_modal_open` |
-| 自动扫描调度 | `src/app/core/auto_scan.rs` | `AutoScanState`、开机/定时/更新后触发与去重 |
-| 应用外壳与导航 | `src/app/app_shell.rs`, `src/app/chrome.rs`, `src/app/mod.rs`, `src/about_dialog.rs` | `App`、标题栏/侧栏/资源条、`Page` 路由、关于独占窗口 |
-| 页面与威胁弹窗 | `src/app/pages/` | 仪表盘、扫描页、病毒库页、设置页；`threats_modal` |
-| 病毒库更新与版本查询 | `src/app/freshclam.rs`, `src/app/core/virus_db.rs`, `src/clamav_info.rs`, `src/app/pages/virus_db.rs` | freshclam 编排、自动检查、版本展示（关于窗经 `ClamAvInfo` 进程内缓存） |
-| 平台集成 | `src/quarantine.rs`, `src/single_instance.rs`, `src/tray.rs`, `src/wakeup.rs`, `src/autostart.rs`, `src/context_menu.rs` | 隔离/还原、IPC、托盘、唤醒、自启、右键菜单 |
-| UI 基础设施与视觉预览 | `src/theme.rs`, `src/widgets.rs`, `src/icons.rs`, `src/icon_data.rs`, `src/app/ui_preview.rs` | 设计令牌、复用控件（主/次操作按钮）、图标、主题仅启动时应用、18 状态无头预览 |
+|---|---|---|
+| 双进程边界声明 | `src/lib.rs:1`, `src/main.rs:1`, `src/agent.rs:1` | 三处模块文档共同定义「谁拥有 ClamAV」 |
+| IPC 协议定义 | `src/agent.rs`（`Request` / `Response` / `AgentEvent` / `RealtimeAction`） | 逐行 JSON，订阅连接长驻 |
+| 代理主循环与调度常量 | `src/agent.rs`（`IDLE_TICK` / `SCAN_TICK` / `AUTO_UPDATE_INTERVAL`） | 扫描中缩短 tick 以推快进度 |
+| GUI 客户端 | `src/agent_client.rs` | `send` 5s 读超时；订阅连接**不设**读超时 |
+| 扫描事件类型 | `src/scan/mod.rs`（`ScanKind` / `ScanTrigger` / `IncompleteReason` / `Threat`） | `Inaccessible` 可重试、`TooLarge` 不可重试 |
+| 引擎调用与取消看门狗 | `src/scan/engine.rs` | 一次 spawn + `--file-list`；`--scan-elf=yes`、`--scan-pe=no` |
+| 病毒库档位 | `src/config.rs`（`DatabaseProfile`: `Daily` / `Full` / `Bytecode`） | 仅作用于按需扫描，不影响系统 clamd |
+| 处置动作 | `src/config.rs`（`ScanAction`: `Quarantine` / `Delete` / `Report`） | 仅对用户主动发起的扫描生效 |
+| 缓存键与失效 | `src/scan/cache.rs`（`db_revision` + `TTL_SECS` + `MAX_ENTRIES`） | 库版本变化即全量失效 |
+| 隔离命名规则 | `src/quarantine.rs`（`quarantine_file`） | `blake3(路径+时间戳)` 前 16 位 + `.quarantined`，不保留原扩展名 |
+| 实时状态机 | `src/realtime.rs`（`Status`） | `Degraded` 与 `Failed` 必须区分，避免误清用户授权 |
+| systemd 单元与安全边界 | `src/realtime_service.rs`（`SERVICE_NAME`, `unit_text`, `install_script`） | 配置/日志落 `/etc/clv3000`、`/var/log/clv3000` |
+| fts 兼容垫片 | `src/ftsfix.c`, `build.rs` | 修正 glibc ≥ 2.44 `fts_children()` 语义导致的 clamonacc 目录树失效 |
+| 路径解析 | `src/paths.rs`（`clamscan_path` / `agent_socket` / `app_data_dir` / `quarantine_dir`） | `<exe>/clamav/` 便携布局优先于 PATH 兜底 |
+| 单实例与请求转发 | `src/single_instance.rs`, `src/cli.rs`, `src/wakeup.rs` | `--scan-path` / `--show` 经 `clv3000.sock` 转发 |
+| 页面与状态骨架 | `src/app/mod.rs`（`Page`）、`src/app/core/mod.rs`（`AppCore`）、`src/app/pages/` | 状态跨帧保留，切页不丢 |
