@@ -351,7 +351,7 @@ pub(super) fn sidebar(ui: &mut egui::Ui, _ctx: &egui::Context, app: &mut App) {
         },
         SidebarItem {
             page: Page::History,
-            label: "Scan History",
+            label: "History",
             draw: |p, r, s| icons::clock(p, r, s),
         },
         SidebarItem {

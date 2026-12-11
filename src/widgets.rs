@@ -841,18 +841,100 @@ pub enum ThreatAction {
 /// 常量——两边各写一份 14.0 迟早会漂移。
 const PILL_H_PAD: f32 = 14.0;
 
-/// 威胁卡片上"隔离"/"忽略"用的小胶囊按钮。不用 `egui::Button` 是因为想让两个按钮
-/// 的尺寸/圆角/居中方式完全统一可控（`egui::Button` 默认样式在深色红卡片背景上
-/// 对比度不太对，两个按钮风格也不一致）。`filled=true` 是红底白字的"隔离"，
-/// `filled=false` 是描边的"忽略"。`pub(crate)`：设置页（`app/settings.rs`）的
-/// "还原/删除/移除"按钮复用同一套样式，不重新造一套。
+/// 小胶囊按钮的语义配色。
+///
+/// 最初 `pill_button` 只服务威胁卡的"隔离/忽略"，所以只有一套红底/红边配色。
+/// 后来设置页、仪表盘把它当通用小按钮复用，中性的 "Configure"、正向的
+/// "Enable now" 全被染成危险色——红边在深色界面里读作"这是破坏性动作"，
+/// 和按钮实际语义相反（2026-12 用户反馈仪表盘的 Configure 看着不对）。
+/// 现在按语义拆开：只有真正的破坏性动作才用红。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PillTone {
+    /// 破坏性动作（隔离/删除）：红底或红边。
+    Danger,
+    /// 一屏里唯一的推进动作（"Enable now"）：品牌蓝实底 + 白字。
+    Primary,
+    /// 常规次要动作（"Configure"/"Review"/"Not now"）：透明底 + BORDER 描边。
+    Neutral,
+}
+
+/// 威胁卡片上"隔离"/"忽略"用的小胶囊按钮（危险配色）。不用 `egui::Button` 是因为
+/// 想让两个按钮的尺寸/圆角/居中方式完全统一可控（`egui::Button` 默认样式在深色
+/// 红卡片背景上对比度不太对，两个按钮风格也不一致）。`filled=true` 是红底白字的
+/// "隔离"，`filled=false` 是红边描边的"忽略"。
+///
+/// 非危险动作请用 `pill_button_tone(..., PillTone::Neutral/Primary)`——不要拿这个
+/// 函数画中性按钮，否则会出现红边 "Configure" 这种语义错乱。
 pub(crate) fn pill_button(ui: &mut Ui, label: &str, filled: bool) -> bool {
+    pill_button_tone(ui, label, filled, PillTone::Danger)
+}
+
+/// `pill_button_tone` 的配色决策（纯函数，便于单测回归——"中性的 Configure
+/// 又变回红边"这种事不能再靠肉眼发现）。
+fn pill_colors(tone: PillTone, filled: bool, hovered: bool) -> (Color32, Stroke) {
+    match (tone, filled) {
+        // 危险实底按钮用 RED_ACTION（深一档，白字 ≥4.5:1），不用状态红 RED。
+        (PillTone::Danger, true) => (
+            if hovered {
+                colors::RED_ACTION_HOVER
+            } else {
+                colors::RED_ACTION
+            },
+            Stroke::NONE,
+        ),
+        (PillTone::Danger, false) => (
+            if hovered {
+                colors::BG_CARD
+            } else {
+                Color32::TRANSPARENT
+            },
+            Stroke::new(1.0, colors::RED_BORDER),
+        ),
+        // 主动作：与 primary_button 同一套品牌蓝，白字实测 5.40:1。
+        (PillTone::Primary, true) => (
+            if hovered {
+                colors::ACCENT_ACTION_HOVER
+            } else {
+                colors::ACCENT_ACTION
+            },
+            Stroke::NONE,
+        ),
+        (PillTone::Primary, false) => (
+            if hovered {
+                colors::ACCENT_BLUE_BG
+            } else {
+                Color32::TRANSPARENT
+            },
+            Stroke::new(1.0, colors::ACCENT_BLUE),
+        ),
+        // 中性：卡片底 + BORDER 描边，和 ghost_button/action_button 同一族。
+        (PillTone::Neutral, true) => (
+            if hovered {
+                colors::ACCENT_BLUE_BG
+            } else {
+                colors::BG_CARD
+            },
+            Stroke::new(1.0, colors::BORDER),
+        ),
+        (PillTone::Neutral, false) => (
+            if hovered {
+                colors::BG_CARD
+            } else {
+                Color32::TRANSPARENT
+            },
+            Stroke::new(1.0, colors::BORDER),
+        ),
+    }
+}
+
+/// 同 `pill_button`，但可指定语义配色（见 `PillTone`）。
+pub(crate) fn pill_button_tone(ui: &mut Ui, label: &str, filled: bool, tone: PillTone) -> bool {
     const V_PAD: f32 = 7.0;
 
-    let text_color = if filled {
-        Color32::WHITE
-    } else {
-        colors::TEXT_SECONDARY
+    let text_color = match (tone, filled) {
+        (PillTone::Danger | PillTone::Primary, true) => Color32::WHITE,
+        (PillTone::Neutral, true) => colors::TEXT_PRIMARY,
+        (_, false) => colors::TEXT_SECONDARY,
     };
     let font_id = FontId::proportional(13.0);
     let galley = ui
@@ -875,22 +957,7 @@ pub(crate) fn pill_button(ui: &mut Ui, label: &str, filled: bool) -> bool {
     interact.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.to_owned())
     });
-    let (fill, stroke) = if filled {
-        // 危险实底按钮用 RED_ACTION（深一档，白字 ≥4.5:1），不用状态红 RED。
-        let fill = if interact.hovered() {
-            colors::RED_ACTION_HOVER
-        } else {
-            colors::RED_ACTION
-        };
-        (fill, Stroke::NONE)
-    } else {
-        let fill = if interact.hovered() {
-            colors::BG_CARD
-        } else {
-            Color32::TRANSPARENT
-        };
-        (fill, Stroke::new(1.0, colors::RED_BORDER))
-    };
+    let (fill, stroke) = pill_colors(tone, filled, interact.hovered());
     let shape = egui::epaint::RectShape::new(
         bg_rect,
         // 圆角走 MD 刻度，不再是胶囊：同一弹窗里 primary_button/action_button
@@ -996,6 +1063,62 @@ pub fn ghost_button(ui: &mut Ui, label: &str, danger_hover: bool) -> bool {
         galley,
         colors::TEXT_SECONDARY,
     ));
+
+    interact.clicked()
+}
+
+/// 页面级 tab 胶囊按钮：当前 tab 用 `ACCENT_BLUE_BG` 填充高亮，跟侧栏 active 态
+/// 同一个视觉语言。设置页与历史页共用同一份实现（不要在页面里各抄一份，否则
+/// 两页的 tab 高度/圆角会漂移）。
+///
+/// 用"量尺寸 + 精确分配 + galley 居中绘制"这套（design skill 坑 1，与
+/// `pill_button_tone` 同源），文字不进 accesskit 树，按钮本身补 `widget_info`：
+/// 否则 kittest 查不到、屏幕阅读器也读不出"这是个可切换的标签页"。
+pub fn tab_button(ui: &mut Ui, label: &str, active: bool) -> bool {
+    const H_PAD: f32 = 16.0;
+    const V_PAD: f32 = 8.0;
+    const FONT_SIZE: f32 = 14.0;
+
+    let text_color = if active {
+        colors::TEXT_PRIMARY
+    } else {
+        colors::TEXT_SECONDARY
+    };
+    let galley = ui.ctx().fonts_mut(|f| {
+        f.layout_no_wrap(
+            label.to_owned(),
+            FontId::proportional(FONT_SIZE),
+            text_color,
+        )
+    });
+    let text_size = galley.size();
+    let desired = Vec2::new(H_PAD * 2.0 + text_size.x, V_PAD * 2.0 + text_size.y);
+
+    let bg_idx = ui.painter().add(egui::Shape::Noop);
+    let (bg_rect, response) = ui.allocate_exact_size(desired, Sense::click());
+    let interact = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    interact.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.to_owned())
+    });
+    let fill = if active {
+        colors::ACCENT_BLUE_BG
+    } else if interact.hovered() {
+        colors::BG_CARD
+    } else {
+        Color32::TRANSPARENT
+    };
+    let shape = egui::epaint::RectShape::new(
+        bg_rect,
+        crate::theme::radius::MD,
+        fill,
+        Stroke::new(1.0, colors::BORDER),
+        egui::epaint::StrokeKind::Inside,
+    );
+    ui.painter().set(bg_idx, egui::Shape::Rect(shape));
+
+    let text_pos = bg_rect.center() - text_size / 2.0;
+    ui.painter()
+        .add(egui::epaint::TextShape::new(text_pos, galley, text_color));
 
     interact.clicked()
 }
@@ -1302,9 +1425,36 @@ pub fn show_toasts(ctx: &egui::Context, toasts: &[Toast]) {
 mod tests {
     //! egui_kittest 驱动**真实**组件的 UI 测试（见 AGENTS.md「UI 代码验证流程」）。
 
-    use super::{ghost_button, primary_button};
+    use super::{PillTone, ghost_button, pill_colors, primary_button};
+    use crate::theme::colors;
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
+
+    /// 中性胶囊按钮不能染成危险红：Configure/Review/Cancel 这类动作用红边，
+    /// 在深色界面里会被读成"破坏性操作"（2026-12 实际反馈）。红只留给
+    /// 隔离/删除；主动作用品牌蓝；其余统一 BORDER 描边。
+    #[test]
+    fn pill_tones_keep_danger_red_exclusive() {
+        let (fill, stroke) = pill_colors(PillTone::Neutral, false, false);
+        assert_eq!(fill, egui::Color32::TRANSPARENT);
+        assert_eq!(stroke.color, colors::BORDER, "中性按钮应为中性描边");
+        assert_ne!(stroke.color, colors::RED_BORDER, "中性按钮不应带危险红边");
+
+        let (fill, stroke) = pill_colors(PillTone::Neutral, false, true);
+        assert_eq!(fill, colors::BG_CARD, "hover 用卡片底提亮");
+        assert_eq!(stroke.color, colors::BORDER);
+
+        let (fill, _) = pill_colors(PillTone::Primary, true, false);
+        assert_eq!(fill, colors::ACCENT_ACTION, "主动作应为品牌蓝实底");
+        let (fill, _) = pill_colors(PillTone::Primary, true, true);
+        assert_eq!(fill, colors::ACCENT_ACTION_HOVER);
+
+        let (fill, stroke) = pill_colors(PillTone::Danger, false, false);
+        assert_eq!(fill, egui::Color32::TRANSPARENT);
+        assert_eq!(stroke.color, colors::RED_BORDER, "危险动作保留红边");
+        let (fill, _) = pill_colors(PillTone::Danger, true, false);
+        assert_eq!(fill, colors::RED_ACTION, "危险实底保留红底");
+    }
 
     /// `ghost_button`（替代扫描页原来的 `ui.link("Cancel Scan")`）的三个约定：
     /// 进 accesskit 树（widget_info，屏幕阅读器/kittest 可查）、hover 手型光标、

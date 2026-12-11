@@ -473,9 +473,7 @@ impl ScanPageState {
                     self.eta = total
                         .filter(|t| *t > scanned && self.speed_per_sec > 0.5)
                         .map(|t| {
-                            Duration::from_secs_f32(
-                                (t - scanned) as f32 / self.speed_per_sec,
-                            )
+                            Duration::from_secs_f32((t - scanned) as f32 / self.speed_per_sec)
                         });
                     self.speed_mark = Some((now, scanned));
                 }

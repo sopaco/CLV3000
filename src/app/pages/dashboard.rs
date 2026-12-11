@@ -9,9 +9,15 @@ use super::super::{App, Page};
 use crate::icons;
 use crate::localtime::Timestamp;
 use crate::theme::colors;
-use crate::widgets::{self, action_button_named_sized, primary_button_named_sized};
+use crate::widgets::{self, PillTone, action_button_named_sized, primary_button_named_sized};
 use eframe::egui;
 use egui::{Color32, Stroke, Vec2};
+
+/// 页面内相邻区块（页头/英雄卡/状态条/信息卡行）之间的竖向间距。
+///
+/// 单一常量而不是每处各写 8/10/14：间距不一致是仪表盘最显眼的"不整齐"
+/// （2026-12 用户反馈"缝隙太大且间隔都不一样"）。
+const SECTION_GAP: f32 = 12.0;
 
 pub(in crate::app) fn dashboard_page(ui: &mut egui::Ui, ctx: &egui::Context, app: &mut App) {
     let today = Timestamp::now();
@@ -27,8 +33,7 @@ pub(in crate::app) fn dashboard_page(ui: &mut egui::Ui, ctx: &egui::Context, app
     egui::ScrollArea::vertical().show(ui, |ui| {
         // 2026-12 收紧竖向节奏：默认 900×600 窗口的内容区只有 ~506px（44 标题栏
         // + 50 资源条），旧版 20/18/14 的页间距叠上 244px 高的英雄卡后，信息卡
-        // 一打开就被资源条切掉、必须先滚动。这里把页首与区块间距压到 10/8，
-        // 配合英雄卡瘦身，让整页在默认尺寸下一屏可见。
+        // 一打开就被资源条切掉、必须先滚动。页首留 10，区块之间统一 SECTION_GAP。
         ui.add_space(10.0);
         widgets::page_header(
             ui,
@@ -37,27 +42,48 @@ pub(in crate::app) fn dashboard_page(ui: &mut egui::Ui, ctx: &egui::Context, app
             "Current protection status",
             |_| {},
         );
-        ui.add_space(10.0);
+        section_gap(ui);
+
         // 首次使用引导：实时防护还没授权时先讲清楚它是什么、给一次授权动作。
         // 展示期间不再重复画下面的实时状态条（同一件事说两遍）。
-        let onboarding = inset_row(ui, |ui| onboarding_card(ui, app));
+        //
+        // 注意：条件不满足时**不要**调用 `inset_row`。`inset_row` 里有一句
+        // `ui.add_space(PAGE_INSET)`，即使内容闭包什么都不画，这个横向行仍会
+        // 留下约 30px 的高度——之前缺组件/已授权时，英雄卡与状态条之间会白出
+        // 一大截，而且有没有这两条时间距还不一样（2026-12 截图实测：
+        // 英雄卡→状态条 58px，状态条→信息卡 19px）。可选行先判条件，再画。
+        let onboarding = onboarding_wanted(app);
         if onboarding {
-            ui.add_space(8.0);
+            inset_row(ui, |ui| onboarding_card(ui, app));
+            section_gap(ui);
         }
+
         // 英雄卡/信息卡行统一：左右各留 PAGE_INSET 的整行容器（Frame 默认只包
         // 内容那么大，不撞满宽度的话卡片会收缩成内容宽，也吃不到页边距）。
         inset_row(ui, |ui| hero_card(ui, app));
-        ui.add_space(8.0);
+        section_gap(ui);
+
         // 依赖自检条：缺组件时排在英雄卡下方，比设置页深处的开关更容易发现。
-        if inset_row(ui, |ui| setup_strip(ui, app)) {
-            ui.add_space(8.0);
+        // 组件齐全时整行跳过（原因同上：空行会占位、把间距撑得忽大忽小）。
+        let missing = missing_components(app);
+        if !missing.is_empty() {
+            inset_row(ui, |ui| setup_strip(ui, app, &missing));
+            section_gap(ui);
         }
+
         if !onboarding {
             inset_row(ui, |ui| realtime_strip(ui, app));
-            ui.add_space(8.0);
+            section_gap(ui);
         }
         inset_row(ui, |ui| stat_cards(ui, app, &today));
     });
+}
+
+/// 区块间距：父布局在相邻子控件之间已经自动插入 `item_spacing.y`（主题里 10），
+/// 这里只补到 `SECTION_GAP`，避免"显式 add_space + 隐含间距"叠成两倍。
+fn section_gap(ui: &mut egui::Ui) {
+    let extra = (SECTION_GAP - ui.spacing().item_spacing.y).max(0.0);
+    ui.add_space(extra);
 }
 
 /// 整行容器：左右各留 `PAGE_INSET`，内容（Frame 卡片等）撞满中间宽度。
@@ -74,22 +100,8 @@ fn inset_row<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R
 }
 
 /// 依赖自检条：当前配置需要的 ClamAV 组件缺失时，明确列出缺什么并给一个
-/// "Review" 入口打开安装引导。返回是否真的画了这条（用于外面控制间距）。
-fn setup_strip(ui: &mut egui::Ui, app: &mut App) -> bool {
-    let needs = crate::system_setup::Needs::from_config(&app.core.config);
-    let missing: Vec<&'static str> = app
-        .core
-        .virus_db
-        .setup()
-        .components(needs)
-        .into_iter()
-        .filter(crate::system_setup::Component::needs_attention)
-        .map(|c| c.label)
-        .collect();
-    if missing.is_empty() {
-        return false;
-    }
-
+/// "Review" 入口打开安装引导。是否展示由调用方先用 `missing_components` 判断。
+fn setup_strip(ui: &mut egui::Ui, app: &mut App, missing: &[&'static str]) {
     let mut review = false;
     egui::Frame::default()
         .fill(colors::BG_CARD)
@@ -98,30 +110,48 @@ fn setup_strip(ui: &mut egui::Ui, app: &mut App) -> bool {
         .inner_margin(egui::Margin::symmetric(16, 4))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
+            // 动作固定在右缘；左侧状态内容在剩余区域里**左对齐**。整行都用
+            // right_to_left 会把"点 + 标题 + 说明"一起推到右边，左边留出一大块
+            // 空白，看着比实际间距大得多（仪表盘状态条的同一处修正）。
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if widgets::pill_button(ui, "Review", false) {
+                // 中性入口，不是破坏性动作——红色描边会读成"删掉什么"。
+                if widgets::pill_button_tone(ui, "Review", false, PillTone::Neutral) {
                     review = true;
                 }
-                ui.add_space(10.0);
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(format!("Missing: {}", missing.join(", ")))
-                            .color(colors::AMBER)
-                            .small(),
-                    )
-                    .truncate(),
-                );
-                ui.add_space(6.0);
-                widgets::bold_label(ui, "ClamAV components", 13.5, colors::TEXT_PRIMARY);
-                ui.add_space(2.0);
-                let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
-                ui.painter().circle_filled(dot.center(), 5.0, colors::AMBER);
+                ui.add_space(12.0);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 5.0, colors::AMBER);
+                    ui.add_space(8.0);
+                    widgets::bold_label(ui, "ClamAV components", 13.5, colors::TEXT_PRIMARY);
+                    ui.add_space(8.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!("Missing: {}", missing.join(", ")))
+                                .color(colors::AMBER)
+                                .small(),
+                        )
+                        .truncate(),
+                    );
+                });
             });
         });
     if review {
         app.core.virus_db.open_install();
     }
-    true
+}
+
+/// 当前配置需要、但实际上缺失的 ClamAV 组件（空表示组件齐全，不必画自检条）。
+fn missing_components(app: &mut App) -> Vec<&'static str> {
+    let needs = crate::system_setup::Needs::from_config(&app.core.config);
+    app.core
+        .virus_db
+        .setup()
+        .components(needs)
+        .into_iter()
+        .filter(crate::system_setup::Component::needs_attention)
+        .map(|c| c.label)
+        .collect()
 }
 
 /// 实时监控状态条：把"有没有在实时拦截"从设置页深处的开关提升到首页可见。
@@ -178,23 +208,29 @@ fn realtime_strip(ui: &mut egui::Ui, app: &mut App) {
         .inner_margin(egui::Margin::symmetric(16, 4))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            // 从右往左排：动作固定在右缘，左侧状态文字吃剩余宽度并截断，
-            // 不会因为路径/错误信息过长把按钮挤出卡片。
+            // 动作固定在右缘；左侧状态内容在剩余区域里**左对齐**（整行都用
+            // right_to_left 会把点/标题/说明一起推到右边，左侧空出一大块——
+            // 用户看到的"缝隙大"有一半来自这里）。
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if needs_authorization {
-                    if widgets::pill_button(ui, "Enable now", true) {
+                    if widgets::pill_button_tone(ui, "Enable now", true, PillTone::Primary) {
                         enable_now = true;
                     }
-                } else if widgets::pill_button(ui, "Configure", false) {
+                } else if widgets::pill_button_tone(ui, "Configure", false, PillTone::Neutral) {
                     goto_settings = true;
                 }
-                ui.add_space(10.0);
-                ui.add(egui::Label::new(egui::RichText::new(text).color(color).small()).truncate());
-                ui.add_space(6.0);
-                widgets::bold_label(ui, "Real-time protection", 13.5, colors::TEXT_PRIMARY);
-                ui.add_space(2.0);
-                let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
-                ui.painter().circle_filled(dot.center(), 5.0, color);
+                ui.add_space(12.0);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 5.0, color);
+                    ui.add_space(8.0);
+                    widgets::bold_label(ui, "Real-time protection", 13.5, colors::TEXT_PRIMARY);
+                    ui.add_space(8.0);
+                    // 说明文字吃掉剩余宽度并截断，长路径/错误信息不会把按钮挤出去。
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(text).color(color).small()).truncate(),
+                    );
+                });
             });
         });
     if enable_now {
@@ -206,21 +242,25 @@ fn realtime_strip(ui: &mut egui::Ui, app: &mut App) {
     }
 }
 
-/// 首次使用引导卡：把"实时防护还没授权"这件事讲清楚，并给出一次性动作。
-/// 返回是否绘制了这条（用于外面控制间距/避免与实时状态条重复）。
-fn onboarding_card(ui: &mut egui::Ui, app: &mut App) -> bool {
+/// 是否展示首次使用引导。条件单独抽出来给页面判断用：不满足时页面直接跳过
+/// `inset_row`，否则空行仍会占位（见 `dashboard_page` 里的间距说明）。
+fn onboarding_wanted(app: &App) -> bool {
     use crate::realtime::Status;
 
-    let status = app.core.realtime.status().clone();
+    let status = app.core.realtime.status();
     let cfg = &app.core.config;
-    let installed = !matches!(status, Status::NotInstalled);
-    let show = installed
+    !matches!(status, Status::NotInstalled)
         && cfg.realtime.enabled
         && !cfg.realtime.authorized
         && !cfg.setup.realtime_prompt_dismissed
-        && !matches!(status, Status::Running { .. } | Status::Starting);
-    if !show {
-        return false;
+        && !matches!(status, Status::Running { .. } | Status::Starting)
+}
+
+/// 首次使用引导卡：把"实时防护还没授权"这件事讲清楚，并给出一次性动作。
+/// 调用前请先用 `onboarding_wanted` 判断，避免条件不满足时画出一个空行。
+fn onboarding_card(ui: &mut egui::Ui, app: &mut App) {
+    if !onboarding_wanted(app) {
+        return;
     }
 
     let mut enable = false;
@@ -233,11 +273,11 @@ fn onboarding_card(ui: &mut egui::Ui, app: &mut App) -> bool {
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if widgets::pill_button(ui, "Enable now", true) {
+                if widgets::pill_button_tone(ui, "Enable now", true, PillTone::Primary) {
                     enable = true;
                 }
                 ui.add_space(8.0);
-                if widgets::pill_button(ui, "Not now", false) {
+                if widgets::pill_button_tone(ui, "Not now", false, PillTone::Neutral) {
                     dismiss = true;
                 }
                 ui.add_space(14.0);
@@ -268,7 +308,6 @@ fn onboarding_card(ui: &mut egui::Ui, app: &mut App) -> bool {
         app.core.config.setup.realtime_prompt_dismissed = true;
         app.core.config.save();
     }
-    true
 }
 
 /// 英雄卡状态：首次使用 / 安全 / 有威胁 / 扫描进行中。共用一张卡的骨架，
@@ -383,7 +422,7 @@ fn hero_card(ui: &mut egui::Ui, app: &mut App) {
         }
     };
 
-    egui::Frame::default()
+    let card = egui::Frame::default()
         .fill(colors::BG_CARD)
         .stroke(Stroke::new(1.0, colors::BORDER))
         .corner_radius(crate::theme::radius::LG)
@@ -447,6 +486,11 @@ fn hero_card(ui: &mut egui::Ui, app: &mut App) {
                 });
             }
         });
+    // 英雄卡是一个语义分组：屏幕阅读器可以整体朗读，UI 测试也能拿它的矩形
+    // 校验上下区块的间距（可选行缺席时不能多出空行）。
+    card.response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Other, true, "Protection status")
+    });
 }
 
 /// 英雄卡的标题 + 副标题。
@@ -924,10 +968,7 @@ mod tests {
             );
         harness.run();
 
-        let bottom = harness
-            .get_by_label("Open VIRUS DATABASE")
-            .rect()
-            .bottom();
+        let bottom = harness.get_by_label("Open VIRUS DATABASE").rect().bottom();
         assert!(
             bottom <= CONTENT_HEIGHT,
             "Dashboard 最后一行信息卡底边 y={bottom:.1} 超出默认窗口内容区 {CONTENT_HEIGHT:.0}px，首屏会需要滚动"
@@ -1199,5 +1240,81 @@ mod tests {
             virus_name: "Eicar-Test-Signature".to_string(),
         }];
         assert_eq!(hero_label(outstanding), "System Status: At Risk");
+    }
+
+    /// 区块间距必须与"有没有可选状态条"无关。
+    ///
+    /// 2026-12 用户反馈：仪表盘的卡片/行之间缝隙太大，而且各处间隔不一样。
+    /// 根因是可选行（首次引导、依赖自检）不存在时仍调用了 `inset_row`——里面
+    /// 那句 `ui.add_space(PAGE_INSET)` 让空行占了约 30px，实测英雄卡→状态条
+    /// 58px、状态条→信息卡 19px。这里分别测量"缺组件（多一条自检条）"和
+    /// "组件齐全（没有自检条）"两种布局，英雄卡到实时状态条的距离必须一致。
+    #[test]
+    fn dashboard_section_gaps_stay_consistent_when_optional_rows_are_absent() {
+        fn measure(missing_daemon: bool) -> (f32, f32) {
+            let mut harness = Harness::builder()
+                .with_size(egui::Vec2::new(700.0, 700.0))
+                .with_max_steps(10)
+                .build_ui_state(
+                    move |ui, app| {
+                        let app = app.get_or_insert_with(|| {
+                            let mut app = App::new(ui.ctx(), None);
+                            app.core.config = crate::config::AppConfig::default();
+                            // 已授权：展示实时状态条（Configure），不展示首次引导。
+                            app.core.config.realtime.authorized = true;
+                            app.core.config.last_quick_scan = Some(crate::config::ScanRecord {
+                                time: Timestamp::now(),
+                                scanned_count: 10,
+                                ..Default::default()
+                            });
+                            app.core.virus_db.force_setup_probe(
+                                crate::system_setup::Detection::fixture(
+                                    true,
+                                    true,
+                                    !missing_daemon,
+                                ),
+                            );
+                            app.core.virus_db.db_version = Some("ClamAV 1.4.4/28088".to_string());
+                            app
+                        });
+                        let ctx = ui.ctx().clone();
+                        dashboard_page(ui, &ctx, app);
+                    },
+                    None,
+                );
+            harness.run();
+            let hero = harness.get_by_label("Protection status").rect();
+            let strip = harness.get_by_label("Configure").rect();
+            let cards = harness.get_by_label("Open QUICK SCAN").rect();
+            // 英雄卡下方紧邻的行：缺组件时是自检条（Review），组件齐全时是
+            // 实时状态条（Configure）。无论哪种，英雄卡到这一行的距离必须一致。
+            let next = if missing_daemon {
+                harness.get_by_label("Review").rect()
+            } else {
+                strip
+            };
+            (next.top() - hero.bottom(), cards.top() - strip.bottom())
+        }
+
+        let (hero_to_row_without, strip_to_cards_without) = measure(true);
+        let (hero_to_row_with, strip_to_cards_with) = measure(false);
+        assert!(
+            (hero_to_row_without - hero_to_row_with).abs() <= 0.5,
+            "有没有依赖自检条不应改变英雄卡→下一行的间距：{hero_to_row_without:.1} vs {hero_to_row_with:.1}"
+        );
+        assert!(
+            (strip_to_cards_without - strip_to_cards_with).abs() <= 0.5,
+            "有没有依赖自检条不应改变状态条→信息卡的间距：{strip_to_cards_without:.1} vs {strip_to_cards_with:.1}"
+        );
+        // 兜底阈值：英雄卡底 → 下一行按钮顶只应包含 12px 区块间距 + 行内 4px
+        // 内边距（约 16px）；空行占位时会直接涨到 40 以上。
+        assert!(
+            hero_to_row_without <= 30.0,
+            "英雄卡到下一行的间距过大（{hero_to_row_without:.1}），可能又出现了可选行空占位"
+        );
+        assert!(
+            strip_to_cards_without <= 30.0,
+            "状态条到信息卡的间距过大（{strip_to_cards_without:.1}）"
+        );
     }
 }

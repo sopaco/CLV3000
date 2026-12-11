@@ -64,6 +64,25 @@ pub const MAX_RECORDED_THREATS: usize = 200;
 /// 历史扫描记录上限（FIFO 淘汰）。
 pub const MAX_HISTORY: usize = 100;
 
+/// 实时监控检出的一条风险程序。历史页「Real-time」标签的数据源。
+///
+/// 与 `ScanRecord` 不同，这里一条记录只对应一次检出——实时防护按文件粒度拦截，
+/// 没有"一次扫描的汇总"这层结构。写入口在代理（`handle_detection`），所以 GUI
+/// 的整文件保存必须像 `scan_history` 一样以磁盘为准（见 `AppConfig::save`）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RealtimeDetection {
+    pub time: Timestamp,
+    pub virus_name: String,
+    pub path: String,
+    /// 是否成功隔离。失败时文件已被拦下，但仍留在原处。
+    #[serde(default)]
+    pub quarantined: bool,
+}
+
+/// 实时监控检出记录上限（FIFO 淘汰）。和扫描历史同一量级：历史页要能回溯
+/// 一段时间，但不能让 config.toml 无限膨胀。
+pub const MAX_REALTIME_HISTORY: usize = 100;
+
 impl Default for ScanRecord {
     fn default() -> Self {
         Self {
@@ -208,6 +227,10 @@ pub struct AppConfig {
     /// 扫描历史（最新在前，FIFO 淘汰，上限 `MAX_HISTORY`）。
     #[serde(default)]
     pub scan_history: Vec<ScanRecord>,
+    /// 实时监控检出历史（最新在前，FIFO 淘汰，上限 `MAX_REALTIME_HISTORY`）。
+    /// 代理写入；历史页「Real-time」标签读取。
+    #[serde(default)]
+    pub realtime_history: Vec<RealtimeDetection>,
     /// 自定义扫描选项（深度模式 / 用户目录清单）。
     #[serde(default)]
     pub scan_options: ScanOptions,
@@ -632,6 +655,7 @@ impl Default for AppConfig {
             scheduled_scan: None,
             last_scheduled_scan: None,
             scan_history: Vec::new(),
+            realtime_history: Vec::new(),
             scan_options: ScanOptions::default(),
             realtime: RealtimeOptions::default(),
             setup: SetupOptions::default(),
@@ -690,6 +714,7 @@ impl AppConfig {
         let mut config = self.clone();
         let disk = Self::load();
         config.scan_history = disk.scan_history;
+        config.realtime_history = disk.realtime_history;
         config.last_quick_scan = disk.last_quick_scan;
         config.last_full_scan = disk.last_full_scan;
         config.last_activity = disk.last_activity;
@@ -733,6 +758,23 @@ impl AppConfig {
         let mut config = Self::load();
         f(&mut config);
         config.save_unlocked();
+    }
+
+    /// 追加一条实时检出记录（最新在前，超过 `MAX_REALTIME_HISTORY` 淘汰最旧的）。
+    ///
+    /// 只在代理的检出处置路径里调用；时间取写入时刻（clamonacc 日志行没有
+    /// 可靠的结构化时间戳，用处理时间已经足够做"哪天被拦了什么"的回溯）。
+    pub fn record_realtime_detection(&mut self, virus_name: &str, path: &str, quarantined: bool) {
+        self.realtime_history.insert(
+            0,
+            RealtimeDetection {
+                time: Timestamp::now(),
+                virus_name: virus_name.to_string(),
+                path: path.to_string(),
+                quarantined,
+            },
+        );
+        self.realtime_history.truncate(MAX_REALTIME_HISTORY);
     }
 
     pub fn is_ignored(&self, path: &str, virus_name: &str) -> bool {
@@ -897,6 +939,20 @@ impl AppConfig {
         self.scan_history.truncate(MAX_HISTORY);
     }
 
+    /// 清空扫描历史（历史页「Scans」标签的清理动作）。
+    ///
+    /// 只删历史列表：`last_quick_scan` / `last_full_scan` / 未处理威胁 / 隔离区
+    /// 都不动——它们分别是首页状态与处置闭环的数据，不属于"日志"。
+    pub fn clear_scan_history(&mut self) {
+        self.commit(|cfg| cfg.scan_history.clear());
+    }
+
+    /// 清空实时检出历史（历史页「Real-time」标签的清理动作）。
+    /// 隔离区记录不受影响（那是文件处置，不是日志）。
+    pub fn clear_realtime_history(&mut self) {
+        self.commit(|cfg| cfg.realtime_history.clear());
+    }
+
     /// 忽略条目超过 30 天后自动失效：忽略是"这次误报别再打扰我"，
     /// 不是永久放行。文件换了内容或病毒库大版本升级后必须重新报出来。
     pub fn prune_expired_ignores(&mut self) {
@@ -1030,6 +1086,26 @@ mod tests {
         ] {
             assert!(!ScanAction::Report.applies_to(trigger));
         }
+    }
+
+    /// 实时检出历史与扫描历史同一套约定：最新在前、FIFO 淘汰。历史页按这个
+    /// 顺序直接渲染，顺序反了会把"刚拦下的威胁"埋在最底下。
+    #[test]
+    fn realtime_history_is_bounded_and_newest_first() {
+        let mut config = AppConfig::default();
+        for i in 0..(MAX_REALTIME_HISTORY + 5) {
+            config.record_realtime_detection(&format!("Virus-{i}"), "/tmp/file", true);
+        }
+        assert_eq!(config.realtime_history.len(), MAX_REALTIME_HISTORY);
+        assert_eq!(
+            config.realtime_history[0].virus_name,
+            format!("Virus-{}", MAX_REALTIME_HISTORY + 4)
+        );
+        assert_eq!(
+            config.realtime_history[0].path, "/tmp/file",
+            "路径要原样保留，历史页用它做定位"
+        );
+        assert!(config.realtime_history[0].quarantined);
     }
 
     #[test]

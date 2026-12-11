@@ -140,10 +140,7 @@ fn day_stamp(t: &Timestamp) -> u32 {
 }
 
 /// 最近一次已经到点的计划档位（含补扫回溯）。找不到返回 `None`。
-fn latest_occurrence(
-    sched: &crate::config::ScheduleConfig,
-    now: &Timestamp,
-) -> Option<Timestamp> {
+fn latest_occurrence(sched: &crate::config::ScheduleConfig, now: &Timestamp) -> Option<Timestamp> {
     let today = now.days_since_epoch();
     (0..=CATCHUP_DAYS).find_map(|back| {
         let ts = Timestamp::from_days(today - back, sched.hour.into(), sched.minute.into());
@@ -259,11 +256,7 @@ mod tests {
         let last = at(2026, 10, 26, 9, 0);
         assert!(!scheduled_due(&sched, &at(2026, 10, 26, 12, 0), Some(last)));
         // 下一周同一档位是新的，要扫。
-        assert!(scheduled_due(
-            &sched,
-            &at(2026, 11, 2, 9, 0),
-            Some(last)
-        ));
+        assert!(scheduled_due(&sched, &at(2026, 11, 2, 9, 0), Some(last)));
     }
 
     /// "每天"模式忽略星期选择，每天到点都触发。

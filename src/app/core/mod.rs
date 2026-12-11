@@ -10,7 +10,7 @@ mod virus_db;
 
 pub(crate) use crate::freshclam::UpdateOutcome;
 pub(crate) use scan_state::{ScanPageState, ScanPhase};
-pub(crate) use securenet::{status_headline, SecureNetMessage, SecureNetState};
+pub(crate) use securenet::{SecureNetMessage, SecureNetState, status_headline};
 pub(crate) use settings_state::{
     PathListTarget, PendingPick, QuarantineConfirm, SettingsState, SettingsTab,
 };
@@ -24,6 +24,13 @@ use crate::scan::{ScanEvent, ScanKind, ScanTrigger};
 use eframe::egui;
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
+
+/// 历史页的两个标签：扫描结果 / 实时监控检出。页面状态跨帧保留，切页不丢。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HistoryTab {
+    Scans,
+    Realtime,
+}
 
 pub(crate) struct AppCore {
     pub(crate) page: Page,
@@ -39,6 +46,10 @@ pub(crate) struct AppCore {
     agent_events: Option<Receiver<AgentEvent>>,
     /// 历史页面当前展开的记录索引。
     pub(crate) history_expanded: Option<usize>,
+    /// 历史页面当前标签（扫描结果 / 实时监控）。
+    pub(crate) history_tab: HistoryTab,
+    /// 等待用户确认的清理目标（`None` = 没有打开清理确认弹窗）。
+    pub(crate) history_clear_confirm: Option<HistoryTab>,
 }
 
 impl AppCore {
@@ -58,6 +69,8 @@ impl AppCore {
             realtime: RealtimeView::new(),
             agent_events: Some(crate::agent_client::subscribe()),
             history_expanded: None,
+            history_tab: HistoryTab::Scans,
+            history_clear_confirm: None,
         }
     }
 
@@ -277,6 +290,8 @@ mod tests {
             realtime: RealtimeView::default(),
             agent_events: None,
             history_expanded: None,
+            history_tab: HistoryTab::Scans,
+            history_clear_confirm: None,
         }
     }
 

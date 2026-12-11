@@ -51,8 +51,8 @@ fn tool() -> Option<&'static str> {
 }
 
 fn run(kind: PickKind, initial: Option<&Path>) -> Result<Option<PathBuf>, String> {
-    let tool = tool()
-        .ok_or_else(|| "No native picker found (install zenity or kdialog).".to_string())?;
+    let tool =
+        tool().ok_or_else(|| "No native picker found (install zenity or kdialog).".to_string())?;
     let mut cmd = std::process::Command::new(tool);
     match tool {
         "zenity" => {

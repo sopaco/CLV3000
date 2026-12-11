@@ -75,7 +75,9 @@ pub enum Request {
     },
     CancelScan,
     /// 暂停/恢复当前扫描（暂停会把引擎子进程 SIGSTOP，恢复时 SIGCONT）。
-    PauseScan { paused: bool },
+    PauseScan {
+        paused: bool,
+    },
     UpdateDatabase,
     RefreshDatabaseVersion,
     Realtime {
@@ -174,7 +176,9 @@ pub enum AgentEvent {
     },
     DbVersion(String),
     /// 扫描暂停状态变化（用户点 Pause/Resume）。
-    ScanPaused { paused: bool },
+    ScanPaused {
+        paused: bool,
+    },
     Realtime(RealtimeSnapshot),
     /// 代理改写了 `config.toml`（扫描历史、隔离记录、更新时间、授权状态）。
     /// GUI 收到后重新加载，避免内存里的旧副本覆盖代理刚写入的内容。
@@ -497,16 +501,15 @@ impl Agent {
                     // SIGSTOP/SIGCONT 直接作用于引擎子进程：Rust 扫描线程
                     // 只是读它们的输出，不需要单独暂停。走路（walk）阶段
                     // 没有子进程时，暂停只体现为界面状态。
-                    signal_scan_children(if paused {
-                        libc::SIGSTOP
-                    } else {
-                        libc::SIGCONT
-                    });
+                    signal_scan_children(if paused { libc::SIGSTOP } else { libc::SIGCONT });
                     changed = true;
                 }
                 if changed {
                     self.broadcast(AgentEvent::ScanPaused { paused });
-                    log(&format!("scan {}", if paused { "paused" } else { "resumed" }));
+                    log(&format!(
+                        "scan {}",
+                        if paused { "paused" } else { "resumed" }
+                    ));
                 }
                 Response::Ok
             }
@@ -1168,7 +1171,12 @@ impl Agent {
         let shown = crate::notify::shorten_path(&hit.path);
         match crate::quarantine::quarantine_file(std::path::Path::new(&hit.path), &hit.virus) {
             Ok(entry) => {
-                AppConfig::update(|cfg| cfg.quarantined.push(entry));
+                // 隔离记录和"实时检出历史"是同一次检出产生的两条持久化数据：
+                // 前者进隔离区（可还原/删除），后者进历史页（只读审计）。
+                AppConfig::update(|cfg| {
+                    cfg.quarantined.push(entry);
+                    cfg.record_realtime_detection(&hit.virus, &hit.path, true);
+                });
                 self.broadcast(AgentEvent::ConfigChanged);
                 let msg = format!("Blocked and quarantined: {shown} — {}", hit.virus);
                 crate::notify::send("CLV3000 blocked a threat", &msg, true);
@@ -1176,6 +1184,11 @@ impl Agent {
                 log(&format!("quarantined {shown}: {}", hit.virus));
             }
             Err(err) => {
+                // 隔离失败也要留痕：用户需要知道"拦下了但文件还在"。
+                AppConfig::update(|cfg| {
+                    cfg.record_realtime_detection(&hit.virus, &hit.path, false);
+                });
+                self.broadcast(AgentEvent::ConfigChanged);
                 let msg = format!(
                     "Blocked but could not quarantine: {shown} — {} ({err})",
                     hit.virus

@@ -11,8 +11,8 @@
 
 use super::Page;
 use super::app_shell::App;
-use crate::app::core::{ScanPageState, ScanPhase, SettingsTab};
-use crate::config::{AppConfig, IgnoredEntry, QuarantineEntry, ScanRecord};
+use crate::app::core::{HistoryTab, ScanPageState, ScanPhase, SettingsTab};
+use crate::config::{AppConfig, IgnoredEntry, QuarantineEntry, RealtimeDetection, ScanRecord};
 use crate::localtime::Timestamp;
 use crate::scan::{ScanKind, Threat};
 use crate::sysmon::ResourceSample;
@@ -151,10 +151,11 @@ fn render_ui_preview() {
     let img = save(&mut harness, "02-dashboard-at-risk");
     analysis::ascii_preview("02-dashboard-at-risk", &img);
 
-    // 2b. 扫描历史（含威胁/未完整扫描两种条目）
+    // 2b. History · 扫描标签（含威胁/未完整扫描两种条目）
     with_app(&mut harness, |app| {
         app.core.page = Page::History;
         reset_config(app);
+        app.core.history_tab = HistoryTab::Scans;
         app.core.config.scan_history = vec![
             ScanRecord {
                 time: past_timestamp(9, 12),
@@ -193,8 +194,45 @@ fn render_ui_preview() {
         app.core.history_expanded = Some(1);
     });
     settle(&mut harness);
-    let img = save(&mut harness, "02b-scan-history");
-    analysis::ascii_preview("02b-scan-history", &img);
+    let img = save(&mut harness, "02b-history-scans");
+    analysis::ascii_preview("02b-history-scans", &img);
+
+    // 2b2. History · 实时监控标签（隔离成功 + 隔离失败各一条）
+    with_app(&mut harness, |app| {
+        app.core.page = Page::History;
+        app.core.history_tab = HistoryTab::Realtime;
+        app.core.config.realtime_history = vec![
+            RealtimeDetection {
+                time: past_timestamp(10, 4),
+                virus_name: "Win.Trojan.Xpack-5".to_string(),
+                path: r"/home/saw/Downloads/setup.exe".to_string(),
+                quarantined: true,
+            },
+            RealtimeDetection {
+                time: past_timestamp(9, 41),
+                virus_name: "Linux.Coinminer-3".to_string(),
+                path: r"/home/saw/.cache/miner".to_string(),
+                quarantined: false,
+            },
+        ];
+    });
+    settle(&mut harness);
+    let img = save(&mut harness, "02b2-history-realtime");
+    analysis::ascii_preview("02b2-history-realtime", &img);
+
+    // 2b3. History · 清理确认弹窗（破坏性动作的二次确认样式）
+    with_app(&mut harness, |app| {
+        app.core.page = Page::History;
+        app.core.history_tab = HistoryTab::Scans;
+        app.core.history_clear_confirm = Some(HistoryTab::Scans);
+    });
+    settle(&mut harness);
+    let img = save(&mut harness, "02b3-history-clear-confirm");
+    analysis::ascii_preview("02b3-history-clear-confirm", &img);
+    with_app(&mut harness, |app| {
+        app.core.history_clear_confirm = None;
+    });
+    settle(&mut harness);
 
     // 2c. SecureNet · 关闭（默认状态：使用网络提供的 DNS）
     with_app(&mut harness, |app| {

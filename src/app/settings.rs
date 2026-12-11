@@ -10,7 +10,7 @@ use crate::config::{DatabaseProfile, IgnoredEntry, QuarantineEntry, ScanAction};
 use crate::icons;
 use crate::localtime::Timestamp;
 use crate::theme::colors;
-use crate::widgets;
+use crate::widgets::{self, PillTone};
 use eframe::egui;
 use egui::{Stroke, Vec2};
 
@@ -36,15 +36,15 @@ pub(super) fn settings_page(ui: &mut egui::Ui, app: &mut App) {
         ui.add_space(widgets::PAGE_INSET);
         // 应用级开关与实时监控是用户最常调整的两项，排在最前；隔离区/忽略
         // 列表属于"出事后才去翻"的管理型内容，放最后。
-        if tab_button(ui, "General", tab == SettingsTab::General) {
+        if widgets::tab_button(ui, "General", tab == SettingsTab::General) {
             app.core.settings.tab = SettingsTab::General;
         }
         ui.add_space(4.0);
-        if tab_button(ui, "Real-time", tab == SettingsTab::Realtime) {
+        if widgets::tab_button(ui, "Real-time", tab == SettingsTab::Realtime) {
             app.core.settings.tab = SettingsTab::Realtime;
         }
         ui.add_space(4.0);
-        if tab_button(
+        if widgets::tab_button(
             ui,
             "Quarantine & Ignore",
             tab == SettingsTab::QuarantineIgnore,
@@ -73,67 +73,6 @@ pub(super) fn settings_page(ui: &mut egui::Ui, app: &mut App) {
     if app.core.settings.quarantine_confirm.is_some() {
         quarantine_confirm_modal(ui.ctx(), app);
     }
-}
-
-/// tab 栏的文字胶囊按钮：当前 tab 用 `ACCENT_BLUE_BG` 填充高亮，跟侧栏 active 态
-/// 同一个视觉语言。用"量尺寸 + `allocate_ui_with_layout` + 占位 Shape 回填"这套
-/// （design skill 坑 1），不直接用 `Frame`/`ui.horizontal`——虽然这里没有外层
-/// `Align::Center` 要满足，但这套写法本身就是这个项目里"自定义可点击胶囊"的
-/// 标准实现（跟 `pages.rs::action_button`、`widgets.rs::pill_button` 一致），
-/// 沿用统一风格。
-fn tab_button(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
-    const H_PAD: f32 = 16.0;
-    const V_PAD: f32 = 8.0;
-
-    let text_color = if active {
-        colors::TEXT_PRIMARY
-    } else {
-        colors::TEXT_SECONDARY
-    };
-    let text_size = Vec2::new(
-        widgets::measure_text_width(ui, label, 14.0),
-        ui.text_style_height(&egui::TextStyle::Body),
-    );
-    let desired = Vec2::new(H_PAD * 2.0 + text_size.x, V_PAD * 2.0 + text_size.y);
-
-    let bg_idx = ui.painter().add(egui::Shape::Noop);
-    let response = ui
-        .allocate_ui_with_layout(
-            desired,
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                ui.add_space(H_PAD);
-                ui.label(egui::RichText::new(label).color(text_color));
-                ui.add_space(H_PAD);
-            },
-        )
-        .response;
-
-    let bg_rect = response.rect;
-    let interact = ui
-        .interact(
-            bg_rect,
-            response.id.with("settings_tab"),
-            egui::Sense::click(),
-        )
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    let fill = if active {
-        colors::ACCENT_BLUE_BG
-    } else if interact.hovered() {
-        colors::BG_CARD
-    } else {
-        egui::Color32::TRANSPARENT
-    };
-    let shape = egui::epaint::RectShape::new(
-        bg_rect,
-        crate::theme::radius::MD,
-        fill,
-        Stroke::new(1.0, colors::BORDER),
-        egui::epaint::StrokeKind::Inside,
-    );
-    ui.painter().set(bg_idx, egui::Shape::Rect(shape));
-
-    interact.clicked()
 }
 
 fn quarantine_ignore_tab(ui: &mut egui::Ui, app: &mut App) {
@@ -272,7 +211,8 @@ fn quarantine_row(ui: &mut egui::Ui, entry: &QuarantineEntry, today: &Timestamp)
                 );
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if widgets::pill_button(ui, "Restore", false) {
+                    // 还原/删除里只有删除是破坏性动作：还原用中性描边，删除才发红。
+                    if widgets::pill_button_tone(ui, "Restore", false, PillTone::Neutral) {
                         action = RowAction::Restore;
                     }
                     ui.add_space(8.0);
@@ -338,7 +278,7 @@ fn ignored_row(ui: &mut egui::Ui, entry: &IgnoredEntry) -> bool {
                     .small(),
                 );
                 ui.add_space(6.0);
-                if widgets::pill_button(ui, "Remove", false) {
+                if widgets::pill_button_tone(ui, "Remove", false, PillTone::Neutral) {
                     clicked = true;
                 }
             });
@@ -1023,10 +963,10 @@ fn manual_entry_modal(ctx: &egui::Context, app: &mut App) {
             }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if widgets::pill_button(ui, "Add", true) {
+                if widgets::pill_button_tone(ui, "Add", true, PillTone::Primary) {
                     submit = true;
                 }
-                if widgets::pill_button(ui, "Cancel", false) {
+                if widgets::pill_button_tone(ui, "Cancel", false, PillTone::Neutral) {
                     close = true;
                 }
             });
@@ -1099,11 +1039,16 @@ fn quarantine_confirm_modal(ctx: &egui::Context, app: &mut App) {
             ui.label(egui::RichText::new(body).color(colors::TEXT_SECONDARY));
             ui.add_space(14.0);
             ui.horizontal(|ui| {
-                if widgets::pill_button(ui, confirm_label, true) {
+                // 删除是不可撤销的破坏性动作（红），还原是恢复性动作（蓝）。
+                let tone = match kind {
+                    QuarantineConfirm::Delete => PillTone::Danger,
+                    QuarantineConfirm::Restore => PillTone::Primary,
+                };
+                if widgets::pill_button_tone(ui, confirm_label, true, tone) {
                     confirm = true;
                 }
                 ui.add_space(8.0);
-                if widgets::pill_button(ui, "Cancel", false) {
+                if widgets::pill_button_tone(ui, "Cancel", false, PillTone::Neutral) {
                     cancel = true;
                 }
             });
@@ -1134,7 +1079,8 @@ fn quarantine_confirm_modal(ctx: &egui::Context, app: &mut App) {
     }
 }
 
-/// 「Real-time」tab：实时监控开关 + 状态 + 监听/排除目录 + 最近检出。
+/// 「Real-time」tab：实时监控开关 + 状态 + 监听/排除目录。检出记录不在这里
+/// 展示——统一收进历史页的「Real-time」标签（同一份数据只在一个地方出现）。
 fn realtime_tab(ui: &mut egui::Ui, app: &mut App) {
     // 挂载表只在"要看这个提示的时候"才读：这一页是唯一会展示可移动盘变更的
     // 地方（首页状态条读的是这里算出的结论），所以刷新放在这里，而不是每帧
@@ -1191,7 +1137,7 @@ fn realtime_tab(ui: &mut egui::Ui, app: &mut App) {
             // 而不是只显示一句"等待授权"让用户自己猜怎么授权。
             if installed && enabled && !authorized {
                 ui.add_space(8.0);
-                if widgets::pill_button(ui, "Enable protection", true) {
+                if widgets::pill_button_tone(ui, "Enable protection", true, PillTone::Primary) {
                     app.core.config.realtime.authorized = true;
                     app.core.config.save();
                     app.core.realtime.request_start(&app.core.config.realtime);
@@ -1209,7 +1155,7 @@ fn realtime_tab(ui: &mut egui::Ui, app: &mut App) {
             // （配置错误等），给用户一个显式重试入口。
             if installed && enabled && matches!(status, crate::realtime::Status::Degraded(_)) {
                 ui.add_space(8.0);
-                if widgets::pill_button(ui, "Restart protection", false) {
+                if widgets::pill_button_tone(ui, "Restart protection", false, PillTone::Neutral) {
                     // 点击即视为一次显式授权：安装脚本会用 polkit 提权，
                     // 失败时 `failure_clears_authorization` 会把标记撤掉。
                     app.core.config.realtime.authorized = true;
@@ -1237,7 +1183,7 @@ fn realtime_tab(ui: &mut egui::Ui, app: &mut App) {
                         "Folder changes apply after a restart."
                     };
                     ui.label(egui::RichText::new(message).color(colors::AMBER).small());
-                    if widgets::pill_button(ui, "Apply", false) {
+                    if widgets::pill_button_tone(ui, "Apply", false, PillTone::Neutral) {
                         // 同上：点 Apply 就是用户对这次提权操作的明确同意。
                         app.core.config.realtime.authorized = true;
                         app.core.config.save();
@@ -1278,37 +1224,6 @@ fn realtime_tab(ui: &mut egui::Ui, app: &mut App) {
                 "Folders that must never be scanned on access, even inside a watched \
                  folder (pseudo-filesystems, caches, private data).",
             );
-
-            if !app.core.realtime.recent().is_empty() {
-                ui.add_space(14.0);
-                row_divider(ui);
-                ui.add_space(14.0);
-                ui.horizontal(|ui| {
-                    widgets::bold_label(
-                        ui,
-                        "Recent real-time detections",
-                        13.5,
-                        colors::TEXT_PRIMARY,
-                    );
-                    ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{} total",
-                            app.core.realtime.total_detections()
-                        ))
-                        .color(colors::TEXT_MUTED)
-                        .small(),
-                    );
-                });
-                ui.add_space(6.0);
-                for hit in app.core.realtime.recent() {
-                    ui.label(
-                        egui::RichText::new(format!("{} — {}", hit.virus, hit.path))
-                            .color(colors::RED)
-                            .small(),
-                    );
-                }
-            }
         });
 }
 
@@ -1744,8 +1659,7 @@ mod tests {
                             quarantined_at: Timestamp::now(),
                             stored_name: "sample.exe.quarantined".to_string(),
                         }];
-                        app.core.settings.quarantine_confirm =
-                            Some((0, QuarantineConfirm::Delete));
+                        app.core.settings.quarantine_confirm = Some((0, QuarantineConfirm::Delete));
                         app
                     });
                     quarantine_confirm_modal(ui.ctx(), app);
@@ -1762,11 +1676,25 @@ mod tests {
         harness.get_by_label("Cancel").click();
         harness.run();
         assert!(
-            harness.state().as_ref().unwrap().core.settings.quarantine_confirm.is_none(),
+            harness
+                .state()
+                .as_ref()
+                .unwrap()
+                .core
+                .settings
+                .quarantine_confirm
+                .is_none(),
             "Cancel 应关闭确认弹窗"
         );
         assert_eq!(
-            harness.state().as_ref().unwrap().core.config.quarantined.len(),
+            harness
+                .state()
+                .as_ref()
+                .unwrap()
+                .core
+                .config
+                .quarantined
+                .len(),
             1,
             "取消后隔离条目必须保持不变"
         );

@@ -343,10 +343,7 @@ pub fn globe(painter: &Painter, rect: Rect, stroke: Stroke) {
     painter.circle_stroke(c, r, stroke);
 
     // 赤道
-    painter.line_segment(
-        [Pos2::new(c.x - r, c.y), Pos2::new(c.x + r, c.y)],
-        stroke,
-    );
+    painter.line_segment([Pos2::new(c.x - r, c.y), Pos2::new(c.x + r, c.y)], stroke);
 
     // 中央经线：一个竖着的椭圆（用参数方程采样）。
     let pts: Vec<Pos2> = (0..=48)
@@ -361,10 +358,7 @@ pub fn globe(painter: &Painter, rect: Rect, stroke: Stroke) {
     for dy in [-0.5_f32, 0.5] {
         let y = c.y + r * dy;
         let half = (r * r - (r * dy) * (r * dy)).sqrt();
-        painter.line_segment(
-            [Pos2::new(c.x - half, y), Pos2::new(c.x + half, y)],
-            stroke,
-        );
+        painter.line_segment([Pos2::new(c.x - half, y), Pos2::new(c.x + half, y)], stroke);
     }
 }
 
@@ -386,10 +380,8 @@ pub fn maximize(painter: &Painter, rect: Rect, stroke: Stroke) {
 
 /// 标题栏"还原"按钮图标：两个错位的方框。
 pub fn restore(painter: &Painter, rect: Rect, stroke: Stroke) {
-    let back =
-        Rect::from_min_max(map(rect, 0.34, 0.2), map(rect, 0.8, 0.66));
-    let front =
-        Rect::from_min_max(map(rect, 0.2, 0.34), map(rect, 0.66, 0.8));
+    let back = Rect::from_min_max(map(rect, 0.34, 0.2), map(rect, 0.8, 0.66));
+    let front = Rect::from_min_max(map(rect, 0.2, 0.34), map(rect, 0.66, 0.8));
     painter.rect_stroke(
         back,
         crate::theme::radius::SM,

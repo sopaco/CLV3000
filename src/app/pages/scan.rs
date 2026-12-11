@@ -868,11 +868,7 @@ fn threats_modal(
 }
 
 /// 把拖放到窗口里的文件/文件夹转成一次自定义扫描。
-fn handle_dropped_targets(
-    ctx: &egui::Context,
-    state: &mut ScanPageState,
-    toasts: &mut Vec<Toast>,
-) {
+fn handle_dropped_targets(ctx: &egui::Context, state: &mut ScanPageState, toasts: &mut Vec<Toast>) {
     if state.is_running() || state.custom_scan_request.is_some() {
         return;
     }
@@ -934,8 +930,9 @@ fn custom_target_dialog(ctx: &egui::Context, state: &mut ScanPageState, toasts: 
             ui.add_space(10.0);
             if picker_available {
                 ui.horizontal(|ui| {
-                    if widgets::action_button(ui, "Choose File…", |p, r, s| icons::folder(p, r, s))
-                    {
+                    if widgets::action_button(ui, "Choose File…", |p, r, s| {
+                        icons::folder(p, r, s)
+                    }) {
                         pick_file = true;
                     }
                     ui.add_space(8.0);
@@ -1204,7 +1201,9 @@ mod tests {
             "暂停时不应同时出现 Pause"
         );
         assert!(
-            harness.query_by_label("Paused — resume to continue").is_some(),
+            harness
+                .query_by_label("Paused — resume to continue")
+                .is_some(),
             "暂停时状态行应明确说明已暂停"
         );
     }
