@@ -22,6 +22,11 @@
 > code-signature pre-filter and the Windows/macOS autostart backends have been removed. The
 > Linux implementation (X11/Wayland window, `/proc` quick scan, full scan over risky file types,
 > XDG autostart, Unix-socket single instance) is the only supported target.
+>
+> The Linux build ships **two binaries**: the `clv3000` GUI and the headless `clv3000-agent`
+> daemon. All ClamAV operations (scans, `freshclam` updates, `clamd`/`clamonacc` lifecycle,
+> scheduled scans) run in the agent; the GUI talks to it over a Unix socket. Closing the window
+> leaves protection running in the background.
 
 CLV3000 is a fast virus scanning tool for Linux, built as a standalone emergency scanner. It
 provides on-demand scans powered by ClamAV with a clean native GUI and a full range of
@@ -73,18 +78,17 @@ post-scan actions.
   default and scoped to the places malware actually lands instead of the whole filesystem:
   `~/Downloads`, `~/Desktop`, `~/Documents`, `~/Applications`, `~/bin`, `~/.local/bin`, plus
   removable drives mounted under `/media` or `/run/media`. Detection **blocks** the access that
-  triggered it (`OnAccessPrevention yes`, the process gets `EACCES`), and CLV3000 then moves the
-  file into quarantine so "denied once" becomes "removed from where it was". Files up to 100 MB
-  are scanned; to make that real the installer raises the system `clamd.conf` limits
+  triggered it (`OnAccessPrevention yes`, the process gets `EACCES`), and the background agent then
+  moves the file into quarantine so "denied once" becomes "removed from where it was". Files up to
+  100 MB are scanned; to make that real the installer raises the system `clamd.conf` limits
   (`MaxFileSize`, `MaxScanSize`, `StreamMaxLength`…) to 100 MB and restarts `clamav-daemon` —
   only when the current value is lower, and always with a `.clv3000.bak` backup. Extra folders can
   be added in Settings;
   folders on the ignore list are never scanned, even when they sit inside a watched one. Plugging
   in a drive after protection started needs one restart (fanotify marks do not follow new mounts).
-  The app checks the mount table when the window regains focus and whenever Settings → Real-time is
-  open — no background polling — and keeps the restart prompt on the dashboard until you restart.
-  Requires the `clamav-daemon` package. On systemd systems CLV3000 installs a
-  `clv3000-clamonacc.service` unit (root-owned config under `/etc/clv3000`, log under
+  The agent re-reads the mount table every few seconds and keeps the restart prompt on the
+  dashboard until you restart. Requires the `clamav-daemon` package. On systemd systems CLV3000
+  installs a `clv3000-clamonacc.service` unit (root-owned config under `/etc/clv3000`, log under
   `/var/log/clv3000`) after one polkit authorization. The service starts at boot, keeps running
   when CLV3000 is closed, and is restarted by systemd if it crashes. On glibc 2.44+ the unit also
   preloads a small root-owned compatibility shim (`/usr/lib/clv3000/libclv3000-ftsfix.so`,
@@ -92,18 +96,26 @@ post-scan actions.
   clamonacc silently watch only the top-level folder and abort startup when an ignore folder sits
   inside a watched one. Without systemd the app falls back to launching `clamonacc` with `pkexec`
   for the current session.
+- **Background agent** — `clv3000-agent` is a headless daemon that owns every ClamAV process:
+  on-demand scans, `freshclam` updates, `clamd`/`clamonacc` lifecycle, real-time quarantine,
+  boot/scheduled scans and periodic update checks. The GUI is a client: it sends commands over a
+  Unix socket and subscribes to an event stream for progress and results. Start the agent once
+  (autostart does it at login); the GUI reconnects to it whenever the window opens and can also
+  spawn it if it is not running.
 - **Background scanner** — When `clamd`/`clamdscan` are installed, quick/full scans run through
   a private, per-user `clamd` instance so the signature database is loaded once instead of on
   every scan. Deep scans still use standalone `clamscan` (they need per-run parser flags).
 - **Folder lists with a native picker** — Scan include/exclude folders are edited as lists:
   `+` opens the desktop folder picker, `−` removes a row.
 - **Resource Monitor** — Real-time CPU and memory usage in the bottom status bar.
-- **Autostart** — Registers an XDG autostart entry at `~/.config/autostart/clv3000.desktop`,
-  configurable from the Settings page. There is no tray, so autostart shows the main window.
-  This is independent of real-time protection: the `clv3000-clamonacc.service` system service
-  starts at boot even when CLV3000 itself is not running.
-- **Single-instance lock** — A Unix domain socket in the config directory guarantees one
-  instance; a second instance forwards its scan/show request then exits cleanly.
+- **Autostart** — Registers an XDG autostart entry at `~/.config/autostart/clv3000-agent.desktop`,
+  configurable from the Settings page. Autostart launches the **background agent**, not the GUI:
+  protection, scheduled scans and database updates begin silently at login without opening a
+  window. The `clv3000-clamonacc.service` system service separately starts the fanotify watcher at
+  boot even when neither process is running.
+- **Single-instance locks** — The GUI binds a Unix domain socket in the config directory; a second
+  GUI forwards its scan/show request then exits cleanly. The agent has its own socket and refuses
+  to start a second copy.
 - **File gene cache** — Content-hash based cache (blake3) that remembers scan results for
   unchanged files, accelerating rescans of the same paths.
 - **Quarantine management** — The Settings page provides a quarantine list with **restore**
@@ -138,11 +150,14 @@ drop a portable `clamav/` directory next to the executable:
 ### 2. Build and run
 
 ```bash
-cargo run --release
+cargo build --release
+target/release/clv3000-agent &   # background protection (autostart does this at login)
+target/release/clv3000           # GUI; reconnects to the running agent
 ```
 
-Place the executable and the optional `clamav/` directory in the same folder, then run it from
-a terminal or your application menu.
+Place both executables and the optional `clamav/` directory in the same folder. The GUI looks for
+`clv3000-agent` next to its own binary; set `CLV3000_AGENT_BIN` to override the path. If the agent
+is not running when the GUI starts, the GUI spawns it automatically.
 
 If the engine is missing, CLV3000 will not crash — on launch it runs a **system self-check**
 and offers a one-click `apt-get` install (via `pkexec`) of whatever is missing: `clamav`,
@@ -173,16 +188,16 @@ sudo apt install build-essential pkg-config \
 cargo build --release
 ```
 
-Output: `target/release/clv3000`.
+Output: `target/release/clv3000` (GUI) and `target/release/clv3000-agent` (background daemon).
 
 ### Build a Debian/Ubuntu `.deb`
 
-The packaging script builds the release binary and produces a self-contained package under `dist/`
-(the app itself; ClamAV is a `Recommends`, not bundled):
+The packaging script builds both release binaries and produces a self-contained package under
+`dist/` (the app itself; ClamAV is a `Recommends`, not bundled):
 
 ```bash
 ./packaging/build-deb.sh                # cargo build --release --locked, then dpkg-deb
-./packaging/build-deb.sh --no-build     # reuse target/release/clv3000
+./packaging/build-deb.sh --no-build     # reuse target/release/clv3000{,-agent}
 ./packaging/build-deb.sh -o /tmp/out    # custom output directory
 ```
 
@@ -197,14 +212,20 @@ Overridable environment variables include `DEB_ARCH`, `DEB_REVISION`, `DEB_MAINT
 
 ## Command-line
 
+The GUI (`clv3000`) accepts:
+
 | Argument | Behavior |
 |----------|----------|
 | `--scan-path <path>` / `--scan-path=<path>` | Scan a file or folder. If an instance is already running, the path is forwarded to it. |
 | `--show` | Bring the running window to the front (or just show the window on cold start). |
 | `--help` / other | Ignored, so stale desktop entries never fail to launch. |
 
-There is **no system tray** on Linux: closing the window quits the app. Consequently there is no
-`--tray-only` mode, and autostart launches the normal window.
+The agent (`clv3000-agent`) takes no arguments; it is single-instance and exits immediately if
+another agent already owns the socket.
+
+There is **no system tray** on Linux: closing the window quits the GUI, but the background agent
+and the `clv3000-clamonacc.service` keep protecting the machine. Consequently there is no
+`--tray-only` mode, and autostart launches the agent without a window.
 
 ## Verification Checklist
 
@@ -224,8 +245,12 @@ There is **no system tray** on Linux: closing the window quits the app. Conseque
    resets properly.
 7. Quarantine a detected threat, then verify it appears in Settings → Quarantine & Ignore and can
    be restored or deleted.
-8. Toggle autostart and confirm `~/.config/autostart/clv3000.desktop` is created/removed.
-9. Cross-check CPU/memory values in the bottom status bar against `top` / `htop`.
+8. Toggle autostart and confirm `~/.config/autostart/clv3000-agent.desktop` is created/removed,
+   and that `clv3000-agent` is running after login (`pgrep -a clv3000-agent`).
+9. Close the window (the agent keeps running), set a scheduled scan a few minutes ahead, and
+   confirm it starts and records history with no GUI open. Check `agent.log` for the periodic
+   database update attempt.
+10. Cross-check CPU/memory values in the bottom status bar against `top` / `htop`.
 
 ## License
 

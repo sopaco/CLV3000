@@ -1,20 +1,13 @@
-//! 病毒库页状态：freshclam 更新、版本查询、引擎探测缓存。
+//! 病毒库页状态：更新请求（由代理执行）、版本展示、引擎探测缓存。
+//!
+//! freshclam 调用已经移到 `clv3000-agent`；这里只负责 UI 状态与 IPC。
 
-use crate::clamav_info::ClamAvInfo;
+use crate::freshclam::UpdateOutcome;
 use crate::paths;
 use crate::system_setup::{self, Detection, InstallMsg, Needs};
 use eframe::egui;
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
-
-use super::super::freshclam::run_freshclam;
-
-/// 病毒库更新结果：区分"真的更新了"和"已经是最新、无需更新"。
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum UpdateOutcome {
-    Updated,
-    AlreadyUpToDate,
-}
 
 /// 安装线程结束后，排空日志时返回给 UI 的结果。
 #[derive(Debug, Clone)]
@@ -41,15 +34,12 @@ pub(crate) struct EngineProbe {
 
 pub(crate) struct VirusDbState {
     pub(crate) updating: bool,
-    rx: Option<Receiver<Result<UpdateOutcome, String>>>,
-    version_rx: Option<Receiver<String>>,
     /// 页面内容高度缓存（垂直居中用，见 `widgets::vertically_centered`）。
     pub(crate) content_height: f32,
     pub(crate) db_version: Option<String>,
+    /// 已经向代理发过版本查询、还没收到回复：避免每帧重复发 IPC。
+    version_requested: bool,
     engine_probe: Option<EngineProbe>,
-    /// 本次运行是否已经发起过一次自动检查。自动检查只在启动后做一次
-    /// （结果与「上次检查」时间一起展示），不做高频轮询。
-    auto_check_done: bool,
     /// 启动自检是否已经跑过（每次运行只探测/弹一次）。
     self_check_done: bool,
     /// 系统里 ClamAV / apt / pkexec / 更新服务的存在性探测（惰性缓存）。
@@ -66,12 +56,10 @@ impl VirusDbState {
     pub(super) fn new() -> Self {
         Self {
             updating: false,
-            rx: None,
-            version_rx: None,
             content_height: 0.0,
             db_version: None,
+            version_requested: false,
             engine_probe: None,
-            auto_check_done: false,
             self_check_done: false,
             setup_probe: None,
             install_phase: InstallPhase::Idle,
@@ -103,6 +91,7 @@ impl VirusDbState {
         self.setup_probe = None;
         self.engine_probe = None;
         self.db_version = None;
+        self.version_requested = false;
         self.refresh_db_version(ctx.clone());
     }
 
@@ -161,6 +150,9 @@ impl VirusDbState {
 
     /// 用户确认后，在后台线程执行 apt 安装。失败（例如没有 pkexec）直接进入
     /// `Failed` 阶段，界面上仍能看到可复制的手动命令。
+    ///
+    /// 安装软件包属于系统管理，不是 ClamAV 扫描/更新操作，仍由 GUI 发起；
+    /// 安装成功后代理会在下一轮环境预检里接上。
     pub(crate) fn start_install(&mut self, needs: Needs) {
         if self.is_installing() {
             return;
@@ -204,6 +196,7 @@ impl VirusDbState {
                             self.invalidate_setup_probe();
                             self.engine_probe = None;
                             self.db_version = None;
+                            self.version_requested = false;
                             self.refresh_db_version(ctx.clone());
                             outcome = Some(InstallEvent::Succeeded);
                         }
@@ -248,103 +241,53 @@ impl VirusDbState {
         self.engine_probe.as_ref().expect("just set above")
     }
 
-    pub(super) fn invalidate_engine_probe(&mut self) {
-        self.engine_probe = None;
-    }
-
-    pub(crate) fn refresh_db_version(&mut self, ctx: egui::Context) {
-        if self.version_rx.is_some() {
+    /// 请代理重新读取病毒库版本。代理算完会推 `AgentEvent::DbVersion`。
+    pub(crate) fn refresh_db_version(&mut self, _ctx: egui::Context) {
+        if self.version_requested {
             return;
         }
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.version_rx = Some(rx);
-        std::thread::spawn(move || {
-            let v = ClamAvInfo::database_version();
-            let _ = tx.send(v);
-            ctx.request_repaint();
-        });
+        self.version_requested = true;
+        crate::agent_client::refresh_database_version();
     }
 
-    pub(crate) fn start_update(&mut self, ctx: egui::Context) {
-        if self.updating || !paths::freshclam_available() {
-            return;
+    /// 代理推送版本后调用。
+    pub(crate) fn set_db_version(&mut self, version: String) {
+        if self.db_version.as_deref() != Some(version.as_str()) {
+            self.db_version = Some(version);
         }
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.rx = Some(rx);
-        self.updating = true;
-        std::thread::spawn(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run_freshclam))
-                .unwrap_or_else(|payload| {
-                    let msg = if let Some(s) = payload.downcast_ref::<&str>() {
-                        (*s).to_string()
-                    } else if let Some(s) = payload.downcast_ref::<String>() {
-                        s.clone()
-                    } else {
-                        "unknown panic payload".to_string()
-                    };
-                    Err(format!("Update thread panicked: {msg}"))
-                });
-            let _ = tx.send(result);
-            ctx.request_repaint();
-        });
+        self.version_requested = false;
     }
 
-    /// 自动检查：本次运行只发起一次（`auto_check_done` 置位后不再重复）。
-    /// 放在 `poll_background` 每帧调用里，返回 true 表示这一帧发起了检查。
-    pub(crate) fn maybe_auto_update(&mut self, ctx: egui::Context) -> bool {
-        if self.auto_check_done || self.updating {
-            return false;
+    /// 用户点「Update Database」：转成代理请求。
+    pub(crate) fn start_update(&mut self) -> Result<(), String> {
+        if self.updating {
+            return Ok(());
         }
-        self.auto_check_done = true;
         if !paths::freshclam_available() {
-            return false;
+            return Err("freshclam is not installed".to_string());
         }
-        // apt 安装的 freshclam 写入 `/var/lib/clamav` 需要管理员授权。自动检查
-        // 不应该在启动时静默弹 polkit 授权框：这种情况交给系统的
-        // `clamav-freshclam` 服务，用户在界面上手动点「Update Database」时再提权。
-        let needs_elevation = {
-            let detection = self.setup();
-            !detection.is_root
-                && detection
-                    .freshclam
-                    .as_deref()
-                    .map(system_setup::is_apt_managed)
-                    .unwrap_or(false)
-        };
-        if needs_elevation {
-            return false;
-        }
-        self.start_update(ctx);
-        true
+        crate::agent_client::update_database()?;
+        self.updating = true;
+        Ok(())
     }
 
-    pub(super) fn poll(&mut self) -> Option<Result<UpdateOutcome, String>> {
-        let update_result = match self.rx.as_ref().map(|rx| rx.try_recv()) {
-            Some(Ok(r)) => {
-                self.updating = false;
-                self.rx = None;
-                Some(r)
-            }
-            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
-                self.updating = false;
-                self.rx = None;
-                Some(Err("Update thread stopped unexpectedly".to_string()))
-            }
-            _ => None,
-        };
-
-        match self.version_rx.as_ref().map(|rx| rx.try_recv()) {
-            Some(Ok(v)) => {
-                self.db_version = Some(v);
-                self.version_rx = None;
-            }
-            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
-                self.version_rx = None;
-            }
-            _ => {}
+    /// 代理推送更新结果后调用。
+    pub(super) fn finish_update(&mut self, result: &Result<UpdateOutcome, String>) {
+        self.updating = false;
+        if result.is_ok() {
+            self.version_requested = false;
+            self.refresh_db_version(egui::Context::default());
         }
+    }
 
-        update_result
+    pub(crate) fn set_update_running(&mut self, running: bool) {
+        self.updating = running;
+    }
+}
+
+impl Default for VirusDbState {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -422,5 +365,18 @@ mod tests {
         state.open_install();
         assert!(!state.auto_opened);
         assert_eq!(state.install_phase, InstallPhase::Confirm);
+    }
+
+    /// 代理推送版本后要落到界面状态，并清掉"已请求"标记（允许后续刷新）。
+    #[test]
+    fn agent_version_is_recorded_and_unblocks_refresh() {
+        let mut state = VirusDbState::new();
+        state.version_requested = true;
+        state.set_db_version("28170 (Sat Oct 28 09:32:57 2026)".to_string());
+        assert_eq!(
+            state.db_version.as_deref(),
+            Some("28170 (Sat Oct 28 09:32:57 2026)")
+        );
+        assert!(!state.version_requested);
     }
 }

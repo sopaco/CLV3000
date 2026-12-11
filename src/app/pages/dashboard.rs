@@ -16,8 +16,8 @@ use egui::{Color32, Stroke, Vec2};
 pub(in crate::app) fn dashboard_page(ui: &mut egui::Ui, ctx: &egui::Context, app: &mut App) {
     let today = Timestamp::now();
 
-    // 信息卡要展示病毒库版本；None 时触发一次后台刷新（真实环境读 clamscan -V，
-    // 只发一次线程；预览/测试里会预置 Some 跳过，见 ui_preview 公共底座）。
+    // 信息卡要展示病毒库版本；None 时请代理刷新一次（版本由代理跑
+    // `clamscan -V` 解析后推回；预览/测试里会预置 Some 跳过，见 ui_preview 公共底座）。
     if app.core.virus_db.db_version.is_none() {
         app.core.virus_db.refresh_db_version(ctx.clone());
     }

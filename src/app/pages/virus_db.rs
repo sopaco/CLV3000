@@ -614,7 +614,7 @@ fn log_box(ui: &mut egui::Ui, lines: &[String], max_height: f32) {
 fn db_card(ui: &mut egui::Ui, app: &mut App) {
     let mut pending_toast: Option<String> = None;
     let core = &mut app.core;
-    // 版本懒加载：预览/测试预置 Some 跳过真实 clamscan -V 子进程。
+    // 版本懒加载：预览/测试预置 Some 跳过真实 `clamscan -V`（由代理执行）。
     if core.virus_db.db_version.is_none() {
         core.virus_db.refresh_db_version(ui.ctx().clone());
     }
@@ -634,9 +634,9 @@ fn db_card(ui: &mut egui::Ui, app: &mut App) {
             apt_freshclam && detection.freshclam_service,
             detection.apt_get.is_some(),
             // apt 管理的 freshclam 写入 /var/lib/clamav 需要管理员权限。启动时
-            // 自动更新不能静默弹 polkit 授权框（见 `maybe_auto_update`），所以
-            // 非 root 下「自动更新」开关即使打开也不会真正跑——界面必须如实禁用，
-            // 不能留一个看着开、实际永不执行的开关。
+            // 自动更新不能静默弹 polkit 授权框（见 `agent::schedule_auto_update`），
+            // 所以非 root 下「自动更新」开关即使打开也不会真正跑——界面必须如实
+            // 禁用，不能留一个看着开、实际永不执行的开关。
             apt_freshclam && !detection.is_root,
         )
     };
@@ -785,8 +785,12 @@ fn db_card(ui: &mut egui::Ui, app: &mut App) {
                     }
                     // 副作用延迟到渲染后统一落地，渲染闭包里不再穿插可变借用。
                     if clicked_update && !core.virus_db.updating {
-                        core.virus_db.start_update(ui.ctx().clone());
-                        pending_toast = Some("Updating database…".to_string());
+                        match core.virus_db.start_update() {
+                            Ok(()) => {
+                                pending_toast = Some("Updating database…".to_string())
+                            }
+                            Err(e) => pending_toast = Some(e),
+                        }
                     }
                     if clicked_open {
                         paths::ensure_dir(&detail_dir);
@@ -840,7 +844,7 @@ fn db_card(ui: &mut egui::Ui, app: &mut App) {
             } else if auto_update_blocked {
                 "Needs administrator rights — use Update Database above to update manually"
             } else {
-                "Check for new definitions on launch and refresh the database silently"
+                "Check for new definitions periodically in the background so scans use current signatures"
             };
             if widgets::toggle_setting_row(
                 ui,
@@ -863,7 +867,7 @@ fn db_card(ui: &mut egui::Ui, app: &mut App) {
                     Some(t) => {
                         format!("Last checked {}", t.display_relative_to(&Timestamp::now()))
                     }
-                    None if auto => "The first check runs when CLV3000 starts".to_string(),
+                    None if auto => "The background agent checks daily".to_string(),
                     None => "Automatic checks are off — update manually".to_string(),
                 }
             };

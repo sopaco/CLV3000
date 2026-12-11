@@ -601,19 +601,53 @@ impl AppConfig {
     }
 
     pub fn save(&self) {
+        let _lock = ConfigLock::acquire();
+        // GUI 用整文件保存用户设置。扫描历史、最后一次扫描、更新时间与隔离
+        // 记录由代理写入；用磁盘上的版本覆盖内存里的旧副本，避免扫描刚结束
+        // 时 GUI 的一次保存把它们抹掉。隔离区的增删走 `commit`（已经落盘并
+        // 回读），所以这里以磁盘为准不会丢掉用户刚做的隔离操作。
+        let mut config = self.clone();
+        let disk = Self::load();
+        config.scan_history = disk.scan_history;
+        config.last_quick_scan = disk.last_quick_scan;
+        config.last_full_scan = disk.last_full_scan;
+        config.last_update_check = disk.last_update_check;
+        config.quarantined = disk.quarantined;
+        config.save_unlocked();
+    }
+
+    fn save_unlocked(&self) {
         let dir = paths::app_data_dir();
         paths::ensure_dir(&dir);
         let Ok(text) = toml::to_string_pretty(self) else {
             return;
         };
         let path = paths::config_file_path();
-        // 先写临时文件再 rename：GUI 与退出后的后台代理都可能写配置。直接
-        // `write` 中途被杀（注销、崩溃）会留下半截 TOML，下次 `load` 解析失败
-        // 会把整份配置退回默认值，等于把用户的设置与隔离记录一起清空。
-        let tmp = path.with_extension("toml.tmp");
+        // 先写临时文件再 rename：GUI 与后台代理都可能写配置。直接 `write` 中途
+        // 被杀（注销、崩溃）会留下半截 TOML，下次 `load` 解析失败会把整份配置
+        // 退回默认值，等于把用户的设置与隔离记录一起清空。
+        //
+        // 临时文件名带上 pid：GUI 与代理各自有自己的 tmp，不会互相覆盖再
+        // rename 出一个"对方的半成品"。
+        let tmp = path.with_extension(format!("toml.{}.tmp", std::process::id()));
         if std::fs::write(&tmp, text).is_ok() {
             let _ = std::fs::rename(&tmp, &path);
         }
+    }
+
+    /// 在跨进程排他锁内对**磁盘上最新的配置**做一次读-改-写。
+    ///
+    /// 代理写扫描历史、隔离记录、`last_update_check` 时必须用它：如果拿启动时
+    /// 的旧副本整文件覆盖，会把 GUI 刚保存的设置一起抹掉。GUI 的整文件
+    /// [`save`](Self::save) 也走同一把锁，至少保证不会出现撕裂的 TOML。
+    pub fn update<F>(f: F)
+    where
+        F: FnOnce(&mut AppConfig),
+    {
+        let _lock = ConfigLock::acquire();
+        let mut config = Self::load();
+        f(&mut config);
+        config.save_unlocked();
     }
 
     pub fn is_ignored(&self, path: &str, virus_name: &str) -> bool {
@@ -651,35 +685,52 @@ impl AppConfig {
             virus_name,
             ignored_at: Some(Timestamp::now()),
         };
-        if !self.ignored.contains(&entry) {
-            self.ignored.push(entry);
-        }
-        self.save();
+        self.commit(|cfg| {
+            if !cfg.ignored.contains(&entry) {
+                cfg.ignored.push(entry);
+            }
+        });
     }
 
     /// 设置页「Ignored」列表的"移除"按钮用：把某条忽略记录删掉，下次扫描到同一
     /// 文件路径 + 同一病毒名会重新报出来。
     pub fn remove_ignored(&mut self, path: &str, virus_name: &str) {
-        self.ignored
-            .retain(|e| !(e.path == path && e.virus_name == virus_name));
-        self.save();
+        self.commit(|cfg| {
+            cfg.ignored
+                .retain(|e| !(e.path == path && e.virus_name == virus_name));
+        });
     }
 
     pub fn add_quarantined(&mut self, entry: QuarantineEntry) {
-        self.quarantined.push(entry);
-        self.save();
+        self.commit(|cfg| cfg.quarantined.push(entry));
     }
 
     /// 按 `stored_name`（隔离区里的实际文件名，唯一）移除一条隔离记录并落盘；
     /// 返回被移除的记录，供调用者（还原/彻底删除）拿到 `original_path` 等字段。
     pub fn remove_quarantined(&mut self, stored_name: &str) -> Option<QuarantineEntry> {
-        let idx = self
+        let entry = self
             .quarantined
             .iter()
-            .position(|e| e.stored_name == stored_name)?;
-        let entry = self.quarantined.remove(idx);
-        self.save();
+            .find(|e| e.stored_name == stored_name)?
+            .clone();
+        self.commit(|cfg| {
+            cfg.quarantined.retain(|e| e.stored_name != stored_name);
+        });
         Some(entry)
+    }
+
+    /// 把一次"对单条记录的小改动"安全地落盘：在跨进程锁内重新读取磁盘上的
+    /// 最新配置、应用改动、写回，然后把本进程的内存副本同步成合并后的结果。
+    ///
+    /// GUI 与代理是不同进程：GUI 内存里的 `AppConfig` 可能是几秒前的。直接
+    /// 整文件覆盖会把代理刚写入的扫描历史/隔离记录抹掉；只做"读盘 → 改 → 写"
+    /// 又会让 GUI 内存继续落后，下一次保存同样会覆盖。两步一起做才闭环。
+    fn commit<F>(&mut self, f: F)
+    where
+        F: FnOnce(&mut AppConfig),
+    {
+        AppConfig::update(f);
+        *self = AppConfig::load();
     }
 
     /// 把用户配置的排除项解析成绝对路径（`~` 展开为家目录）。
@@ -718,6 +769,53 @@ impl AppConfig {
         });
         if self.ignored.len() != before {
             self.save();
+        }
+    }
+}
+
+/// `config.toml` 的跨进程写锁。
+///
+/// GUI 与代理是两个进程，都会整文件保存配置。`flock(LOCK_EX)` 在进程退出时由
+/// 内核自动释放，不会留下需要人工清理的 stale lock。锁只覆盖"读 → 改 → 写"
+/// 这一小段，不覆盖整个运行期。
+struct ConfigLock {
+    _file: Option<std::fs::File>,
+}
+
+impl ConfigLock {
+    fn acquire() -> Self {
+        use std::os::fd::AsRawFd;
+
+        let dir = paths::app_data_dir();
+        paths::ensure_dir(&dir);
+        let Ok(file) = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(paths::config_lock_path())
+        else {
+            // 锁文件打不开（只读家目录等）：退化为不加锁，至少不要因此让
+            // 保存完全失效。
+            return Self { _file: None };
+        };
+        // SAFETY: `file` 在本次调用期间有效（局部变量）；`flock` 只操作 fd。
+        unsafe {
+            libc::flock(file.as_raw_fd(), libc::LOCK_EX);
+        }
+        Self { _file: Some(file) }
+    }
+}
+
+impl Drop for ConfigLock {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+
+        if let Some(file) = &self._file {
+            // SAFETY: fd 来源同上；进程退出时内核也会自动释放，这里显式解锁是
+            // 为了让同一进程内的后续保存能及时拿到锁。
+            unsafe {
+                libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+            }
         }
     }
 }

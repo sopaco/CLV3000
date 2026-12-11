@@ -117,25 +117,29 @@ fi
 HOMEPAGE="${DEB_HOMEPAGE:-}"
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 BIN="$TARGET_DIR/release/clv3000"
+AGENT_BIN="$TARGET_DIR/release/clv3000-agent"
 
 if [[ "$DO_BUILD" -eq 1 ]]; then
     echo "==> cargo build --release --locked"
     cargo build --release --locked
 else
-    echo "==> 跳过编译，复用 $BIN"
+    echo "==> 跳过编译，复用 $BIN 与 $AGENT_BIN"
 fi
 # 用 -s 而不是 -x：cargo 指纹损坏时可能留下 0 字节但带执行位的文件，
 # 直接打包会生成一个「安装成功但运行即崩」的坏包。
-[[ -s "$BIN" ]] || die "可执行文件不存在或为空：$BIN（去掉 --no-build 重新编译）"
-if command -v file >/dev/null 2>&1 && ! file "$BIN" | grep -q 'ELF'; then
-    die "$BIN 不是有效的 ELF 可执行文件"
-fi
+for bin in "$BIN" "$AGENT_BIN"; do
+    [[ -s "$bin" ]] || die "可执行文件不存在或为空：$bin（去掉 --no-build 重新编译）"
+    if command -v file >/dev/null 2>&1 && ! file "$bin" | grep -q 'ELF'; then
+        die "$bin 不是有效的 ELF 可执行文件"
+    fi
+done
 
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/clv3000-deb.XXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
 
 echo "==> 复制文件到 $STAGE"
 install -Dm755 "$BIN" "$STAGE/usr/bin/clv3000"
+install -Dm755 "$AGENT_BIN" "$STAGE/usr/bin/clv3000-agent"
 install -Dm644 assets/icons/icon_app.png \
     "$STAGE/usr/share/icons/hicolor/512x512/apps/clv3000.png"
 install -Dm644 assets/icons/icon_app.png "$STAGE/usr/share/pixmaps/clv3000.png"

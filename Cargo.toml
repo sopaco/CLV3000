@@ -2,6 +2,8 @@
 name = "clv3000"
 version = "0.7.8"
 edition = "2024"
+# `cargo run` / `cargo build` 默认产出 GUI；代理用 `--bin clv3000-agent` 单独构建。
+default-run = "clv3000"
 
 [dependencies]
 blake3 = "1"   # 文件基因缓存：内容哈希，纯 Rust、跨平台、比 SHA-256 快很多
@@ -15,6 +17,7 @@ image = { version = "0.25.10", default-features = false, features = ["png"] }
 # `libc` 本来就在 eframe/winit 的依赖图里，这里只是提升为直接依赖。
 libc = "0.2"
 serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0"
 sysinfo = "0.39.6"
 toml = "1.1.4"
 walkdir = "2.5.0"

@@ -403,7 +403,7 @@ fn auto_scan_rows(ui: &mut egui::Ui, app: &mut App) {
         ui,
         &mut boot,
         "Scan at startup",
-        "Runs a quick scan when CLV3000 starts",
+        "Runs a quick scan when the background agent starts",
         true,
     ) {
         app.core.config.auto_scan_on_boot = boot;
@@ -419,7 +419,7 @@ fn auto_scan_rows(ui: &mut egui::Ui, app: &mut App) {
         ui,
         &mut schedule_on,
         "Scheduled scan",
-        "Runs on the days and time you pick — CLV3000 must be open at that time",
+        "Runs on the days and time you pick — the background agent keeps running when the window is closed",
         true,
     ) {
         app.core.config.scheduled_scan = if schedule_on {
@@ -1194,13 +1194,14 @@ fn autostart_row(ui: &mut egui::Ui, app: &mut App) {
         .autostart_enabled
         .get_or_insert_with(crate::autostart::is_enabled);
     let mut checked = cached;
-    // Linux 没有系统托盘：自启动是「登录后直接显示主窗口」，不能写成「最小化到托盘」。
+    // 自启动的是后台代理，不是 GUI：登录后不弹窗口，直接开始实时防护、
+    // 定时扫描与自动更新。
     let changed = widgets::toggle_setting_row(
         ui,
         &mut checked,
-        "Start CLV3000 automatically at login",
-        "Shows the CLV3000 window at login. Real-time protection is a separate \
-         system service and keeps running even when CLV3000 is closed.",
+        "Start protection automatically at login",
+        "Runs the CLV3000 background agent at login: real-time protection, \
+         scheduled scans and database updates keep working without opening a window.",
         true,
     );
     if changed {

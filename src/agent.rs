@@ -1,0 +1,1176 @@
+//! `clv3000-agent`：headless 常驻进程，拥有全部 ClamAV 操作与自动调度。
+//!
+//! 进程模型：
+//! - GUI（`clv3000`）不再直接 spawn `clamscan` / `freshclam` / `clamonacc`；
+//!   它通过 [`Request`] 请求代理执行，并通过 `Subscribe` 接收 [`AgentEvent`]。
+//! - 代理由 XDG autostart 在登录时拉起（见 `autostart.rs`），GUI 关闭后继续
+//!   执行定时扫描、自动更新、实时检出隔离与通知。
+//! - 单实例通过绑定 `agent.sock` 实现：绑定成功即拥有代理；已有实例在跑时
+//!   [`run`] 直接返回，不会出现第二份扫描/实时监控。
+//!
+//! 协议：Unix socket 上的逐行 JSON。每条普通连接发一个 [`Request`]、读一个
+//! [`Response`] 后关闭；订阅连接在发送 `Subscribe` 后保持打开，代理持续写入
+//! [`AgentEvent`] 行。
+
+use crate::auto_scan::{AutoScanKind, AutoScanState};
+use crate::clamav_info::ClamAvInfo;
+use crate::config::{AppConfig, RealtimeOptions, ScanAction, ScanRecord, ThreatSnapshot};
+use crate::freshclam::{self, UpdateOutcome};
+use crate::localtime::Timestamp;
+use crate::paths;
+use crate::realtime::{self, Detection, RealtimeManager, Status};
+use crate::scan::{self, IncompleteReason, ScanEvent, ScanKind, ScanTrigger, Threat};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+/// 代理日志超过这个大小就在下次启动时清空。
+const MAX_AGENT_LOG: u64 = 512 * 1024;
+/// 主循环空转间隔；扫描进行中缩短，让进度事件尽快送到 GUI。
+const IDLE_TICK: Duration = Duration::from_millis(200);
+const SCAN_TICK: Duration = Duration::from_millis(60);
+/// 自动更新检查周期（代理常驻，不能像 GUI 那样"每次运行只查一次"）。
+const AUTO_UPDATE_INTERVAL: Duration = Duration::from_secs(24 * 3600);
+/// 代理启动后延迟多久做第一次自动更新检查，避免和开机扫描/登录风暴撞车。
+const AUTO_UPDATE_START_DELAY: Duration = Duration::from_secs(30);
+/// 自动更新**启动失败**（还没装 freshclam、引擎忙等可恢复问题）后的重试间隔。
+/// 不能沿用 24h 周期：用户装好 freshclam 后不该再白等一天。
+const AUTO_UPDATE_RETRY: Duration = Duration::from_secs(3600);
+/// 实时监控挂载表刷新周期（发现新插入的 U 盘）。
+const MOUNT_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+
+// ───────────────────────────── IPC 协议 ─────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RealtimeAction {
+    /// 按当前配置同步（配置变化后调用）。
+    Sync,
+    /// 用户显式启用/授权后启动。
+    Start,
+    Stop,
+    Restart,
+    /// 环境变化（例如刚装完 clamav-daemon）后重新预检。
+    Recheck,
+    RefreshMounts,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Request {
+    Ping,
+    Status,
+    /// 订阅事件流：连接在发送后保持打开。
+    Subscribe,
+    StartScan {
+        kind: ScanKind,
+        trigger: ScanTrigger,
+        /// 用户显式点名的目标（自定义扫描 / 文件管理器「打开方式」）。
+        target: Option<PathBuf>,
+        /// 一批已知路径的复验（威胁复扫 / Retry unscannable）。
+        paths: Vec<PathBuf>,
+    },
+    CancelScan,
+    UpdateDatabase,
+    RefreshDatabaseVersion,
+    Realtime {
+        action: RealtimeAction,
+        options: RealtimeOptions,
+    },
+    Shutdown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Response {
+    Ok,
+    Busy(String),
+    Error(String),
+    Status(AgentStatus),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanRunning {
+    pub kind: ScanKind,
+    pub trigger: ScanTrigger,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentStatus {
+    pub scanning: Option<ScanRunning>,
+    pub update_running: bool,
+    pub db_version: Option<String>,
+}
+
+/// 实时监控的只读快照：代理是唯一持有 `RealtimeManager` 的进程，GUI 通过它
+/// 渲染状态条、最近检出与"需要重启"提示。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RealtimeSnapshot {
+    pub status: Status,
+    pub recent: Vec<Detection>,
+    pub total: usize,
+    pub needs_restart: bool,
+    pub mounts_changed: bool,
+    pub upgrade_pending: bool,
+}
+
+impl Default for RealtimeSnapshot {
+    fn default() -> Self {
+        Self {
+            status: Status::Off,
+            recent: Vec::new(),
+            total: 0,
+            needs_restart: false,
+            mounts_changed: false,
+            upgrade_pending: false,
+        }
+    }
+}
+
+/// 一次扫描结束后的最终结果（含自动处置后的剩余威胁）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanOutcome {
+    pub scanned: usize,
+    pub elapsed_secs: f64,
+    pub cancelled: bool,
+    /// 自动处置之后仍需要用户查看的威胁。
+    pub threats: Vec<ThreatSnapshot>,
+    /// 本次扫描发现（未被忽略）的威胁总数，自动处置前。
+    pub found: usize,
+    pub auto_handled: usize,
+    pub auto_action: Option<ScanAction>,
+    pub incomplete_count: usize,
+    pub skipped_count: usize,
+    pub target: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum AgentEvent {
+    /// 订阅建立后代理立即发送的初始快照。
+    Hello {
+        status: AgentStatus,
+        realtime: RealtimeSnapshot,
+    },
+    Scan {
+        kind: ScanKind,
+        trigger: ScanTrigger,
+        event: ScanEvent,
+    },
+    ScanFinished {
+        kind: ScanKind,
+        trigger: ScanTrigger,
+        outcome: ScanOutcome,
+    },
+    UpdateStarted,
+    UpdateFinished {
+        result: Result<UpdateOutcome, String>,
+    },
+    DbVersion(String),
+    Realtime(RealtimeSnapshot),
+    /// 代理改写了 `config.toml`（扫描历史、隔离记录、更新时间、授权状态）。
+    /// GUI 收到后重新加载，避免内存里的旧副本覆盖代理刚写入的内容。
+    ConfigChanged,
+    Toast(String),
+    /// 代理不可达（GUI 订阅线程会每隔几秒重试）。
+    Disconnected,
+}
+
+// ───────────────────────────── 进程入口 ─────────────────────────────
+
+/// 代理二进制入口：绑定单实例 socket 并进入主循环。
+pub fn run() {
+    // 单元测试二进制的 `current_exe` 是测试 harness；不能真的绑定 socket/写 pid。
+    if cfg!(test) {
+        return;
+    }
+    set_process_name();
+    // pid/log/配置都落在配置目录；先确保它存在，否则最早的启动日志会静默
+    // 丢失（socket 在运行时目录，可能已存在，不代表配置目录也建好了）。
+    paths::ensure_dir(&paths::app_data_dir());
+    let Some(listener) = bind_singleton() else {
+        log("another agent is already running; exiting");
+        return;
+    };
+    truncate_log();
+    write_pid();
+    log(&format!("agent started (pid {})", std::process::id()));
+
+    let mut agent = Agent::new(listener);
+    agent.run();
+    log("agent exiting");
+    // 私有 clamd 是代理拉起的，代理退出时要一起收掉：否则会留下一个无人管理
+    // 的守护进程，下次启动还可能继续加载旧病毒库。
+    if crate::scan::clamd::stop_user_daemon() {
+        log("stopped private clamd on shutdown");
+    }
+    cleanup_state();
+}
+
+fn bind_singleton() -> Option<UnixListener> {
+    let dir = paths::app_runtime_dir();
+    paths::ensure_dir(&dir);
+    let sock = paths::agent_socket();
+    if let Ok(listener) = UnixListener::bind(&sock) {
+        let _ = listener.set_nonblocking(true);
+        return Some(listener);
+    }
+    // socket 文件已存在：能连上说明另一个代理活着；连不上就是崩溃残留。
+    if UnixStream::connect(&sock).is_ok() {
+        return None;
+    }
+    let _ = std::fs::remove_file(&sock);
+    let listener = UnixListener::bind(&sock).ok()?;
+    let _ = listener.set_nonblocking(true);
+    Some(listener)
+}
+
+fn set_process_name() {
+    const NAME: &std::ffi::CStr = c"clv3000-agent";
+    // SAFETY: `prctl` 只读取该静态 C 字符串，不改进程内存布局。
+    unsafe {
+        libc::prctl(libc::PR_SET_NAME, NAME.as_ptr(), 0, 0, 0);
+    }
+}
+
+fn write_pid() {
+    let _ = std::fs::write(paths::agent_pid(), std::process::id().to_string());
+}
+
+fn cleanup_state() {
+    let _ = std::fs::remove_file(paths::agent_pid());
+    let _ = std::fs::remove_file(paths::agent_socket());
+}
+
+fn truncate_log() {
+    if std::fs::metadata(paths::agent_log())
+        .map(|meta| meta.len())
+        .unwrap_or(0)
+        > MAX_AGENT_LOG
+    {
+        let _ = std::fs::write(paths::agent_log(), b"");
+    }
+}
+
+/// 代理诊断日志。写入失败一律忽略：日志不该影响保护主流程。
+pub fn log(message: &str) {
+    paths::ensure_dir(&paths::app_data_dir());
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(paths::agent_log())
+    else {
+        return;
+    };
+    let secs = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let _ = writeln!(file, "{secs} {message}");
+}
+
+// ───────────────────────────── 代理状态机 ─────────────────────────────
+
+struct ActiveScan {
+    kind: ScanKind,
+    trigger: ScanTrigger,
+    target: Option<PathBuf>,
+    rx: Receiver<ScanEvent>,
+    cancel: scan::CancelFlag,
+    found: Vec<Threat>,
+    incomplete_count: usize,
+    skipped_count: usize,
+    started_at: Instant,
+    current: ScanRunning,
+}
+
+struct Agent {
+    listener: UnixListener,
+    subscribers: Arc<Mutex<Vec<Sender<AgentEvent>>>>,
+    config_cache: ConfigCache,
+    scan: Option<ActiveScan>,
+    update_rx: Option<Receiver<Result<UpdateOutcome, String>>>,
+    /// 这次更新是否由自动调度发起（决定成功/失败是否发桌面通知）。
+    update_auto: bool,
+    version_rx: Option<Receiver<String>>,
+    db_version: Option<String>,
+    auto_scan: AutoScanState,
+    last_auto_update: Option<Instant>,
+    /// 自动更新启动失败后的下一次重试时刻；`None` 表示没有待重试。
+    auto_update_retry_at: Option<Instant>,
+    /// 病毒库更新成功后需要重启私有 clamd，但当时有扫描在跑，等它结束再停。
+    clamd_stop_pending: bool,
+    started_at: Instant,
+    realtime: RealtimeManager,
+    realtime_seen: HashMap<String, Instant>,
+    last_snapshot: Option<RealtimeSnapshot>,
+    last_mount_refresh: Option<Instant>,
+    exit: bool,
+}
+
+impl Agent {
+    fn new(listener: UnixListener) -> Self {
+        Self {
+            listener,
+            subscribers: Arc::new(Mutex::new(Vec::new())),
+            config_cache: ConfigCache::default(),
+            scan: None,
+            update_rx: None,
+            update_auto: false,
+            version_rx: None,
+            db_version: None,
+            auto_scan: AutoScanState::new(),
+            last_auto_update: None,
+            auto_update_retry_at: None,
+            clamd_stop_pending: false,
+            started_at: Instant::now(),
+            realtime: RealtimeManager::new(),
+            realtime_seen: HashMap::new(),
+            last_snapshot: None,
+            last_mount_refresh: None,
+            exit: false,
+        }
+    }
+
+    fn run(&mut self) {
+        // 启动后立刻读一次版本，GUI 订阅时就能拿到（避免病毒库页显示空）。
+        self.start_version_refresh();
+        loop {
+            self.accept_requests();
+            self.poll_scan();
+            self.poll_update();
+            self.poll_version();
+            self.poll_realtime();
+            self.schedule_auto_tasks();
+            if self.exit {
+                break;
+            }
+            std::thread::sleep(if self.scan.is_some() {
+                SCAN_TICK
+            } else {
+                IDLE_TICK
+            });
+        }
+        let _ = std::fs::remove_file(paths::agent_socket());
+    }
+
+    // ── IPC ──────────────────────────────────────────────────────────
+
+    fn accept_requests(&mut self) {
+        // 一次最多处理若干条，避免大量连接把事件轮询饿死。
+        for _ in 0..32 {
+            let stream = match self.listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return,
+                Err(err) => {
+                    log(&format!("accept failed: {err}"));
+                    return;
+                }
+            };
+            self.handle_connection(stream);
+        }
+    }
+
+    fn handle_connection(&mut self, stream: UnixStream) {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let reader_stream = match stream.try_clone() {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        let mut reader = BufReader::new(reader_stream);
+        let mut line = String::new();
+        if reader.read_line(&mut line).is_err() {
+            return;
+        }
+        let request: Request = match serde_json::from_str(line.trim()) {
+            Ok(req) => req,
+            Err(err) => {
+                respond(&stream, &Response::Error(format!("bad request: {err}")));
+                return;
+            }
+        };
+        if matches!(request, Request::Subscribe) {
+            self.handle_subscribe(stream);
+            return;
+        }
+        let response = self.handle_request(request);
+        respond(&stream, &response);
+    }
+
+    fn handle_request(&mut self, request: Request) -> Response {
+        match request {
+            Request::Ping => Response::Ok,
+            Request::Subscribe => Response::Ok, // 已在 handle_connection 分流
+            Request::Status => Response::Status(self.status()),
+            Request::StartScan {
+                kind,
+                trigger,
+                target,
+                paths,
+            } => match self.start_scan(kind, trigger, target, paths) {
+                Ok(()) => Response::Ok,
+                Err(err) => Response::Busy(err),
+            },
+            Request::CancelScan => {
+                if let Some(scan) = &self.scan {
+                    scan.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                Response::Ok
+            }
+            Request::UpdateDatabase => match self.start_update(false) {
+                Ok(()) => Response::Ok,
+                Err(err) => Response::Error(err),
+            },
+            Request::RefreshDatabaseVersion => {
+                self.start_version_refresh();
+                Response::Ok
+            }
+            Request::Realtime { action, options } => {
+                self.apply_realtime_action(action, &options);
+                Response::Ok
+            }
+            Request::Shutdown => {
+                self.exit = true;
+                Response::Ok
+            }
+        }
+    }
+
+    fn handle_subscribe(&mut self, stream: UnixStream) {
+        let (tx, rx) = channel();
+        self.subscribers.lock().unwrap().push(tx.clone());
+        let hello = AgentEvent::Hello {
+            status: self.status(),
+            realtime: self.realtime_snapshot(),
+        };
+        let _ = tx.send(hello);
+        std::thread::Builder::new()
+            .name("clv3000-agent-subscriber".to_string())
+            .spawn(move || {
+                let mut stream = stream;
+                for event in rx {
+                    let Ok(line) = serde_json::to_string(&event) else {
+                        continue;
+                    };
+                    if writeln!(stream, "{line}").is_err() || stream.flush().is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok();
+    }
+
+    fn broadcast(&self, event: AgentEvent) {
+        let mut subscribers = self.subscribers.lock().unwrap();
+        subscribers.retain(|tx| tx.send(event.clone()).is_ok());
+    }
+
+    fn status(&self) -> AgentStatus {
+        AgentStatus {
+            scanning: self.scan.as_ref().map(|scan| scan.current.clone()),
+            update_running: self.update_rx.is_some(),
+            db_version: self.db_version.clone(),
+        }
+    }
+
+    // ── 配置 ─────────────────────────────────────────────────────────
+
+    fn config(&mut self) -> AppConfig {
+        self.config_cache.get().clone()
+    }
+
+    // ── 扫描 ─────────────────────────────────────────────────────────
+
+    fn start_scan(
+        &mut self,
+        kind: ScanKind,
+        trigger: ScanTrigger,
+        target: Option<PathBuf>,
+        paths: Vec<PathBuf>,
+    ) -> Result<(), String> {
+        if self.scan.is_some() {
+            return Err("another scan is already running".to_string());
+        }
+        let config = self.config();
+        let (tx, rx) = channel();
+        let cancel = scan::new_cancel_flag();
+        let thread_cancel = cancel.clone();
+        let target_for_run = target.clone();
+        let thread = std::thread::Builder::new()
+            .name("clv3000-agent-scan".to_string())
+            .spawn(move || {
+                if !paths.is_empty() {
+                    scan::full_scan::run_paths(
+                        tx,
+                        thread_cancel,
+                        paths,
+                        config.scan_options.deep_mode,
+                        config.scan_options.use_clamd,
+                        config.scan_options.database_profile,
+                    );
+                } else if let Some(target) = target_for_run {
+                    // 点名目标强制 deep：用户想扫的就是这个文件/目录。
+                    scan::full_scan::run_custom_target(
+                        tx,
+                        thread_cancel,
+                        target,
+                        true,
+                        config.exclude_paths(),
+                        false,
+                        config.scan_options.database_profile,
+                    );
+                } else {
+                    match kind {
+                        ScanKind::Quick => scan::quick_scan::run(
+                            tx,
+                            thread_cancel,
+                            config.scan_options.deep_mode,
+                            config.scan_options.use_clamd,
+                            config.scan_options.database_profile,
+                        ),
+                        ScanKind::Full => scan::full_scan::run(
+                            tx,
+                            thread_cancel,
+                            config.scan_removable_drives,
+                            config.scan_options.deep_mode,
+                            config.extra_scan_roots(),
+                            config.exclude_paths(),
+                            config.scan_options.use_clamd,
+                            config.scan_options.database_profile,
+                        ),
+                    }
+                }
+            });
+        let thread = thread.map_err(|err| format!("failed to start scan thread: {err}"))?;
+        drop(thread);
+        let current = ScanRunning { kind, trigger };
+        log(&format!(
+            "scan started: {kind:?}/{trigger:?}{}",
+            target
+                .as_ref()
+                .map(|p| format!(" target={}", p.display()))
+                .unwrap_or_default()
+        ));
+        self.scan = Some(ActiveScan {
+            kind,
+            trigger,
+            target,
+            rx,
+            cancel,
+            found: Vec::new(),
+            incomplete_count: 0,
+            skipped_count: 0,
+            started_at: Instant::now(),
+            current,
+        });
+        Ok(())
+    }
+
+    fn poll_scan(&mut self) {
+        let Some(scan) = self.scan.as_mut() else {
+            self.flush_pending_clamd_stop();
+            return;
+        };
+        let kind = scan.kind;
+        let trigger = scan.trigger;
+        let mut events = Vec::new();
+        let mut finished: Option<(usize, Duration, bool)> = None;
+        loop {
+            match scan.rx.try_recv() {
+                Ok(event) => {
+                    match &event {
+                        ScanEvent::FileScanned {
+                            path,
+                            infected: Some(name),
+                            ..
+                        } => {
+                            // 与 GUI 旧行为一致：忽略项不进入威胁列表 / 历史。
+                            if !self.config_cache.get().is_ignored(path, name) {
+                                scan.found.push(Threat {
+                                    path: PathBuf::from(path),
+                                    virus_name: name.clone(),
+                                });
+                            }
+                        }
+                        ScanEvent::FileScanned {
+                            incomplete: Some(reason),
+                            ..
+                        } => match reason {
+                            IncompleteReason::Inaccessible => {
+                                scan.incomplete_count += 1;
+                            }
+                            IncompleteReason::TooLarge => scan.skipped_count += 1,
+                        },
+                        _ => {}
+                    }
+                    events.push(event.clone());
+                    if let ScanEvent::Finished {
+                        scanned,
+                        elapsed,
+                        cancelled,
+                    } = event
+                    {
+                        finished = Some((scanned, elapsed, cancelled));
+                        break;
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    finished = Some((0, scan.started_at.elapsed(), true));
+                    break;
+                }
+            }
+        }
+        for event in events {
+            self.broadcast(AgentEvent::Scan {
+                kind,
+                trigger,
+                event,
+            });
+        }
+        if let Some((scanned, elapsed, cancelled)) = finished {
+            self.finish_scan(scanned, elapsed, cancelled);
+        }
+    }
+
+    fn finish_scan(&mut self, scanned: usize, elapsed: Duration, cancelled: bool) {
+        let Some(mut scan) = self.scan.take() else {
+            return;
+        };
+        let config = AppConfig::load();
+        let found_count = scan.found.len();
+        let record = ScanRecord {
+            time: Timestamp::now(),
+            threats_found: found_count,
+            scanned_count: scanned,
+            kind: scan.kind,
+            trigger: scan.trigger,
+            elapsed_secs: elapsed.as_secs_f64(),
+            incomplete_count: scan.incomplete_count,
+            skipped_count: scan.skipped_count,
+            threats: scan
+                .found
+                .iter()
+                .take(crate::config::MAX_RECORDED_THREATS)
+                .map(|t| ThreatSnapshot {
+                    path: t.path.display().to_string(),
+                    virus_name: t.virus_name.clone(),
+                })
+                .collect(),
+            target: scan.target.as_ref().map(|p| p.display().to_string()),
+        };
+
+        let mut auto_handled = 0usize;
+        let mut auto_action = None;
+        if !cancelled {
+            let action = config.scan_options.threat_action;
+            if action.applies_to(scan.trigger) && !scan.found.is_empty() {
+                auto_action = Some(action);
+                let mut remaining = Vec::new();
+                let mut entries = Vec::new();
+                for threat in std::mem::take(&mut scan.found) {
+                    let result = match action {
+                        ScanAction::Quarantine => {
+                            crate::quarantine::quarantine_file(&threat.path, &threat.virus_name)
+                                .map(|entry| entries.push(entry))
+                        }
+                        ScanAction::Delete => crate::quarantine::delete_file(&threat.path),
+                        ScanAction::Report => Ok(()),
+                    };
+                    match result {
+                        Ok(()) => auto_handled += 1,
+                        Err(_) => remaining.push(threat),
+                    }
+                }
+                scan.found = remaining;
+                if !entries.is_empty() {
+                    AppConfig::update(|cfg| cfg.quarantined.extend(entries));
+                }
+            }
+
+            let quick = scan.kind == ScanKind::Quick;
+            let full = scan.kind == ScanKind::Full;
+            AppConfig::update(|cfg| {
+                if matches!(
+                    scan.trigger,
+                    ScanTrigger::Manual | ScanTrigger::Boot | ScanTrigger::Scheduled
+                ) {
+                    if quick {
+                        cfg.last_quick_scan = Some(record.clone());
+                    } else if full {
+                        cfg.last_full_scan = Some(record.clone());
+                    }
+                }
+                cfg.record_scan(record);
+            });
+            self.broadcast(AgentEvent::ConfigChanged);
+            log(&format!(
+                "scan finished: {:?}/{:?} scanned={scanned} found={found_count} handled={auto_handled} cancelled={cancelled}",
+                scan.kind, scan.trigger
+            ));
+        }
+
+        let outcome = ScanOutcome {
+            scanned,
+            elapsed_secs: elapsed.as_secs_f64(),
+            cancelled,
+            threats: scan
+                .found
+                .iter()
+                .map(|t| ThreatSnapshot {
+                    path: t.path.display().to_string(),
+                    virus_name: t.virus_name.clone(),
+                })
+                .collect(),
+            found: found_count,
+            auto_handled,
+            auto_action,
+            incomplete_count: scan.incomplete_count,
+            skipped_count: scan.skipped_count,
+            target: scan.target.as_ref().map(|p| p.display().to_string()),
+        };
+        self.broadcast(AgentEvent::ScanFinished {
+            kind: scan.kind,
+            trigger: scan.trigger,
+            outcome: outcome.clone(),
+        });
+
+        // 手动扫描的自动处置结果也弹一条 toast（与旧 GUI 行为一致）；
+        // 结果页本身会展示剩余威胁，但"已隔离几个"值得即时告知。
+        if let Some(action) = auto_action {
+            let plural = if auto_handled == 1 { "" } else { "s" };
+            let verb = match action {
+                ScanAction::Quarantine => "Quarantined",
+                ScanAction::Delete => "Deleted",
+                ScanAction::Report => "Reported",
+            };
+            let mut msg = format!("{verb} {auto_handled} threat{plural}");
+            let failed = scan.found.len();
+            if failed > 0 {
+                msg.push_str(&format!(
+                    "; {failed} could not be handled — review them in the list"
+                ));
+            }
+            self.broadcast(AgentEvent::Toast(msg));
+        }
+
+        // 自动扫描（开机/定时）在后台跑完时发桌面通知；手动扫描不打扰。
+        if scan.trigger != ScanTrigger::Manual && !cancelled {
+            let label = match scan.kind {
+                ScanKind::Quick => "Quick scan",
+                ScanKind::Full => "Full scan",
+            };
+            let mut msg = format!("{label} finished: {} threat(s)", outcome.found);
+            if outcome.incomplete_count > 0 {
+                msg.push_str(&format!(
+                    ", {} file(s) could not be scanned",
+                    outcome.incomplete_count
+                ));
+            }
+            if outcome.skipped_count > 0 {
+                msg.push_str(&format!(
+                    ", {} large file(s) skipped",
+                    outcome.skipped_count
+                ));
+            }
+            crate::notify::send("CLV3000 scan finished", &msg, outcome.found > 0);
+            self.broadcast(AgentEvent::Toast(msg));
+        }
+    }
+
+    // ── 病毒库更新 ────────────────────────────────────────────────────
+
+    fn start_update(&mut self, automatic: bool) -> Result<(), String> {
+        if self.update_rx.is_some() {
+            return Err("a database update is already running".to_string());
+        }
+        if !paths::freshclam_available() {
+            return Err("freshclam is not installed".to_string());
+        }
+        // apt 安装的 freshclam 写入 /var/lib/clamav 需要管理员授权。自动检查
+        // 不能在登录时静默弹 polkit 密码框：这种情况交给系统
+        // `clamav-freshclam` 服务，用户在界面上手动点更新时再提权。
+        if automatic && needs_elevation_for_auto_update() {
+            log("auto update skipped: freshclam needs elevation");
+            return Ok(());
+        }
+        let (tx, rx) = channel();
+        self.update_rx = Some(rx);
+        self.update_auto = automatic;
+        self.broadcast(AgentEvent::UpdateStarted);
+        std::thread::spawn(move || {
+            let result =
+                std::panic::catch_unwind(freshclam::run_freshclam).unwrap_or_else(|payload| {
+                    let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                        (*s).to_string()
+                    } else if let Some(s) = payload.downcast_ref::<String>() {
+                        s.clone()
+                    } else {
+                        "unknown panic payload".to_string()
+                    };
+                    Err(format!("Update thread panicked: {msg}"))
+                });
+            let _ = tx.send(result);
+        });
+        Ok(())
+    }
+
+    fn poll_update(&mut self) {
+        let Some(rx) = &self.update_rx else {
+            return;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                Err("Update thread stopped unexpectedly".to_string())
+            }
+        };
+        let automatic = self.update_auto;
+        self.update_rx = None;
+        if result.is_ok() {
+            // 私有 clamd 只在启动时读一次病毒库；确实有新签名时必须让它退出，
+            // 下一次扫描的 `ensure_for_scan` 才会用新签名重新拉起。否则自动
+            // 更新"成功"了，扫描仍在使用内存里的旧库。
+            if matches!(&result, Ok(UpdateOutcome::Updated)) {
+                self.restart_clamd_after_update();
+            }
+            AppConfig::update(|cfg| cfg.last_update_check = Some(Timestamp::now()));
+            self.broadcast(AgentEvent::ConfigChanged);
+            self.start_version_refresh();
+            log("database update finished");
+        } else {
+            log(&format!("database update failed: {result:?}"));
+            if automatic {
+                // 网络/镜像源故障等运行期失败：一小时后重试，而不是等满 24 小时。
+                self.auto_update_retry_at = Some(Instant::now() + AUTO_UPDATE_RETRY);
+            }
+        }
+        if automatic {
+            let msg = match &result {
+                Ok(UpdateOutcome::Updated) => "Virus database updated".to_string(),
+                Ok(UpdateOutcome::AlreadyUpToDate) => {
+                    "Virus database already up to date".to_string()
+                }
+                Err(e) => format!("Database update failed: {e}"),
+            };
+            crate::notify::send("CLV3000 database update", &msg, result.is_err());
+        }
+        self.broadcast(AgentEvent::UpdateFinished { result });
+    }
+
+    /// 病毒库更新成功后重启私有 clamd，让它下次扫描时加载新签名。
+    ///
+    /// clamd 只在启动时读库；如果此刻有扫描在用它，立刻停掉会打断扫描，
+    /// 所以改为等扫描结束（`poll_scan` 发现没有活动扫描时）再停。
+    fn restart_clamd_after_update(&mut self) {
+        if self.scan.is_some() {
+            self.clamd_stop_pending = true;
+        } else {
+            Self::stop_private_clamd();
+        }
+    }
+
+    fn flush_pending_clamd_stop(&mut self) {
+        if std::mem::take(&mut self.clamd_stop_pending) {
+            Self::stop_private_clamd();
+        }
+    }
+
+    fn stop_private_clamd() {
+        if crate::scan::clamd::stop_user_daemon() {
+            log("stopped private clamd so the next scan loads updated signatures");
+        }
+    }
+
+    fn start_version_refresh(&mut self) {
+        if self.version_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        self.version_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(ClamAvInfo::database_version());
+        });
+    }
+
+    fn poll_version(&mut self) {
+        let Some(rx) = &self.version_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(version) => {
+                self.version_rx = None;
+                if self.db_version.as_deref() != Some(version.as_str()) {
+                    self.db_version = Some(version.clone());
+                    self.broadcast(AgentEvent::DbVersion(version));
+                }
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => self.version_rx = None,
+        }
+    }
+
+    // ── 实时监控 ─────────────────────────────────────────────────────
+
+    fn apply_realtime_action(&mut self, action: RealtimeAction, options: &RealtimeOptions) {
+        match action {
+            RealtimeAction::Sync => self.realtime.sync(options),
+            RealtimeAction::Start => self.realtime.request_start(options),
+            RealtimeAction::Stop => self.realtime.request_stop(),
+            RealtimeAction::Restart => self.realtime.request_restart(options),
+            RealtimeAction::Recheck => self.realtime.recheck_environment(),
+            RealtimeAction::RefreshMounts => self.realtime.refresh_mounts_now(),
+        }
+        self.broadcast_realtime_if_changed(options);
+    }
+
+    fn poll_realtime(&mut self) {
+        let config = self.config();
+        self.realtime.sync(&config.realtime);
+        let hits = self.realtime.poll();
+        for hit in hits {
+            self.handle_detection(&hit);
+        }
+        // 授权被拒绝（用户取消 polkit 密码框）：把 authorized 退回 false，
+        // 否则下次启动又会静默弹一次密码框。其它失败保留授权，等待重试。
+        if let Status::Failed(msg) = self.realtime.status()
+            && config.realtime.authorized
+            && realtime::failure_clears_authorization(msg)
+        {
+            AppConfig::update(|cfg| cfg.realtime.authorized = false);
+            self.broadcast(AgentEvent::ConfigChanged);
+        }
+        // 代理常驻，"插上 U 盘"不再依赖窗口获得焦点：定期核对挂载表。
+        if self
+            .last_mount_refresh
+            .is_none_or(|at| at.elapsed() >= MOUNT_REFRESH_INTERVAL)
+        {
+            self.last_mount_refresh = Some(Instant::now());
+            self.realtime.refresh_mounts_now();
+        }
+        self.broadcast_realtime_if_changed(&config.realtime);
+    }
+
+    fn handle_detection(&mut self, hit: &Detection) {
+        if realtime::is_duplicate_detection(&mut self.realtime_seen, &hit.key(), Instant::now()) {
+            return;
+        }
+        let config = AppConfig::load();
+        // 用户逐条忽略过的、或落在排除目录里的：后台同样不告警、不隔离。
+        if config.suppresses_detection(&hit.path, &hit.virus) {
+            self.realtime.forget(hit);
+            return;
+        }
+        // 路径已不存在（GUI/上一个代理已隔离过）：补读旧日志时会反复遇到。
+        if std::fs::symlink_metadata(&hit.path).is_err() {
+            return;
+        }
+        let shown = crate::notify::shorten_path(&hit.path);
+        match crate::quarantine::quarantine_file(std::path::Path::new(&hit.path), &hit.virus) {
+            Ok(entry) => {
+                AppConfig::update(|cfg| cfg.quarantined.push(entry));
+                self.broadcast(AgentEvent::ConfigChanged);
+                let msg = format!("Blocked and quarantined: {shown} — {}", hit.virus);
+                crate::notify::send("CLV3000 blocked a threat", &msg, true);
+                self.broadcast(AgentEvent::Toast(msg));
+                log(&format!("quarantined {shown}: {}", hit.virus));
+            }
+            Err(err) => {
+                let msg = format!(
+                    "Blocked but could not quarantine: {shown} — {} ({err})",
+                    hit.virus
+                );
+                crate::notify::send("CLV3000 blocked a threat", &msg, true);
+                self.broadcast(AgentEvent::Toast(msg));
+                log(&format!("quarantine failed for {shown}: {err}"));
+            }
+        }
+    }
+
+    fn realtime_snapshot(&mut self) -> RealtimeSnapshot {
+        let cfg = self.config();
+        RealtimeSnapshot {
+            status: self.realtime.status().clone(),
+            recent: self.realtime.recent().to_vec(),
+            total: self.realtime.total_detections(),
+            needs_restart: self.realtime.needs_restart(&cfg.realtime),
+            mounts_changed: self.realtime.mounts_changed(),
+            upgrade_pending: self.realtime.pending_upgrade(),
+        }
+    }
+
+    fn broadcast_realtime_if_changed(&mut self, _options: &RealtimeOptions) {
+        let snapshot = self.realtime_snapshot();
+        if self.last_snapshot.as_ref() != Some(&snapshot) {
+            self.last_snapshot = Some(snapshot.clone());
+            self.broadcast(AgentEvent::Realtime(snapshot));
+        }
+    }
+
+    // ── 自动调度 ─────────────────────────────────────────────────────
+
+    fn schedule_auto_tasks(&mut self) {
+        let config = self.config();
+        self.schedule_auto_scan(&config);
+        self.schedule_auto_update(&config);
+    }
+
+    fn schedule_auto_scan(&mut self, config: &AppConfig) {
+        if self.scan.is_some() {
+            // 忙碌时不要提交档位：下一个循环仍会判定为到点，等当前扫描结束后补扫。
+            return;
+        }
+        let Some(kind) = self.auto_scan.due(config) else {
+            return;
+        };
+        let trigger = match kind {
+            AutoScanKind::Boot => ScanTrigger::Boot,
+            AutoScanKind::Scheduled => ScanTrigger::Scheduled,
+        };
+        let scan_kind = match kind {
+            AutoScanKind::Boot => ScanKind::Quick,
+            AutoScanKind::Scheduled => {
+                if config.scheduled_scan.map(|s| s.scan_full).unwrap_or(false) {
+                    ScanKind::Full
+                } else {
+                    ScanKind::Quick
+                }
+            }
+        };
+        match self.start_scan(scan_kind, trigger, None, Vec::new()) {
+            Ok(()) => {
+                self.auto_scan.mark_started(kind);
+                self.broadcast(AgentEvent::Toast(format!("{} started", kind.label())));
+            }
+            Err(err) => log(&format!("could not start {}: {err}", kind.label())),
+        }
+    }
+
+    fn schedule_auto_update(&mut self, config: &AppConfig) {
+        if !config.auto_update_definitions || self.update_rx.is_some() {
+            return;
+        }
+        // 启动失败的重试优先：到点就再试，不受 24h 周期约束。
+        if let Some(at) = self.auto_update_retry_at {
+            if Instant::now() < at {
+                return;
+            }
+            self.auto_update_retry_at = None;
+            match self.start_update(true) {
+                Ok(()) => self.last_auto_update = Some(Instant::now()),
+                Err(err) => {
+                    log(&format!("auto update retry did not start: {err}"));
+                    self.auto_update_retry_at = Some(Instant::now() + AUTO_UPDATE_RETRY);
+                }
+            }
+            return;
+        }
+        let due = match self.last_auto_update {
+            Some(at) => at.elapsed() >= AUTO_UPDATE_INTERVAL,
+            // 代理每次登录都会重启，进程内的 `last_auto_update` 也随之清空。
+            // 只用它会把"24 小时内只检查一次"退化成"每个登录会话检查一次"，
+            // 所以首次调度还要参考持久化的 `last_update_check`。
+            None => {
+                self.started_at.elapsed() >= AUTO_UPDATE_START_DELAY
+                    && update_check_due(config.last_update_check.as_ref(), &Timestamp::now())
+            }
+        };
+        if !due {
+            return;
+        }
+        match self.start_update(true) {
+            Ok(()) => self.last_auto_update = Some(Instant::now()),
+            Err(err) => {
+                // 可恢复的启动失败（如 freshclam 尚未安装）不压满 24 小时，
+                // 安排一小时后重试。
+                log(&format!("auto update did not start: {err}"));
+                self.auto_update_retry_at = Some(Instant::now() + AUTO_UPDATE_RETRY);
+            }
+        }
+    }
+}
+
+fn needs_elevation_for_auto_update() -> bool {
+    let detection = crate::system_setup::Detection::detect();
+    !detection.is_root
+        && detection
+            .freshclam
+            .as_deref()
+            .map(crate::system_setup::is_apt_managed)
+            .unwrap_or(false)
+}
+
+/// 距上次成功的病毒库检查是否已满 [`AUTO_UPDATE_INTERVAL`]。
+///
+/// `last_update_check` 是写在 `config.toml` 里的墙钟时间，因此代理重启（每次
+/// 登录）后仍然有效；没有记录时视为到期。时间戳落在"未来"（系统时钟被回拨）
+/// 也视为到期，否则自动更新会一直停到时钟追上为止。
+fn update_check_due(last: Option<&Timestamp>, now: &Timestamp) -> bool {
+    let Some(last) = last else {
+        return true;
+    };
+    let elapsed = now.stamp() - last.stamp();
+    elapsed < 0 || elapsed >= AUTO_UPDATE_INTERVAL.as_secs() as i64
+}
+
+fn respond(mut stream: &UnixStream, response: &Response) {
+    if let Ok(line) = serde_json::to_string(response) {
+        let _ = writeln!(stream, "{line}");
+        let _ = stream.flush();
+    }
+}
+
+/// 只在文件真正变化时重新解析配置。代理每 200ms 轮询，不能每次都读 TOML。
+#[derive(Default)]
+struct ConfigCache {
+    stamp: Option<(SystemTime, u64)>,
+    config: Option<AppConfig>,
+}
+
+impl ConfigCache {
+    fn get(&mut self) -> &AppConfig {
+        let path = paths::config_file_path();
+        let stamp = std::fs::metadata(&path)
+            .ok()
+            .and_then(|meta| Some((meta.modified().ok()?, meta.len())));
+        if stamp.is_some() && (stamp != self.stamp || self.config.is_none()) {
+            self.config = Some(AppConfig::load());
+            self.stamp = stamp;
+        } else if self.config.is_none() {
+            self.config = Some(AppConfig::load());
+        }
+        self.config.as_ref().expect("config initialized above")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(year: u16, month: u16, day: u16, hour: u16, minute: u16) -> Timestamp {
+        Timestamp {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+        }
+    }
+
+    /// 自动更新的 24h 周期必须跨代理重启有效：代理每次登录都会重启，
+    /// `last_auto_update` 清空后要回落到持久化的 `last_update_check`。
+    #[test]
+    fn update_check_due_spans_agent_restarts() {
+        let now = at(2026, 12, 11, 12, 0);
+        // 从没检查过：启动延迟后立刻检查。
+        assert!(update_check_due(None, &now));
+        // 11:00 刚检查过：不到 24 小时，不重复检查。
+        assert!(!update_check_due(Some(&at(2026, 12, 11, 11, 0)), &now));
+        // 24 小时前检查过：到期。
+        assert!(update_check_due(Some(&at(2026, 12, 10, 12, 0)), &now));
+        // 系统时钟被回拨（记录在未来）：不能把自动更新永久卡死。
+        assert!(update_check_due(Some(&at(2026, 12, 12, 12, 0)), &now));
+    }
+}

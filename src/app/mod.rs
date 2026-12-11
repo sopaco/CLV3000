@@ -4,7 +4,6 @@ mod app_shell;
 mod chrome;
 mod core;
 mod events;
-mod freshclam;
 mod pages;
 mod settings;
 mod util;

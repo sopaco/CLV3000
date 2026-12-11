@@ -1,10 +1,8 @@
 //! 扫描页状态机：`ScanPhase` 与 `ScanPageState`，以及可单测的 `apply_scan_event`。
 
 use crate::config::AppConfig;
-use crate::scan::{self, CancelFlag, IncompleteReason, ScanEvent, ScanKind, ScanTrigger, Threat};
+use crate::scan::{IncompleteReason, ScanEvent, ScanKind, ScanTrigger, Threat};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
-use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 #[derive(Debug)]
@@ -32,8 +30,6 @@ pub(crate) enum ScanPhase {
 pub(crate) struct ScanPageState {
     pub(crate) kind: ScanKind,
     pub(crate) phase: ScanPhase,
-    cancel: Option<CancelFlag>,
-    rx: Option<Receiver<ScanEvent>>,
     pub(crate) threats: Vec<Threat>,
     /// 本次扫描中被自动处置（隔离/删除）移出 `threats` 的数量。结果页据此
     /// 如实显示"已处置"，而不是因为列表清空就谎报"未发现威胁"。
@@ -213,8 +209,6 @@ impl ScanPageState {
         Self {
             kind,
             phase: ScanPhase::Idle,
-            cancel: None,
-            rx: None,
             threats: Vec::new(),
             auto_handled: 0,
             auto_action: None,
@@ -246,17 +240,27 @@ impl ScanPageState {
         )
     }
 
+    /// 代理重启/断开后，原本在跑的扫描已经不存在：把界面退回空闲并说明原因，
+    /// 否则首页会一直显示"正在扫描"（进度再也不会推进）。
+    pub(crate) fn abandon_remote(&mut self) {
+        if !self.is_running() {
+            return;
+        }
+        self.phase = ScanPhase::Idle;
+        self.started_at = None;
+        self.last_error = Some("Background agent restarted; the scan was interrupted".to_string());
+    }
+
     /// 启动一次扫描。`trigger` 决定历史记录里的来源标签。
-    pub(crate) fn start_with_options(&mut self, config: &AppConfig, trigger: ScanTrigger) {
+    ///
+    /// 扫描本身由 `clv3000-agent` 执行：这里只把请求发过去，并立即切到
+    /// "进行中"界面；后续进度通过事件流回到 [`apply_event`](Self::apply_event)。
+    pub(crate) fn start_with_options(&mut self, _config: &AppConfig, trigger: ScanTrigger) {
         if self.is_running() {
             return;
         }
         self.trigger = trigger;
         self.reset_for_start();
-        let cancel = scan::new_cancel_flag();
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.cancel = Some(cancel.clone());
-        self.rx = Some(rx);
         self.phase = match self.kind {
             ScanKind::Quick => ScanPhase::Enumerating {
                 done: 0,
@@ -269,25 +273,8 @@ impl ScanPageState {
                 current_path: String::new(),
             },
         };
-        let deep = config.scan_options.deep_mode;
-        let use_daemon = config.scan_options.use_clamd;
-        let profile = config.scan_options.database_profile;
-        let excludes = config.exclude_paths();
-        match self.kind {
-            ScanKind::Quick => {
-                std::thread::spawn(move || {
-                    scan::quick_scan::run(tx, cancel, deep, use_daemon, profile)
-                });
-            }
-            ScanKind::Full => {
-                let removable = config.scan_removable_drives;
-                let roots = config.extra_scan_roots();
-                std::thread::spawn(move || {
-                    scan::full_scan::run(
-                        tx, cancel, removable, deep, roots, excludes, use_daemon, profile,
-                    )
-                });
-            }
+        if let Err(err) = crate::agent_client::request_scan(self.kind, trigger, None, Vec::new()) {
+            self.fail_to_start(err);
         }
     }
 
@@ -313,7 +300,7 @@ impl ScanPageState {
     fn start_target_with_trigger(
         &mut self,
         target: std::path::PathBuf,
-        config: &AppConfig,
+        _config: &AppConfig,
         trigger: ScanTrigger,
     ) {
         if self.is_running() {
@@ -322,10 +309,6 @@ impl ScanPageState {
         self.trigger = trigger;
         self.reset_for_start();
         self.target = Some(target.clone());
-        let cancel = scan::new_cancel_flag();
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.cancel = Some(cancel.clone());
-        self.rx = Some(rx);
         self.phase = ScanPhase::Scanning {
             total: None,
             scanned: 0,
@@ -333,13 +316,18 @@ impl ScanPageState {
         };
         // 点名目标一律 deep：用户想扫的就是这个文件/目录，不该因为默认的
         // ELF-only 快扫而只对 `.zip`/`.pdf`/脚本做一遍原始字节匹配。
-        let excludes = config.exclude_paths();
-        let profile = config.scan_options.database_profile;
-        std::thread::spawn(move || {
-            // 深度模式强制走独立 clamscan（daemon 无法逐次切换解析开关），
-            // 所以这里的 use_daemon 无意义，传 false 以免误导。
-            scan::full_scan::run_custom_target(tx, cancel, target, true, excludes, false, profile)
-        });
+        if let Err(err) =
+            crate::agent_client::request_scan(self.kind, trigger, Some(target), Vec::new())
+        {
+            self.fail_to_start(err);
+        }
+    }
+
+    /// 代理拒绝启动扫描（不可达 / 已有扫描在跑）：把界面退回空闲并如实报错。
+    fn fail_to_start(&mut self, err: String) {
+        self.phase = ScanPhase::Idle;
+        self.started_at = None;
+        self.last_error = Some(err);
     }
 
     /// 对一批已发现问题的路径一次性复扫（威胁复验 / 「Retry unscannable」）：
@@ -347,7 +335,7 @@ impl ScanPageState {
     pub(crate) fn start_paths(
         &mut self,
         paths: Vec<PathBuf>,
-        config: &AppConfig,
+        _config: &AppConfig,
         trigger: ScanTrigger,
     ) {
         if self.is_running() || paths.is_empty() {
@@ -355,21 +343,33 @@ impl ScanPageState {
         }
         self.trigger = trigger;
         self.reset_for_start();
-        let cancel = scan::new_cancel_flag();
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.cancel = Some(cancel.clone());
-        self.rx = Some(rx);
         self.phase = ScanPhase::Scanning {
             total: Some(paths.len()),
             scanned: 0,
             current_path: String::new(),
         };
-        let deep = config.scan_options.deep_mode;
-        let use_daemon = config.scan_options.use_clamd;
-        let profile = config.scan_options.database_profile;
-        std::thread::spawn(move || {
-            scan::full_scan::run_paths(tx, cancel, paths, deep, use_daemon, profile);
-        });
+        if let Err(err) = crate::agent_client::request_scan(self.kind, trigger, None, paths) {
+            self.fail_to_start(err);
+        }
+    }
+
+    /// 代理在 GUI 空闲时发起了自动扫描：把界面切到对应的初始阶段，后续事件
+    /// 由 [`apply_event`](Self::apply_event) 推进。
+    pub(crate) fn begin_remote(&mut self, trigger: ScanTrigger) {
+        self.trigger = trigger;
+        self.reset_for_start();
+        self.phase = match self.kind {
+            ScanKind::Quick => ScanPhase::Enumerating {
+                done: 0,
+                total: 0,
+                files_found: 0,
+            },
+            ScanKind::Full => ScanPhase::Scanning {
+                total: None,
+                scanned: 0,
+                current_path: String::new(),
+            },
+        };
     }
 
     fn reset_for_start(&mut self) {
@@ -390,36 +390,56 @@ impl ScanPageState {
     }
 
     pub(crate) fn request_cancel(&self) {
-        if let Some(c) = &self.cancel {
-            c.store(true, Ordering::SeqCst);
-        }
+        crate::agent_client::cancel_scan();
     }
 
-    pub(super) fn poll(&mut self, config: &AppConfig) -> Option<(usize, Duration, bool)> {
-        let mut finished = None;
-        let Some(rx) = &self.rx else {
-            return None;
+    /// 应用一个来自代理的扫描事件。返回 `Some((scanned, elapsed, cancelled))`
+    /// 当事件为 `Finished`。
+    pub(crate) fn apply_event(
+        &mut self,
+        event: ScanEvent,
+        config: &AppConfig,
+    ) -> Option<(usize, Duration, bool)> {
+        let mut ctx = ScanEventContext {
+            phase: &mut self.phase,
+            engine_loading: &mut self.engine_loading,
+            engine_loading_remaining: &mut self.engine_loading_remaining,
+            walk_files_found: &mut self.walk_files_found,
+            engine_scanning_path: &mut self.engine_scanning_path,
+            started_at: &mut self.started_at,
+            last_error: &mut self.last_error,
+            threats: &mut self.threats,
+            config,
+            incomplete_count: &mut self.incomplete_count,
+            skipped_count: &mut self.skipped_count,
+            incomplete_paths: &mut self.incomplete_paths,
         };
-        while let Ok(event) = rx.try_recv() {
-            let mut ctx = ScanEventContext {
-                phase: &mut self.phase,
-                engine_loading: &mut self.engine_loading,
-                engine_loading_remaining: &mut self.engine_loading_remaining,
-                walk_files_found: &mut self.walk_files_found,
-                engine_scanning_path: &mut self.engine_scanning_path,
-                started_at: &mut self.started_at,
-                last_error: &mut self.last_error,
-                threats: &mut self.threats,
-                config,
-                incomplete_count: &mut self.incomplete_count,
-                skipped_count: &mut self.skipped_count,
-                incomplete_paths: &mut self.incomplete_paths,
+        apply_scan_event(&mut ctx, event)
+    }
+
+    /// 应用代理给出的最终结果：自动处置后的剩余威胁与统计。
+    pub(crate) fn apply_outcome(&mut self, outcome: &crate::agent::ScanOutcome) {
+        self.threats = outcome
+            .threats
+            .iter()
+            .map(|t| Threat {
+                path: PathBuf::from(&t.path),
+                virus_name: t.virus_name.clone(),
+            })
+            .collect();
+        self.auto_handled = outcome.auto_handled;
+        self.auto_action = outcome.auto_action;
+        self.incomplete_count = outcome.incomplete_count;
+        self.skipped_count = outcome.skipped_count;
+        self.target = outcome.target.as_ref().map(PathBuf::from);
+        if !matches!(self.phase, ScanPhase::Done { .. }) {
+            self.phase = ScanPhase::Done {
+                scanned: outcome.scanned,
+                elapsed: Duration::from_secs_f64(outcome.elapsed_secs),
+                cancelled: outcome.cancelled,
             };
-            if let Some(result) = apply_scan_event(&mut ctx, event) {
-                finished = Some(result);
-            }
         }
-        finished
+        self.started_at = None;
     }
 }
 

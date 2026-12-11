@@ -17,15 +17,17 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::time::Duration;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ScanKind {
+    #[default]
     Quick,
     Full,
 }
 
 /// 扫描触发来源——写进历史记录，让「自动扫描在后台做了什么」可审计。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ScanTrigger {
+    #[default]
     Manual,
     Boot,
     Scheduled,
@@ -35,18 +37,6 @@ pub enum ScanTrigger {
     Verify,
     /// 应用内「Scan a file or folder」手动指定的目标。
     Custom,
-}
-
-impl Default for ScanKind {
-    fn default() -> Self {
-        Self::Quick
-    }
-}
-
-impl Default for ScanTrigger {
-    fn default() -> Self {
-        Self::Manual
-    }
 }
 
 impl ScanTrigger {
@@ -66,7 +56,7 @@ impl ScanTrigger {
 /// - `Inaccessible`：权限/竞态导致打不开，稍后重试可能成功 → 可以排进 Retry 队列；
 /// - `TooLarge`：超过 `--max-filesize`，同样的配置下重试必然同样失败 → 不该提供
 ///   "Retry"（否则用户会陷入点一次失败一次的死循环）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IncompleteReason {
     Inaccessible,
     TooLarge,
@@ -93,7 +83,11 @@ pub enum PathSource {
 }
 
 /// 从后台扫描线程发往 UI 线程的事件。
-#[derive(Debug, Clone)]
+///
+/// 在代理架构下它同时是 IPC 事件：扫描线程 → `clv3000-agent` → Unix socket →
+/// GUI，因此需要 `Serialize`/`Deserialize`（`clv3000` 与 `clv3000-agent` 是
+/// 两个进程，不能用内存 channel 直接传递）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ScanEvent {
     /// 仅闪电扫描会发：进程枚举进度（还没开始/正在喂给 clamscan 之前的统计）。
     Enumerating {

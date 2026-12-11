@@ -46,6 +46,12 @@ fn ping() {
     }
 }
 
+/// 后台线程（例如代理事件订阅）有新数据时调用：唤醒 UI 立即取走。
+/// 没有注册中的会话时静默丢弃，事件会在下一次帧里被读到。
+pub fn wake() {
+    ping();
+}
+
 /// 由 `App::new` 调用：注册当前 eframe 会话的 Context，之后事件才能唤醒它。
 pub fn register_ctx(ctx: &Context) {
     *REPAINT_CTX.lock().unwrap() = Some(ctx.clone());

@@ -22,7 +22,7 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 /// 实时监控的对外状态（设置页/仪表盘展示用）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Status {
     /// 没装 clamonacc / 系统 clamd。
     NotInstalled,
@@ -57,7 +57,7 @@ impl Status {
 }
 
 /// 一次实时检出。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Detection {
     pub path: String,
     pub virus: String,
@@ -66,7 +66,7 @@ pub struct Detection {
 impl Detection {
     /// 去重键：`path|virus`。NUL 分隔，路径里不可能出现 NUL，拼不出歧义。
     ///
-    /// GUI（`AppCore`）与后台代理（`realtime_agent`）共用同一个键，避免两边
+    /// GUI（`AppCore`）与后台代理（`clv3000-agent`）共用同一个键，避免两边
     /// 各自拼一个"看起来一样"的字符串、去重语义却不同。
     pub(crate) fn key(&self) -> String {
         format!("{}\u{0}{}", self.path, self.virus)
@@ -1151,9 +1151,8 @@ impl Runner {
 /// 当前真正在写的 clamonacc 日志。
 ///
 /// systemd 托管时日志在 `/var/log/clv3000`（root 写，用户只读）；没有 systemd
-/// （或服务还没装好）时退回旧的 `~/.config/CLV3000/clamonacc.log`。GUI 的
-/// worker 与退出后接管的 [`crate::realtime_agent`] 必须选同一份文件，否则代理
-/// 会盯着一份永远不更新的日志空转。
+/// （或服务还没装好）时退回旧的 `~/.config/CLV3000/clamonacc.log`。代理的
+/// worker 与 GUI 必须选同一份文件，否则会盯着一份永远不更新的日志空转。
 pub fn active_log_path() -> PathBuf {
     if crate::realtime_service::supported() && crate::realtime_service::installed() {
         paths::realtime_system_log()
@@ -1282,8 +1281,8 @@ fn log_tail(path: &Path) -> String {
 
 /// 读日志里自 `pos` 之后新增的内容，按行解析检出。
 ///
-/// 只消费到最后一个完整行（见函数体注释）。`crate::realtime_agent` 也用这个
-/// 读取器持续推进退出后的游标，两边对"半行"的处理必须一致。
+/// 只消费到最后一个完整行（见函数体注释）。代理（`clv3000-agent`）也用这个
+/// 读取器持续推进日志游标，两边对"半行"的处理必须一致。
 pub(crate) fn read_new_detections(path: &Path, pos: &mut u64) -> Vec<Detection> {
     let Ok(mut file) = std::fs::File::open(path) else {
         return Vec::new();

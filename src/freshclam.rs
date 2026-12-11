@@ -1,4 +1,5 @@
-//! freshclam 子进程调用：病毒库页「手动更新病毒库」按钮背后的实现。
+//! freshclam 子进程调用：所有病毒库更新都由 `clv3000-agent` 执行，GUI 只发
+//! IPC 请求并展示结果。
 //!
 //! 更新策略（用户 2026-12 要求「通过 clamav-freshclam 实现」）：
 //! - 使用 apt 安装的 `freshclam` 时，写入 `/var/lib/clamav` 需要 root，统一通过
@@ -9,11 +10,18 @@
 //! Linux 上没有「exe 旁边」的默认 freshclam.conf，必须显式指定 `--config-file`；
 //! 同时传 `--datadir` 兜底，确保库写到 `resolved_clamav_database_dir()` 指向的目录。
 
-use super::core::UpdateOutcome;
 use crate::paths;
 use crate::system_setup;
+use serde::{Deserialize, Serialize};
 
-pub(super) fn run_freshclam() -> Result<UpdateOutcome, String> {
+/// 病毒库更新结果：区分"真的更新了"和"已经是最新、无需更新"。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpdateOutcome {
+    Updated,
+    AlreadyUpToDate,
+}
+
+pub fn run_freshclam() -> Result<UpdateOutcome, String> {
     use std::process::Stdio;
 
     let db_dir = paths::resolved_clamav_database_dir().unwrap_or_else(paths::clamav_database_dir);
@@ -98,7 +106,7 @@ fn database_signature(dir: &std::path::Path) -> String {
 }
 
 /// 调试用：把 freshclam 的命令行、退出码、stdout、stderr 追加写到临时目录下的
-/// `clv3000_freshclam.log`，方便在 GUI 子进程里复现失败时拿到完整现场。
+/// `clv3000_freshclam.log`，方便在代理无界面运行时复现失败时拿到完整现场。
 fn debug_log_freshclam(
     command: &str,
     result: &Result<UpdateOutcome, String>,

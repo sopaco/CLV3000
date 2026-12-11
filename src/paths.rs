@@ -312,6 +312,41 @@ pub fn config_file_path() -> PathBuf {
     app_data_dir().join("config.toml")
 }
 
+/// 跨进程配置写锁：GUI 与代理都可能整文件保存 `config.toml`（见
+/// `config::AppConfig::save`）。`flock` 在进程退出时自动释放，不存在残留锁。
+pub fn config_lock_path() -> PathBuf {
+    app_data_dir().join("config.lock")
+}
+
+// ───────────────────────── GUI ↔ 后台代理 IPC ─────────────────────────
+
+/// 代理 IPC 的 Unix socket。放运行时目录：socket 路径有 ~108 字节上限，
+/// 且不需要跨登录持久化。
+pub fn agent_socket() -> PathBuf {
+    app_runtime_dir().join("agent.sock")
+}
+
+/// 代理 pid（仅诊断用；单实例判定靠 socket 绑定）。
+pub fn agent_pid() -> PathBuf {
+    app_data_dir().join("agent.pid")
+}
+
+/// 代理自己的诊断日志。
+pub fn agent_log() -> PathBuf {
+    app_data_dir().join("agent.log")
+}
+
+/// 代理可执行文件：与 GUI 同目录的 `clv3000-agent`。
+///
+/// 打包时两个二进制安装到同一个 `usr/bin`；开发构建在 `target/{debug,release}/`
+/// 下也是并列的。允许用环境变量覆盖，方便调试时指向自定义路径。
+pub fn agent_exe_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("CLV3000_AGENT_BIN") {
+        return PathBuf::from(path);
+    }
+    exe_dir().join("clv3000-agent")
+}
+
 // ───────────────────────── ClamAV 守护进程（clamd） ─────────────────────────
 
 /// `clamd`（守护进程本体）。Ubuntu/Debian 把它放在 `clamav-daemon` 包里，
@@ -415,22 +450,6 @@ pub fn realtime_log() -> PathBuf {
 
 pub fn realtime_pid() -> PathBuf {
     app_data_dir().join("clamonacc.pid")
-}
-
-/// 退出后接管日志的 headless 代理（见 `realtime_agent.rs`）。
-pub fn realtime_agent_pid() -> PathBuf {
-    app_data_dir().join("realtime-agent.pid")
-}
-
-/// GUI 启动时写的"请代理退出"标记；代理每轮检查后自行结束。
-pub fn realtime_agent_stop() -> PathBuf {
-    app_data_dir().join("realtime-agent.stop")
-}
-
-/// 代理自己的诊断日志（隔离/通知失败原因）。与 clamonacc 日志分开：后者由
-/// root 写，代理只读。
-pub fn realtime_agent_log() -> PathBuf {
-    app_data_dir().join("realtime-agent.log")
 }
 
 pub fn realtime_include_list() -> PathBuf {

@@ -120,9 +120,8 @@ impl App {
 
 impl Drop for App {
     fn drop(&mut self) {
-        // 关闭窗口不等于关闭实时防护：先把日志尾部的检出补处理掉，再把后续
-        // 工作交给 headless 代理；systemd 的 clamonacc 继续拦截。
-        self.core.shutdown();
+        // 关闭窗口不等于关闭防护：实时监控、定时扫描、自动更新都归常驻代理，
+        // GUI 退出只是断开事件流。这里只需要注销重绘上下文。
         crate::wakeup::unregister_ctx();
     }
 }
@@ -170,14 +169,6 @@ impl App {
         // 安装进行中持续重绘，及时把 apt 的日志刷到弹窗里。
         if self.core.virus_db.is_installing() {
             ctx.request_repaint_after(Duration::from_millis(120));
-        }
-        // 实时监控的启动/停止在后台 worker 里异步完成（等 polkit 授权时可能拖几秒），
-        // 状态变化要尽快刷到设置页。
-        if matches!(
-            self.core.realtime.status(),
-            crate::realtime::Status::Starting | crate::realtime::Status::Degraded(_)
-        ) {
-            ctx.request_repaint_after(Duration::from_millis(300));
         }
     }
 
