@@ -9,7 +9,9 @@ mod virus_db;
 
 pub(crate) use crate::freshclam::UpdateOutcome;
 pub(crate) use scan_state::{ScanPageState, ScanPhase};
-pub(crate) use settings_state::{PathListTarget, PendingPick, SettingsState, SettingsTab};
+pub(crate) use settings_state::{
+    PathListTarget, PendingPick, QuarantineConfirm, SettingsState, SettingsTab,
+};
 pub(crate) use virus_db::{InstallEvent, InstallPhase, VirusDbState};
 
 use super::Page;
@@ -148,6 +150,7 @@ impl AppCore {
                             if !self.state_mut(scan.kind).is_running() {
                                 self.state_mut(scan.kind).begin_remote(scan.trigger);
                             }
+                            self.state_mut(scan.kind).set_paused(scan.paused);
                             // 代理只跑一个扫描：另一个页面若还停在"进行中"，
                             // 那是代理重启后遗留的僵尸状态，清掉。
                             let other = match scan.kind {
@@ -191,6 +194,12 @@ impl AppCore {
                 }
                 AgentEvent::DbVersion(version) => {
                     self.virus_db.set_db_version(version);
+                }
+                AgentEvent::ScanPaused { paused } => {
+                    // 代理确认的暂停状态：两个页面里正在跑的那个同步过来，
+                    // 避免本地先切换后与代理真实状态分叉。
+                    self.quick.set_paused(paused);
+                    self.full.set_paused(paused);
                 }
                 AgentEvent::Realtime(snapshot) => {
                     self.realtime.apply_snapshot(snapshot);

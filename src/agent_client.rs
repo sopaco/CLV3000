@@ -177,6 +177,11 @@ pub fn cancel_scan() {
     let _ = send(&Request::CancelScan);
 }
 
+/// 暂停/恢复当前扫描。
+pub fn pause_scan(paused: bool) {
+    let _ = send(&Request::PauseScan { paused });
+}
+
 pub fn update_database() -> Result<(), String> {
     match send(&Request::UpdateDatabase)? {
         Response::Ok => Ok(()),

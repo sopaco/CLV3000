@@ -59,6 +59,12 @@ fn scan_page(
     icon: fn(&egui::Painter, egui::Rect, Stroke),
     other_running: bool,
 ) {
+    // 拖放文件/文件夹到页面上即可扫描（与「Scan a file or folder…」等价）。
+    // 空闲态才接收，扫描中拖进来只会让人以为打断了当前扫描。
+    handle_dropped_targets(ui.ctx(), state, toasts);
+    // 速度/ETA 采样：每帧推进一次，进入 Done 后自动清空。
+    state.update_progress_metrics();
+
     // 页头：标题/副标题常驻，扫描中右侧挂 Cancel——取消是页级动作，
     // 放页头比放在居中内容底部更有"随时可退"的把握感（原来是个 ui.link）。
     ui.add_space(20.0);
@@ -174,6 +180,12 @@ fn scan_page(
                         if widgets::ghost_button(ui, "Scan a file or folder…", false) {
                             state.custom_target_dialog_open = true;
                         }
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new("You can also drop a file or folder here")
+                                .color(colors::TEXT_MUTED)
+                                .small(),
+                        );
                     });
                 }
                 ScanPhase::Enumerating {
@@ -251,7 +263,9 @@ fn scan_page(
                     // 状态行按内容区全宽做像素截断：路径里没有空格，label 的 wrap
                     // 帮不上忙；按字符数拍脑袋又会宽屏浪费/窄屏溢出。
                     let line_w = ui.available_width() - 8.0;
-                    let status_line = if let Some(p) = &state.engine_scanning_path {
+                    let status_line = if state.paused {
+                        "Paused — resume to continue".to_string()
+                    } else if let Some(p) = &state.engine_scanning_path {
                         widgets::truncate_middle_to_px(ui, p, 12.5, line_w)
                     } else if disk_walking {
                         if state.walk_files_found > 0 {
@@ -302,8 +316,31 @@ fn scan_page(
                     if let Some(started) = state.started_at.as_ref() {
                         pills.push((format_duration(started.elapsed()), "elapsed"));
                     }
+                    // 速度 / 剩余时间：只在采样到有效值后出现，避免一开扫就
+                    // 显示 "0 files/s" 制造噪音。
+                    if !state.paused && state.speed_per_sec > 0.5 {
+                        pills.push((format!("{:.0}/s", state.speed_per_sec), "files"));
+                    }
+                    if !state.paused && let Some(eta) = state.eta {
+                        pills.push((format_duration(eta), "left"));
+                    }
                     pills.push((state.threats.len().to_string(), "threats"));
                     widgets::centered_stat_pills(ui, &pills);
+                    ui.add_space(10.0);
+                    ui.vertical_centered(|ui| {
+                        let label = if state.paused { "Resume" } else { "Pause" };
+                        if widgets::ghost_button(ui, label, false) {
+                            state.request_pause(!state.paused);
+                        }
+                        if state.paused {
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new("The scan engine is suspended")
+                                    .color(colors::TEXT_MUTED)
+                                    .small(),
+                            );
+                        }
+                    });
                     if !state.threats.is_empty() {
                         ui.add_space(12.0);
                         if threats_entry_button(ui, state.threats.len()) {
@@ -320,7 +357,10 @@ fn scan_page(
                     let has_threats = !state.threats.is_empty();
                     let has_incomplete = state.incomplete_count > 0;
                     let has_skipped = state.skipped_count > 0;
-                    let color = if has_threats || has_incomplete {
+                    let color = if *cancelled {
+                        // 取消不是"完成且干净"：绿色会让人以为整机已验证过。
+                        colors::AMBER
+                    } else if has_threats || has_incomplete {
                         colors::RED
                     } else {
                         colors::GREEN
@@ -341,7 +381,7 @@ fn scan_page(
                     painter.circle_stroke(center, radius, Stroke::new(3.0, color));
                     let glyph_rect =
                         egui::Rect::from_center_size(center, Vec2::splat(DIAMETER * 0.46));
-                    if has_threats || has_incomplete {
+                    if has_threats || has_incomplete || *cancelled {
                         icons::status_glyph_at_risk(&painter, glyph_rect, color);
                     } else {
                         icons::status_glyph_secure(&painter, glyph_rect, color);
@@ -403,6 +443,19 @@ fn scan_page(
                         pills.push((state.skipped_count.to_string(), "skipped"));
                     }
                     widgets::centered_stat_pills(ui, &pills);
+                    if *cancelled {
+                        ui.add_space(8.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                egui::RichText::new(
+                                    "Partial results — the scan was stopped before it finished. \
+                                     This run is kept in History.",
+                                )
+                                .color(colors::AMBER)
+                                .small(),
+                            );
+                        });
+                    }
                     if auto_handled > 0 && has_threats {
                         // 部分处置失败（正在运行的程序删不掉、只读挂载等）：如实
                         // 说明已处理多少、剩下多少需要用户决定。
@@ -814,26 +867,92 @@ fn threats_modal(
     }
 }
 
-/// 自定义扫描目标输入弹窗。不引入 `rfd` 依赖（项目定位小体积），
-/// 用文本输入 + 粘贴路径，用户也可以从文件管理器地址栏复制绝对路径。
+/// 把拖放到窗口里的文件/文件夹转成一次自定义扫描。
+fn handle_dropped_targets(
+    ctx: &egui::Context,
+    state: &mut ScanPageState,
+    toasts: &mut Vec<Toast>,
+) {
+    if state.is_running() || state.custom_scan_request.is_some() {
+        return;
+    }
+    let dropped: Vec<std::path::PathBuf> = ctx.input(|i| {
+        i.raw
+            .dropped_files
+            .iter()
+            .map(|f| f.path().to_path_buf())
+            .collect()
+    });
+    let Some(first) = dropped.first().cloned() else {
+        return;
+    };
+    if dropped.len() > 1 {
+        toasts.push(Toast::new("Scanning the first dropped item"));
+    }
+    state.custom_scan_request = Some(first);
+}
+
+/// 自定义扫描目标弹窗。优先给原生文件/文件夹选择器（zenity/kdialog），
+/// 同时保留文本输入作为兜底——没装选择器工具、或用户想直接粘贴路径时仍可用。
 fn custom_target_dialog(ctx: &egui::Context, state: &mut ScanPageState, toasts: &mut Vec<Toast>) {
     let mut close = false;
     let mut submit = false;
+
+    // 收上一帧发起的原生选择结果（用户可能在对话框里停留很久）。
+    if let Some(rx) = state.target_pick.take() {
+        match rx.try_recv() {
+            Ok(Ok(Some(path))) => {
+                state.custom_target_input = path.display().to_string();
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(e)) => toasts.push(Toast::new(e)),
+            Err(std::sync::mpsc::TryRecvError::Empty) => state.target_pick = Some(rx),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                toasts.push(Toast::new("File picker stopped unexpectedly"));
+            }
+        }
+        ctx.request_repaint_after(Duration::from_millis(120));
+    }
+
+    let picker_available = crate::folder_picker::available();
+    let mut pick_file = false;
+    let mut pick_folder = false;
     egui::Window::new("Scan a file or folder")
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
-            ui.set_min_width(420.0);
+            ui.set_min_width(440.0);
             ui.label(
                 egui::RichText::new(
-                    "Enter an absolute path to a file or folder.\n\
-                     This scans all file types (scripts, documents, archives) with deep detection.",
+                    "Choose a file or folder, or paste an absolute path. This scans all file \
+                     types (scripts, documents, archives) with deep detection.",
                 )
                 .color(colors::TEXT_SECONDARY)
                 .small(),
             );
             ui.add_space(10.0);
+            if picker_available {
+                ui.horizontal(|ui| {
+                    if widgets::action_button(ui, "Choose File…", |p, r, s| icons::folder(p, r, s))
+                    {
+                        pick_file = true;
+                    }
+                    ui.add_space(8.0);
+                    if widgets::action_button(ui, "Choose Folder…", |p, r, s| {
+                        icons::folder(p, r, s)
+                    }) {
+                        pick_folder = true;
+                    }
+                });
+                ui.add_space(10.0);
+                ui.label(
+                    egui::RichText::new("Or enter a path manually")
+                        .color(colors::TEXT_MUTED)
+                        .small(),
+                );
+            }
+            ui.add_space(6.0);
             let response = ui.text_edit_singleline(&mut state.custom_target_input);
             if response.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
                 submit = true;
@@ -866,6 +985,21 @@ fn custom_target_dialog(ctx: &egui::Context, state: &mut ScanPageState, toasts: 
                 }
             });
         });
+
+    if pick_file {
+        state.target_pick = Some(crate::folder_picker::spawn_kind(
+            crate::folder_picker::PickKind::File,
+            None,
+        ));
+        ctx.request_repaint_after(Duration::from_millis(120));
+    }
+    if pick_folder {
+        state.target_pick = Some(crate::folder_picker::spawn_kind(
+            crate::folder_picker::PickKind::Folder,
+            None,
+        ));
+        ctx.request_repaint_after(Duration::from_millis(120));
+    }
     if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         state.custom_target_dialog_open = false;
     }
@@ -1025,6 +1159,87 @@ mod tests {
         harness.key_press(egui::Key::Escape);
         harness.run();
         assert!(!harness.state().0.threats_modal_open, "Escape 应关闭弹窗");
+    }
+
+    /// 扫描中暂停后：状态行改为 Paused、按钮变为 Resume，且速度/ETA 不再显示。
+    /// 只驱动真实渲染函数，不点击 Pause/Resume（会走 IPC 请求代理）。
+    #[test]
+    fn paused_scan_page_shows_resume_state() {
+        let mut state = ScanPageState::new(ScanKind::Quick);
+        state.phase = crate::app::core::ScanPhase::Scanning {
+            total: Some(100),
+            scanned: 40,
+            current_path: "/usr/lib/libfoo.so".to_string(),
+        };
+        state.paused = true;
+
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(900.0, 700.0))
+            .with_max_steps(10)
+            .build_ui_state(
+                |ui, (state, config, toasts)| {
+                    super::scan_page(
+                        ui,
+                        state,
+                        config,
+                        toasts,
+                        "Quick Scan",
+                        "Finds threats hiding in what you are running right now",
+                        |p, r, s| crate::icons::bolt(p, r, s.color),
+                        false,
+                    )
+                },
+                (state, AppConfig::default(), Vec::new()),
+            );
+        crate::theme::apply(&harness.ctx);
+        // 扫描中每 33ms 主动 request_repaint（进度环），`run()` 会因超步数失败；
+        // 这里只推进固定帧数。
+        harness.run_steps(4);
+        assert!(
+            harness.query_by_label("Resume").is_some(),
+            "暂停时按钮应为 Resume"
+        );
+        assert!(
+            harness.query_by_label("Pause").is_none(),
+            "暂停时不应同时出现 Pause"
+        );
+        assert!(
+            harness.query_by_label("Paused — resume to continue").is_some(),
+            "暂停时状态行应明确说明已暂停"
+        );
+    }
+
+    /// 空闲扫描页要提示可以拖放文件/文件夹（不点走原生选择器，避免子进程）。
+    #[test]
+    fn idle_scan_page_advertises_drag_and_drop() {
+        let state = ScanPageState::new(ScanKind::Full);
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(900.0, 700.0))
+            .with_max_steps(10)
+            .build_ui_state(
+                |ui, (state, config, toasts)| {
+                    super::scan_page(
+                        ui,
+                        state,
+                        config,
+                        toasts,
+                        "Full Scan",
+                        "Finds threats hiding anywhere on your local disks",
+                        crate::icons::computer,
+                        false,
+                    )
+                },
+                (state, AppConfig::default(), Vec::new()),
+            );
+        crate::theme::apply(&harness.ctx);
+        harness.run();
+
+        assert!(
+            harness
+                .query_by_label("You can also drop a file or folder here")
+                .is_some(),
+            "空闲页应提示支持拖放扫描"
+        );
     }
 
     /// 全盘扫描空闲页：覆盖清单必须如实描述扩大后的收集范围（脚本/单元/压缩包/

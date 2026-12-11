@@ -122,6 +122,40 @@ pub fn split_version(raw: &str) -> (String, Option<String>) {
     (raw.to_string(), None)
 }
 
+/// 病毒库日期距 `now` 有多少天。输入既接受 `Oct 25, 2026`（`split_version`
+/// 的短日期），也接受 `Sat Oct 25 09:32:57 2026`（`clamscan -V` 原始日期）。
+/// 结构不认识返回 `None`——不能凭猜测给出"过期"结论。
+pub fn days_old(raw: &str, now: &crate::localtime::Timestamp) -> Option<i64> {
+    let parts: Vec<&str> = raw.split_whitespace().collect();
+    let (mon, day, year) = match parts.as_slice() {
+        [mon, day, year] => (*mon, *day, *year),
+        // Wdy Mon DD HH:MM:SS YYYY
+        [_wdy, mon, day, _time, year] => (*mon, *day, *year),
+        _ => return None,
+    };
+    let month = month_from_abbr(mon)?;
+    let day: u16 = day.trim_end_matches(',').parse().ok()?;
+    let year: u16 = year.parse().ok()?;
+    let then = crate::localtime::Timestamp {
+        year,
+        month,
+        day,
+        hour: 0,
+        minute: 0,
+    };
+    Some((now.stamp() - then.stamp()).div_euclid(86_400))
+}
+
+fn month_from_abbr(mon: &str) -> Option<u16> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    MONTHS
+        .iter()
+        .position(|m| m.eq_ignore_ascii_case(mon))
+        .map(|i| i as u16 + 1)
+}
+
 /// `Sat Oct 25 09:32:57 2026` → `Oct 25, 2026`；结构不认识就原样返回。
 fn short_date(raw: &str) -> String {
     let parts: Vec<&str> = raw.split_whitespace().collect();

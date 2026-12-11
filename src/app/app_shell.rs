@@ -4,9 +4,13 @@ use super::Page;
 use super::core::AppCore;
 use crate::sysmon::{self, ResourceSample, SysMonHandle};
 use crate::theme::{self, colors};
-use crate::widgets::Toast;
+use crate::widgets::{self, Toast};
+use crate::icons;
 use eframe::egui;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// 窗口尺寸/最大化状态的落盘节流：拖动缩放时每帧都会变，不能每帧写 config。
+const WINDOW_SAVE_INTERVAL: Duration = Duration::from_secs(2);
 
 pub struct App {
     pub(super) core: AppCore,
@@ -17,6 +21,13 @@ pub struct App {
     pub(super) titlebar_icon_texture: Option<egui::TextureHandle>,
     /// 上一帧窗口是否有焦点：只在"无 → 有"的那一帧核对挂载表，检测插拔盘。
     pub(super) window_focused: bool,
+    /// 关闭窗口前是否弹出"实时防护未开启"提示（用户点了关闭按钮）。
+    pub(super) close_prompt_open: bool,
+    /// 用户已经确认"仍然关闭"：`close_requested` 的拦截逻辑据此放行。
+    allow_close: bool,
+    /// 最近一次观察到的窗口尺寸/最大化状态（退出时兜底落盘用）。
+    window_last: Option<([f32; 2], bool)>,
+    window_saved_at: Instant,
 }
 
 fn load_texture(
@@ -54,6 +65,151 @@ impl App {
             titlebar_icon_texture: None,
             // 首帧即视为"获得焦点"：应用刚起来时核对一次，成本只有一次读表。
             window_focused: false,
+            close_prompt_open: false,
+            allow_close: false,
+            window_last: None,
+            window_saved_at: Instant::now() - WINDOW_SAVE_INTERVAL,
+        }
+    }
+
+    /// 用户显式授权实时防护：这次点击就是一次授权（之后启动应用可以静默拉起，
+    /// 不必每次再弹 polkit 密码框），并立即请求代理启动。
+    pub(super) fn enable_realtime(&mut self) {
+        self.core.config.realtime.authorized = true;
+        self.core.config.setup.realtime_prompt_dismissed = true;
+        self.core.config.save();
+        self.core
+            .realtime
+            .request_start(&self.core.config.realtime);
+        self.toast("Starting real-time protection…");
+    }
+
+    /// 关闭窗口前是否需要提醒"现在关掉就没有实时防护"。
+    ///
+    /// 用户主动关掉实时防护（`enabled = false`）或系统没装守护进程时不唠叨；
+    /// 配置开着但还没授权/启动失败/服务掉线时才提醒——这正是用户以为"开着"
+    /// 但实际没受保护的情形。
+    fn realtime_off_at_close(&self) -> bool {
+        use crate::realtime::Status;
+        if !self.core.config.realtime.enabled {
+            return false;
+        }
+        match self.core.realtime.status() {
+            Status::Running { .. } | Status::Starting | Status::NotInstalled => false,
+            Status::Off
+            | Status::Degraded(_)
+            | Status::Failed(_)
+            | Status::Unavailable(_) => true,
+        }
+    }
+
+    /// 用户点关闭：防护正常时直接退出；否则先给出一个明确的提醒与授权入口。
+    fn request_close(&mut self, ctx: &egui::Context) {
+        if self.realtime_off_at_close() {
+            self.close_prompt_open = true;
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    /// 记录窗口尺寸/最大化状态并落盘（拖动缩放时节流，最大化切换立即保存）。
+    fn persist_window(&mut self, ctx: &egui::Context) {
+        let (size, maximized) = ctx.input(|i| {
+            let vp = i.viewport();
+            (
+                vp.inner_rect.map(|r| [r.width(), r.height()]),
+                vp.maximized.unwrap_or(false),
+            )
+        });
+        let Some(size) = size else {
+            return;
+        };
+        self.window_last = Some((size, maximized));
+        let cfg = &self.core.config.window;
+        let changed = cfg.maximized != maximized
+            || (!maximized
+                && ((cfg.size[0] - size[0]).abs() > 1.0 || (cfg.size[1] - size[1]).abs() > 1.0));
+        if !changed {
+            return;
+        }
+        // 最大化切换是离散动作，立即落盘；普通缩放等用户停手（节流窗口）。
+        let maximize_changed = cfg.maximized != maximized;
+        if !maximize_changed && self.window_saved_at.elapsed() < WINDOW_SAVE_INTERVAL {
+            return;
+        }
+        // 最大化时 inner_rect 是全屏尺寸：不能拿它覆盖"还原后"的窗口大小。
+        if !maximized {
+            self.core.config.window.size = size;
+        }
+        self.core.config.window.maximized = maximized;
+        self.core.config.save();
+        self.window_saved_at = Instant::now();
+    }
+
+    fn close_prompt(&mut self, ctx: &egui::Context) {
+        if !self.close_prompt_open {
+            return;
+        }
+        let mut close = false;
+        let mut enable_and_close = false;
+        let mut cancel = false;
+        egui::Window::new("Protection is off")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .fixed_size(egui::vec2(440.0, 230.0))
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .frame(
+                egui::Frame::default()
+                    .fill(colors::BG_CARD)
+                    .stroke(egui::Stroke::new(1.0, colors::AMBER))
+                    .corner_radius(crate::theme::radius::LG),
+            )
+            .show(ctx, |ui| {
+                ui.add_space(6.0);
+                widgets::bold_label(
+                    ui,
+                    "Real-time protection is not active",
+                    17.0,
+                    colors::TEXT_PRIMARY,
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Closing CLV3000 will leave files unchecked as they open. Your existing \
+                         scans and settings are kept — only on-access protection is off.",
+                    )
+                    .color(colors::TEXT_SECONDARY),
+                );
+                ui.add_space(18.0);
+                if widgets::primary_button(ui, "Enable protection and close", |p, r, s| {
+                    icons::shield(p, r, s, None)
+                }) {
+                    enable_and_close = true;
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if widgets::ghost_button(ui, "Close anyway", true) {
+                        close = true;
+                    }
+                    ui.add_space(10.0);
+                    if widgets::ghost_button(ui, "Keep CLV3000 open", false) {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if enable_and_close {
+            self.enable_realtime();
+            self.allow_close = true;
+            close = true;
+        }
+        if close {
+            self.close_prompt_open = false;
+            self.allow_close = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if cancel || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.close_prompt_open = false;
         }
     }
 
@@ -122,6 +278,21 @@ impl Drop for App {
     fn drop(&mut self) {
         // 关闭窗口不等于关闭防护：实时监控、定时扫描、自动更新都归常驻代理，
         // GUI 退出只是断开事件流。这里只需要注销重绘上下文。
+        // 退出前把最后一次观察到的窗口尺寸补存一次（节流窗口内可能还没落盘）。
+        if let Some((size, maximized)) = self.window_last {
+            let cfg = &self.core.config.window;
+            let dirty = cfg.maximized != maximized
+                || (!maximized
+                    && ((cfg.size[0] - size[0]).abs() > 1.0
+                        || (cfg.size[1] - size[1]).abs() > 1.0));
+            if dirty {
+                if !maximized {
+                    self.core.config.window.size = size;
+                }
+                self.core.config.window.maximized = maximized;
+                self.core.config.save();
+            }
+        }
         crate::wakeup::unregister_ctx();
     }
 }
@@ -170,6 +341,20 @@ impl App {
         if self.core.virus_db.is_installing() {
             ctx.request_repaint_after(Duration::from_millis(120));
         }
+
+        // 允许用户缩放/最大化窗口后，把尺寸记下来，下次启动还原。
+        self.persist_window(ctx);
+
+        // 窗口管理器/Alt+F4 的关闭请求也要经过"防护是否在运行"的确认：
+        // 自绘标题栏的关闭按钮已走 `request_close`，但 WM 的关闭不经过它。
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
+            if self.realtime_off_at_close() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.close_prompt_open = true;
+            } else {
+                self.allow_close = true;
+            }
+        }
     }
 
     /// 帧绘制（纯绘制，不碰 eframe 类型），可在 egui_kittest 里驱动。
@@ -180,8 +365,13 @@ impl App {
         self.ensure_ui_resources(&ctx);
         self.toasts.retain(|t| !t.expired());
 
-        if let Some(tex) = self.titlebar_icon_texture.clone() {
-            super::chrome::title_bar(ui, &ctx, &tex);
+        let close_clicked = if let Some(tex) = self.titlebar_icon_texture.clone() {
+            super::chrome::title_bar(ui, &ctx, &tex)
+        } else {
+            false
+        };
+        if close_clicked {
+            self.request_close(&ctx);
         }
 
         egui::Panel::bottom("resource_bar")
@@ -228,6 +418,13 @@ impl App {
         // 系统自检/安装引导画在所有页面之上：启动自检可能在任何页面弹出，
         // 用户也可能从首页或病毒库页打开它。
         super::pages::setup_modal(&ctx, self);
+
+        // 关闭前提提醒：实时防护没在运行时，关窗会让机器失去按访问防护。
+        self.close_prompt(&ctx);
+
+        // 无边框窗口没有系统缩放手柄：在四边/四角叠一层透明的拖拽热区，
+        // 拖动时交给窗口管理器做真正的 resize。
+        super::chrome::resize_grips(&ctx);
 
         crate::widgets::show_toasts(&ctx, &self.toasts);
     }

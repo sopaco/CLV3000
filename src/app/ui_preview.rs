@@ -359,6 +359,7 @@ fn render_ui_preview() {
             hour: 9,
             minute: 30,
             scan_full: false,
+            daily: false,
         });
         // 扫描范围改成列表后至少要有几行，才能看出「路径 + 行尾 −」的样子。
         app.core.config.scan_options.extra_roots =

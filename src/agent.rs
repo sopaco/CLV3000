@@ -74,6 +74,8 @@ pub enum Request {
         paths: Vec<PathBuf>,
     },
     CancelScan,
+    /// 暂停/恢复当前扫描（暂停会把引擎子进程 SIGSTOP，恢复时 SIGCONT）。
+    PauseScan { paused: bool },
     UpdateDatabase,
     RefreshDatabaseVersion,
     Realtime {
@@ -95,6 +97,9 @@ pub enum Response {
 pub struct ScanRunning {
     pub kind: ScanKind,
     pub trigger: ScanTrigger,
+    /// 用户是否暂停了扫描（仅界面展示；实际暂停由代理对引擎子进程发信号）。
+    #[serde(default)]
+    pub paused: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -168,6 +173,8 @@ pub enum AgentEvent {
         result: Result<UpdateOutcome, String>,
     },
     DbVersion(String),
+    /// 扫描暂停状态变化（用户点 Pause/Resume）。
+    ScanPaused { paused: bool },
     Realtime(RealtimeSnapshot),
     /// 代理改写了 `config.toml`（扫描历史、隔离记录、更新时间、授权状态）。
     /// GUI 收到后重新加载，避免内存里的旧副本覆盖代理刚写入的内容。
@@ -278,12 +285,58 @@ pub fn log(message: &str) {
     let _ = writeln!(file, "{secs} {message}");
 }
 
+/// 代理直接子进程（clamscan/clamdscan）的 PID 列表。用于暂停/恢复扫描：
+/// 扫描线程本身不阻塞在计算里，真正耗时的是这些子进程，对它们发 SIGSTOP
+/// 就能把整次扫描挂起而不丢进度。
+fn scan_child_pids() -> Vec<i32> {
+    let me = std::process::id() as i32;
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut pids = Vec::new();
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        // `pid (comm) state ppid ...`：comm 里可能有空格/括号，取最后一个 ')'
+        // 之后的部分才安全。
+        let Some(rest) = stat.rfind(')').map(|i| &stat[i + 1..]) else {
+            continue;
+        };
+        let mut fields = rest.split_whitespace();
+        let _state = fields.next();
+        if fields.next().and_then(|s| s.parse::<i32>().ok()) == Some(me) {
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
+fn signal_scan_children(signal: i32) {
+    for pid in scan_child_pids() {
+        // SAFETY: `kill` 只接收 PID/信号编号；PID 来自 /proc，进程可能刚好退出，
+        // 那只会返回错误，不会造成内存不安全。
+        unsafe {
+            libc::kill(pid, signal);
+        }
+    }
+}
+
 // ───────────────────────────── 代理状态机 ─────────────────────────────
 
 struct ActiveScan {
     kind: ScanKind,
     trigger: ScanTrigger,
     target: Option<PathBuf>,
+    /// 本次复验/定向扫描的路径批次（用于把已清除的路径移出未处理集合）。
+    paths: Vec<PathBuf>,
     rx: Receiver<ScanEvent>,
     cancel: scan::CancelFlag,
     found: Vec<Threat>,
@@ -291,6 +344,7 @@ struct ActiveScan {
     skipped_count: usize,
     started_at: Instant,
     current: ScanRunning,
+    paused: bool,
 }
 
 struct Agent {
@@ -424,6 +478,36 @@ impl Agent {
                 if let Some(scan) = &self.scan {
                     scan.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
+                // 暂停时引擎子进程处于 SIGSTOP，先恢复才能让取消标志被处理、
+                // 进程正常退出。
+                signal_scan_children(libc::SIGCONT);
+                if let Some(scan) = &mut self.scan {
+                    scan.paused = false;
+                    scan.current.paused = false;
+                }
+                Response::Ok
+            }
+            Request::PauseScan { paused } => {
+                let mut changed = false;
+                if let Some(scan) = &mut self.scan
+                    && scan.paused != paused
+                {
+                    scan.paused = paused;
+                    scan.current.paused = paused;
+                    // SIGSTOP/SIGCONT 直接作用于引擎子进程：Rust 扫描线程
+                    // 只是读它们的输出，不需要单独暂停。走路（walk）阶段
+                    // 没有子进程时，暂停只体现为界面状态。
+                    signal_scan_children(if paused {
+                        libc::SIGSTOP
+                    } else {
+                        libc::SIGCONT
+                    });
+                    changed = true;
+                }
+                if changed {
+                    self.broadcast(AgentEvent::ScanPaused { paused });
+                    log(&format!("scan {}", if paused { "paused" } else { "resumed" }));
+                }
                 Response::Ok
             }
             Request::UpdateDatabase => match self.start_update(false) {
@@ -505,14 +589,15 @@ impl Agent {
         let cancel = scan::new_cancel_flag();
         let thread_cancel = cancel.clone();
         let target_for_run = target.clone();
+        let paths_for_run = paths.clone();
         let thread = std::thread::Builder::new()
             .name("clv3000-agent-scan".to_string())
             .spawn(move || {
-                if !paths.is_empty() {
+                if !paths_for_run.is_empty() {
                     scan::full_scan::run_paths(
                         tx,
                         thread_cancel,
-                        paths,
+                        paths_for_run,
                         config.scan_options.deep_mode,
                         config.scan_options.use_clamd,
                         config.scan_options.database_profile,
@@ -552,7 +637,11 @@ impl Agent {
             });
         let thread = thread.map_err(|err| format!("failed to start scan thread: {err}"))?;
         drop(thread);
-        let current = ScanRunning { kind, trigger };
+        let current = ScanRunning {
+            kind,
+            trigger,
+            paused: false,
+        };
         log(&format!(
             "scan started: {kind:?}/{trigger:?}{}",
             target
@@ -564,6 +653,7 @@ impl Agent {
             kind,
             trigger,
             target,
+            paths,
             rx,
             cancel,
             found: Vec::new(),
@@ -571,6 +661,7 @@ impl Agent {
             skipped_count: 0,
             started_at: Instant::now(),
             current,
+            paused: false,
         });
         Ok(())
     }
@@ -646,9 +737,21 @@ impl Agent {
         let Some(mut scan) = self.scan.take() else {
             return;
         };
+        // 防御性恢复：扫描结束/取消时如果还有被暂停的子进程，确保它不会以
+        // SIGSTOP 状态留在后台。
+        signal_scan_children(libc::SIGCONT);
         let config = AppConfig::load();
         let found_count = scan.found.len();
-        let record = ScanRecord {
+        let found_snapshots: Vec<ThreatSnapshot> = scan
+            .found
+            .iter()
+            .take(crate::config::MAX_RECORDED_THREATS)
+            .map(|t| ThreatSnapshot {
+                path: t.path.display().to_string(),
+                virus_name: t.virus_name.clone(),
+            })
+            .collect();
+        let mut record = ScanRecord {
             time: Timestamp::now(),
             threats_found: found_count,
             scanned_count: scanned,
@@ -657,20 +760,16 @@ impl Agent {
             elapsed_secs: elapsed.as_secs_f64(),
             incomplete_count: scan.incomplete_count,
             skipped_count: scan.skipped_count,
-            threats: scan
-                .found
-                .iter()
-                .take(crate::config::MAX_RECORDED_THREATS)
-                .map(|t| ThreatSnapshot {
-                    path: t.path.display().to_string(),
-                    virus_name: t.virus_name.clone(),
-                })
-                .collect(),
+            threats: found_snapshots,
             target: scan.target.as_ref().map(|p| p.display().to_string()),
+            unresolved: Some(found_count),
+            cancelled,
+            auto_handled: 0,
         };
 
         let mut auto_handled = 0usize;
         let mut auto_action = None;
+        let mut auto_handled_targets: Vec<ThreatSnapshot> = Vec::new();
         if !cancelled {
             let action = config.scan_options.threat_action;
             if action.applies_to(scan.trigger) && !scan.found.is_empty() {
@@ -687,7 +786,13 @@ impl Agent {
                         ScanAction::Report => Ok(()),
                     };
                     match result {
-                        Ok(()) => auto_handled += 1,
+                        Ok(()) => {
+                            auto_handled += 1;
+                            auto_handled_targets.push(ThreatSnapshot {
+                                path: threat.path.display().to_string(),
+                                virus_name: threat.virus_name.clone(),
+                            });
+                        }
                         Err(_) => remaining.push(threat),
                     }
                 }
@@ -696,28 +801,99 @@ impl Agent {
                     AppConfig::update(|cfg| cfg.quarantined.extend(entries));
                 }
             }
+            record.auto_handled = auto_handled;
+        }
+        // 记录的是"自动处置之后仍需要用户处理"的数量：首页用它判断 At Risk，
+        // 而不是把已经隔离掉的威胁也算在里面。
+        record.unresolved = Some(scan.found.len());
 
-            let quick = scan.kind == ScanKind::Quick;
-            let full = scan.kind == ScanKind::Full;
-            AppConfig::update(|cfg| {
+        let remaining_snapshots: Vec<ThreatSnapshot> = scan
+            .found
+            .iter()
+            .map(|t| ThreatSnapshot {
+                path: t.path.display().to_string(),
+                virus_name: t.virus_name.clone(),
+            })
+            .collect();
+        let scanned_scope: Vec<PathBuf> = scan
+            .target
+            .clone()
+            .into_iter()
+            .chain(scan.paths.iter().cloned())
+            .collect();
+        // 一次完整、无缺口、且没有点名目标的全盘扫描才能把旧的未处理集合整体
+        // 替换掉；其它扫描只能"定点清除"扫描过的路径再把新发现合并进去。
+        let authoritative_full =
+            scan.kind == ScanKind::Full && scanned_scope.is_empty() && scan.incomplete_count == 0;
+
+        AppConfig::update(|cfg| {
+            if !cancelled {
+                // 自动处置成功的条目立刻从待处理集合里消失。
+                for t in &auto_handled_targets {
+                    cfg.remove_unresolved(&t.path, &t.virus_name);
+                }
+                if authoritative_full {
+                    cfg.unresolved_threats.clear();
+                } else if !scanned_scope.is_empty() {
+                    // 定向扫描/复验扫过的路径：这次没有再次命中就视为已清除。
+                    cfg.unresolved_threats.retain(|t| {
+                        let p = std::path::Path::new(&t.path);
+                        !scanned_scope.iter().any(|root| p.starts_with(root))
+                    });
+                }
+                for t in &remaining_snapshots {
+                    if !cfg
+                        .unresolved_threats
+                        .iter()
+                        .any(|e| e.path == t.path && e.virus_name == t.virus_name)
+                    {
+                        cfg.unresolved_threats.push(t.clone());
+                    }
+                }
+                cfg.unresolved_known = true;
+                cfg.last_activity = Some(record.clone());
+                if scan.trigger == ScanTrigger::Scheduled {
+                    cfg.last_scheduled_scan = Some(record.time);
+                }
                 if matches!(
                     scan.trigger,
                     ScanTrigger::Manual | ScanTrigger::Boot | ScanTrigger::Scheduled
                 ) {
-                    if quick {
+                    if scan.kind == ScanKind::Quick {
                         cfg.last_quick_scan = Some(record.clone());
-                    } else if full {
+                    } else {
                         cfg.last_full_scan = Some(record.clone());
                     }
                 }
-                cfg.record_scan(record);
-            });
-            self.broadcast(AgentEvent::ConfigChanged);
-            log(&format!(
-                "scan finished: {:?}/{:?} scanned={scanned} found={found_count} handled={auto_handled} cancelled={cancelled}",
-                scan.kind, scan.trigger
-            ));
-        }
+            } else {
+                // 取消的扫描不更新"上次扫描"状态，但**已经扫到的威胁是真的**：
+                // 把它们并入待处理集合，避免取消后半截结果被当成"机器干净"。
+                if !remaining_snapshots.is_empty() {
+                    for t in &remaining_snapshots {
+                        if !cfg
+                            .unresolved_threats
+                            .iter()
+                            .any(|e| e.path == t.path && e.virus_name == t.virus_name)
+                        {
+                            cfg.unresolved_threats.push(t.clone());
+                        }
+                    }
+                    cfg.unresolved_known = true;
+                }
+                if scan.trigger == ScanTrigger::Scheduled {
+                    // 取消的定时扫描也算"已执行过这一档"，否则代理会每 10 秒重新
+                    // 触发同一个被用户取消的计划。
+                    cfg.last_scheduled_scan = Some(Timestamp::now());
+                }
+            }
+            // 取消的扫描也进历史（保留已扫到的结果），但不更新"上次扫描"状态。
+            cfg.record_scan(record);
+        });
+        self.broadcast(AgentEvent::ConfigChanged);
+        log(&format!(
+            "scan finished: {:?}/{:?} scanned={scanned} found={found_count} handled={auto_handled} cancelled={cancelled}",
+            scan.kind, scan.trigger
+        ));
 
         let outcome = ScanOutcome {
             scanned,

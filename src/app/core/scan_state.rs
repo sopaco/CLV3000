@@ -66,6 +66,17 @@ pub(crate) struct ScanPageState {
     pub(crate) custom_target_dialog_open: bool,
     /// 弹窗里的路径输入框内容。
     pub(crate) custom_target_input: String,
+    /// 原生文件/文件夹选择器的后台结果（用户可能停在对话框里很久，
+    /// 不能阻塞渲染帧）。
+    pub(crate) target_pick: Option<std::sync::mpsc::Receiver<Result<Option<PathBuf>, String>>>,
+    /// 用户暂停了当前扫描（界面状态；真正的暂停由代理对引擎子进程发信号）。
+    pub(crate) paused: bool,
+    /// 近期扫描速度（文件/秒）与预计剩余时间，由 `update_progress_metrics`
+    /// 按采样窗口计算；仅在扫描中存在。
+    pub(crate) speed_per_sec: f32,
+    pub(crate) eta: Option<Duration>,
+    /// 速度采样锚点 `(时刻, 已扫数)`。
+    speed_mark: Option<(Instant, usize)>,
 }
 
 /// 未完整扫描路径的最多保留数（防止 UI 列表过长）。
@@ -230,6 +241,11 @@ impl ScanPageState {
             custom_scan_request: None,
             custom_target_dialog_open: false,
             custom_target_input: String::new(),
+            target_pick: None,
+            paused: false,
+            speed_per_sec: 0.0,
+            eta: None,
+            speed_mark: None,
         }
     }
 
@@ -387,10 +403,84 @@ impl ScanPageState {
         self.engine_loading_remaining = 0;
         self.walk_files_found = 0;
         self.engine_scanning_path = None;
+        self.paused = false;
+        self.speed_per_sec = 0.0;
+        self.eta = None;
+        self.speed_mark = None;
     }
 
     pub(crate) fn request_cancel(&self) {
         crate::agent_client::cancel_scan();
+    }
+
+    /// 请求暂停/恢复。状态先本地切换（按钮立即响应），代理确认后事件流
+    /// 也会带回同样的状态。
+    pub(crate) fn request_pause(&mut self, paused: bool) {
+        if !self.is_running() || self.paused == paused {
+            return;
+        }
+        self.paused = paused;
+        if paused {
+            self.speed_per_sec = 0.0;
+            self.eta = None;
+            self.speed_mark = None;
+        } else {
+            self.speed_mark = None; // 恢复后重新起算，不把暂停时长算进速度
+        }
+        crate::agent_client::pause_scan(paused);
+    }
+
+    /// 代理广播的暂停状态（`ScanPaused`）。只同步正在跑的页面，避免把空闲
+    /// 页面的状态也改掉。
+    pub(crate) fn set_paused(&mut self, paused: bool) {
+        if !self.is_running() {
+            return;
+        }
+        self.paused = paused;
+        self.speed_mark = None;
+        if paused {
+            self.speed_per_sec = 0.0;
+            self.eta = None;
+        }
+    }
+
+    /// 每帧推进一次速度/ETA 采样（只在扫描中且未暂停时有效）。
+    pub(crate) fn update_progress_metrics(&mut self) {
+        let (total, scanned) = match &self.phase {
+            ScanPhase::Scanning { total, scanned, .. } => (*total, *scanned),
+            ScanPhase::Enumerating { .. } => (None, 0),
+            _ => {
+                self.speed_per_sec = 0.0;
+                self.eta = None;
+                self.speed_mark = None;
+                return;
+            }
+        };
+        if self.paused {
+            self.speed_per_sec = 0.0;
+            self.eta = None;
+            self.speed_mark = None;
+            return;
+        }
+        let now = Instant::now();
+        match self.speed_mark {
+            None => self.speed_mark = Some((now, scanned)),
+            Some((then, count)) => {
+                let dt = now.duration_since(then).as_secs_f32();
+                if dt >= 1.0 {
+                    let delta = scanned.saturating_sub(count) as f32;
+                    self.speed_per_sec = delta / dt;
+                    self.eta = total
+                        .filter(|t| *t > scanned && self.speed_per_sec > 0.5)
+                        .map(|t| {
+                            Duration::from_secs_f32(
+                                (t - scanned) as f32 / self.speed_per_sec,
+                            )
+                        });
+                    self.speed_mark = Some((now, scanned));
+                }
+            }
+        }
     }
 
     /// 应用一个来自代理的扫描事件。返回 `Some((scanned, elapsed, cancelled))`
@@ -414,7 +504,14 @@ impl ScanPageState {
             skipped_count: &mut self.skipped_count,
             incomplete_paths: &mut self.incomplete_paths,
         };
-        apply_scan_event(&mut ctx, event)
+        let result = apply_scan_event(&mut ctx, event);
+        if matches!(self.phase, ScanPhase::Done { .. }) {
+            self.paused = false;
+            self.speed_per_sec = 0.0;
+            self.eta = None;
+            self.speed_mark = None;
+        }
+        result
     }
 
     /// 应用代理给出的最终结果：自动处置后的剩余威胁与统计。

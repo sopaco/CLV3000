@@ -1,4 +1,5 @@
-//! 原生「选择文件夹」对话框：设置页的 `+` 按钮用它挑路径。
+//! 原生「选择文件 / 文件夹」对话框：设置页的 `+` 按钮与扫描页的「Scan a file
+//! or folder」用它挑路径。
 //!
 //! 不引入 GTK/Qt 绑定（那会给一个本就很小的桌面工具加一堆系统依赖），而是调用
 //! 桌面上几乎必然存在的对话框工具：
@@ -6,22 +7,38 @@
 //! - KDE：`kdialog`
 //!
 //! 调用是阻塞的（用户在对话框里可能停很久），所以永远在后台线程里跑，结果用
-//! channel 送回 UI；没有可用工具时返回明确的错误，设置页据此退回手输对话框。
+//! channel 送回 UI；没有可用工具时返回明确的错误，调用方据此退回手输对话框。
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 
-/// 当前桌面是否有可用的原生目录选择器。
+/// 选择器允许挑什么。zenity/kdialog 的文件与目录对话框是两个不同开关，
+/// 所以调用方要分别提供「选文件」「选文件夹」两个入口。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickKind {
+    File,
+    Folder,
+}
+
+/// 当前桌面是否有可用的原生选择器。
 pub fn available() -> bool {
     tool().is_some()
 }
 
+/// 后台打开**文件夹**选择器（设置页路径列表的既有用法）。
+pub fn spawn(initial: Option<PathBuf>) -> Receiver<Result<Option<PathBuf>, String>> {
+    spawn_kind(PickKind::Folder, initial)
+}
+
 /// 后台打开选择器，返回接收端：`Ok(Some(path))` = 选中，`Ok(None)` = 取消，
 /// `Err(msg)` = 打不开。
-pub fn spawn(initial: Option<PathBuf>) -> Receiver<Result<Option<PathBuf>, String>> {
+pub fn spawn_kind(
+    kind: PickKind,
+    initial: Option<PathBuf>,
+) -> Receiver<Result<Option<PathBuf>, String>> {
     let (tx, rx) = channel();
     std::thread::spawn(move || {
-        let result = run(initial.as_deref());
+        let result = run(kind, initial.as_deref());
         let _ = tx.send(result);
     });
     rx
@@ -33,23 +50,37 @@ fn tool() -> Option<&'static str> {
         .find(|name| crate::paths::command_exists(name))
 }
 
-fn run(initial: Option<&Path>) -> Result<Option<PathBuf>, String> {
+fn run(kind: PickKind, initial: Option<&Path>) -> Result<Option<PathBuf>, String> {
     let tool = tool()
-        .ok_or_else(|| "No native folder picker found (install zenity or kdialog).".to_string())?;
+        .ok_or_else(|| "No native picker found (install zenity or kdialog).".to_string())?;
     let mut cmd = std::process::Command::new(tool);
     match tool {
         "zenity" => {
-            cmd.arg("--file-selection")
-                .arg("--directory")
-                .arg("--title=Select a folder");
+            cmd.arg("--file-selection").arg(match kind {
+                PickKind::File => "--title=Select a file",
+                PickKind::Folder => "--title=Select a folder",
+            });
+            if kind == PickKind::Folder {
+                cmd.arg("--directory");
+            }
             if let Some(dir) = initial {
-                cmd.arg(format!("--filename={}/", dir.display()));
+                if kind == PickKind::Folder {
+                    cmd.arg(format!("--filename={}/", dir.display()));
+                } else {
+                    cmd.arg(format!("--filename={}", dir.display()));
+                }
             }
         }
-        _ => {
-            cmd.arg("--getexistingdirectory");
-            cmd.arg(initial.unwrap_or(Path::new(".")));
-        }
+        _ => match kind {
+            PickKind::File => {
+                cmd.arg("--getopenfilename");
+                cmd.arg(initial.unwrap_or(Path::new(".")));
+            }
+            PickKind::Folder => {
+                cmd.arg("--getexistingdirectory");
+                cmd.arg(initial.unwrap_or(Path::new(".")));
+            }
+        },
     }
 
     let out = cmd

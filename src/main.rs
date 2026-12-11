@@ -6,7 +6,7 @@
 //! Linux 版本没有系统托盘，因此 GUI 窗口永远显示、关闭即退出；`--scan-path`
 //! 与 `--show` 通过单实例的 Unix socket 转发给已经在运行的实例。
 
-use clv3000::{agent_client, app, cli, icon_data, single_instance, wakeup};
+use clv3000::{agent_client, app, cli, config::AppConfig, icon_data, single_instance, wakeup};
 
 fn main() {
     // 第二个实例启动时不能简单退出：把扫描请求（`--scan-path`）或「显示窗口」请求
@@ -48,8 +48,10 @@ fn main() {
         height: icon_h,
     };
 
+    // 窗口大小/最大化状态由 GUI 保存（见 `App::persist_window`），启动时还原。
+    let window = AppConfig::load().window;
     let native_options = eframe::NativeOptions {
-        viewport: build_viewport(window_icon),
+        viewport: build_viewport(window_icon, window),
         centered: true,
         ..Default::default()
     };
@@ -68,11 +70,20 @@ fn main() {
 
 /// 配置无边框窗口：没有原生标题栏，标题栏由 egui 自绘（见 `app/chrome.rs`）。
 ///
-/// 固定尺寸的原因：无边框窗口在 Linux 上没有可拖拽的缩放手柄（不同 WM 行为
-/// 不一致），留着 `resizable(true)` 只会得到一个「看不出来能拉、也基本拉不动」
-/// 的窗口。
-fn build_viewport(window_icon: egui::IconData) -> egui::ViewportBuilder {
+/// 窗口可缩放/最大化，尺寸与最大化状态随配置保存并在下次启动时还原
+/// （见 `App::persist_window`）。无边框模式下没有系统缩放手柄，表面上的
+/// 边角热区由 `app/chrome.rs::resize_grips` 补上。
+fn build_viewport(
+    window_icon: egui::IconData,
+    window: clv3000::config::WindowOptions,
+) -> egui::ViewportBuilder {
     const MIN_INNER_SIZE: [f32; 2] = [440.0, 512.0];
+    // 配置可能被手工改坏（0/负数/离谱尺寸）：夹到可用范围，别把窗口开成
+    // 一个看不见的点。
+    let size = [
+        window.size[0].clamp(MIN_INNER_SIZE[0], 16_384.0),
+        window.size[1].clamp(MIN_INNER_SIZE[1], 16_384.0),
+    ];
 
     egui::ViewportBuilder::default()
         .with_title("CLV3000")
@@ -82,9 +93,10 @@ fn build_viewport(window_icon: egui::IconData) -> egui::ViewportBuilder {
         // 没在运行，再拉一个新进程（本进程单实例转发后立刻退出，看起来像"点了
         // 没反应/进程不存在"），窗口也会多出一个独立的任务栏条目。
         .with_app_id("clv3000")
-        .with_inner_size([900.0, 600.0])
+        .with_inner_size(size)
         .with_min_inner_size(MIN_INNER_SIZE)
         .with_icon(window_icon)
         .with_decorations(false)
-        .with_resizable(false)
+        .with_resizable(true)
+        .with_maximized(window.maximized)
 }

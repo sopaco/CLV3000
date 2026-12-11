@@ -13,6 +13,7 @@
 
 use super::super::App;
 use super::super::core::InstallPhase;
+use crate::config::DatabaseProfile;
 use crate::icons;
 use crate::localtime::Timestamp;
 use crate::paths;
@@ -690,6 +691,7 @@ fn db_card(ui: &mut egui::Ui, app: &mut App) {
                             // 版本号保持原始数字形态（`28170`）——它是 ClamAV 每日
                             // 签名库的版本号，不是数量，加千分位会被读成"数量"。
                             let (build, date) = crate::clamav_info::split_version(ver);
+                            let date_for_staleness = date.clone();
                             let ver_w = (text_w
                                 - widgets::measure_text_width(ui, "DB version ", 20.0))
                             .max(40.0);
@@ -727,6 +729,23 @@ fn db_card(ui: &mut egui::Ui, app: &mut App) {
                                     .color(colors::TEXT_MUTED)
                                     .small(),
                             );
+                            // 病毒库过期比"版本号是多少"更该被看见：签名落后一周
+                            // 以上时，新出现的威胁可能扫不出来。
+                            if available
+                                && let Some(d) = &date_for_staleness
+                                && let Some(days) =
+                                    crate::clamav_info::days_old(d, &Timestamp::now())
+                                && days >= 7
+                            {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Definitions are {days} days old — update now."
+                                    ))
+                                    .color(colors::AMBER)
+                                    .small(),
+                                );
+                            }
                         }
                         None => {
                             widgets::bold_label(
@@ -751,6 +770,37 @@ fn db_card(ui: &mut egui::Ui, app: &mut App) {
                             );
                         }
                     };
+
+                    // 病毒库档位就地可选：用户在这一页看到"实际加载哪一套"时，
+                    // 最自然的下一步就是切换它，不必再绕去设置页。
+                    ui.add_space(10.0);
+                    let current_profile = core.config.scan_options.database_profile;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new("Definitions loaded")
+                                .color(colors::TEXT_SECONDARY)
+                                .small(),
+                        );
+                        for profile in DatabaseProfile::ALL {
+                            if widgets::toggle_chip(
+                                ui,
+                                profile.chip_label(),
+                                profile.accessible_label(),
+                                profile == current_profile,
+                            ) {
+                                core.config.scan_options.database_profile = profile;
+                                core.config.save();
+                                pending_toast =
+                                    Some(format!("Virus database set to {}", profile.summary()));
+                            }
+                        }
+                    });
+                    ui.label(
+                        egui::RichText::new(current_profile.description())
+                            .color(colors::TEXT_MUTED)
+                            .small(),
+                    );
+
                     ui.add_space(14.0);
 
                     // 主/次操作并排一行：原来上下堆叠，两颗按钮宽度不一、右缘参差。

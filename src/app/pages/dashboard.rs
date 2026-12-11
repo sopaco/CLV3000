@@ -34,6 +34,12 @@ pub(in crate::app) fn dashboard_page(ui: &mut egui::Ui, ctx: &egui::Context, app
             |_| {},
         );
         ui.add_space(18.0);
+        // 首次使用引导：实时防护还没授权时先讲清楚它是什么、给一次授权动作。
+        // 展示期间不再重复画下面的实时状态条（同一件事说两遍）。
+        let onboarding = inset_row(ui, |ui| onboarding_card(ui, app));
+        if onboarding {
+            ui.add_space(14.0);
+        }
         // 英雄卡/信息卡行统一：左右各留 PAGE_INSET 的整行容器（Frame 默认只包
         // 内容那么大，不撞满宽度的话卡片会收缩成内容宽，也吃不到页边距）。
         inset_row(ui, |ui| hero_card(ui, app));
@@ -42,8 +48,10 @@ pub(in crate::app) fn dashboard_page(ui: &mut egui::Ui, ctx: &egui::Context, app
         if inset_row(ui, |ui| setup_strip(ui, app)) {
             ui.add_space(14.0);
         }
-        inset_row(ui, |ui| realtime_strip(ui, app));
-        ui.add_space(14.0);
+        if !onboarding {
+            inset_row(ui, |ui| realtime_strip(ui, app));
+            ui.add_space(14.0);
+        }
         inset_row(ui, |ui| stat_cards(ui, app, &today));
     });
 }
@@ -153,7 +161,12 @@ fn realtime_strip(ui: &mut egui::Ui, app: &mut App) {
         ),
     };
 
+    // 默认配置 `enabled = true` 但没授权过：首页直接给 "Enable now"，不要让
+    // 用户自己钻进设置页找授权按钮。
+    let needs_authorization = enabled && !app.core.config.realtime.authorized
+        && !matches!(status, Status::NotInstalled);
     let mut goto_settings = false;
+    let mut enable_now = false;
     egui::Frame::default()
         .fill(colors::BG_CARD)
         .stroke(Stroke::new(1.0, colors::BORDER))
@@ -161,10 +174,14 @@ fn realtime_strip(ui: &mut egui::Ui, app: &mut App) {
         .inner_margin(egui::Margin::symmetric(16, 10))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            // 从右往左排：Configure 固定在右缘，左侧状态文字吃剩余宽度并截断，
+            // 从右往左排：动作固定在右缘，左侧状态文字吃剩余宽度并截断，
             // 不会因为路径/错误信息过长把按钮挤出卡片。
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if widgets::pill_button(ui, "Configure", false) {
+                if needs_authorization {
+                    if widgets::pill_button(ui, "Enable now", true) {
+                        enable_now = true;
+                    }
+                } else if widgets::pill_button(ui, "Configure", false) {
                     goto_settings = true;
                 }
                 ui.add_space(10.0);
@@ -176,21 +193,92 @@ fn realtime_strip(ui: &mut egui::Ui, app: &mut App) {
                 ui.painter().circle_filled(dot.center(), 5.0, color);
             });
         });
+    if enable_now {
+        app.enable_realtime();
+    }
     if goto_settings {
         app.navigate(Page::Settings);
         app.core.settings.tab = crate::app::core::SettingsTab::Realtime;
     }
 }
 
+/// 首次使用引导卡：把"实时防护还没授权"这件事讲清楚，并给出一次性动作。
+/// 返回是否绘制了这条（用于外面控制间距/避免与实时状态条重复）。
+fn onboarding_card(ui: &mut egui::Ui, app: &mut App) -> bool {
+    use crate::realtime::Status;
+
+    let status = app.core.realtime.status().clone();
+    let cfg = &app.core.config;
+    let installed = !matches!(status, Status::NotInstalled);
+    let show = installed
+        && cfg.realtime.enabled
+        && !cfg.realtime.authorized
+        && !cfg.setup.realtime_prompt_dismissed
+        && !matches!(status, Status::Running { .. } | Status::Starting);
+    if !show {
+        return false;
+    }
+
+    let mut enable = false;
+    let mut dismiss = false;
+    egui::Frame::default()
+        .fill(colors::BG_CARD)
+        .stroke(Stroke::new(1.0, colors::ACCENT_BLUE))
+        .corner_radius(crate::theme::radius::MD)
+        .inner_margin(egui::Margin::symmetric(18, 14))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if widgets::pill_button(ui, "Enable now", true) {
+                    enable = true;
+                }
+                ui.add_space(8.0);
+                if widgets::pill_button(ui, "Not now", false) {
+                    dismiss = true;
+                }
+                ui.add_space(14.0);
+                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                    widgets::bold_label(
+                        ui,
+                        "Finish setting up protection",
+                        15.0,
+                        colors::TEXT_PRIMARY,
+                    );
+                    ui.add_space(3.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Real-time protection checks files as they open. It needs your \
+                             authorization once; after that it starts automatically.",
+                        )
+                        .color(colors::TEXT_SECONDARY)
+                        .small(),
+                    );
+                });
+            });
+        });
+
+    if enable {
+        app.enable_realtime();
+    }
+    if dismiss {
+        app.core.config.setup.realtime_prompt_dismissed = true;
+        app.core.config.save();
+    }
+    true
+}
+
 /// 英雄卡状态：首次使用 / 安全 / 有威胁 / 扫描进行中。共用一张卡的骨架，
 /// 只换颜色、文案与按钮——用户扫一眼颜色就知道现在是什么局面。
 enum HeroFlavor {
-    /// 两次扫描都没有记录。首次使用不能声称 "Secure"（还没验证过），也不再用
+    /// 还没有任何扫描记录。首次使用不能声称 "Secure"（还没验证过），也不再用
     /// "Never / Not run yet" 反复强调空白，而是直接给出下一步。
     FirstRun,
+    /// 有过扫描、当前没有待处理威胁，但还没有一次**干净完整的全盘扫描**。
+    /// 闪电扫描/自定义扫描干净只能说明"这一小片没发现"，不足以宣称整机安全。
+    NoBaseline,
     Secure,
     AtRisk,
-    /// 上次扫描有未完整扫描的文件——不能显示 Secure。
+    /// 最近一次扫描有未完整扫描的文件——不能显示 Secure。
     Incomplete,
     Running {
         /// 扫描进行中的是全盘扫描时，中心图形换主机图标（闪电扫描用闪电）。
@@ -202,18 +290,29 @@ fn hero_card(ui: &mut egui::Ui, app: &mut App) {
     let quick_running = app.core.quick.is_running();
     let full_running = app.core.full.is_running();
     let running = quick_running || full_running;
-    let first_run =
-        app.core.config.last_quick_scan.is_none() && app.core.config.last_full_scan.is_none();
+    let config = &app.core.config;
+    // "最近一次"取任意来源的扫描（含自定义/文件管理器「打开方式」）。只看
+    // last_quick/last_full 会把自定义扫描当成没发生过。
+    let first_run = config.latest_activity().is_none();
+    // At Risk 以"仍未处理的威胁集合"为准，而不是某次扫描发现过多少：
+    // 自动隔离/手动处置后必须恢复安全，干净的快速扫描也不能把旧威胁洗白。
+    let outstanding = config.outstanding_threats();
+    let latest_incomplete = config
+        .latest_activity()
+        .map(|r| r.incomplete_count)
+        .unwrap_or(0);
 
     let flavor = if running {
         HeroFlavor::Running { full: full_running }
-    } else if last_scan_threats(app) > 0 {
+    } else if outstanding > 0 {
         HeroFlavor::AtRisk
-    } else if last_scan_incomplete(app) > 0 {
-        // 上次有文件没扫成，不能声称 "Secure"——那是虚假安全感。
-        HeroFlavor::Incomplete
     } else if first_run {
         HeroFlavor::FirstRun
+    } else if latest_incomplete > 0 {
+        // 最近一次有文件没扫成，不能声称 "Secure"——那是虚假安全感。
+        HeroFlavor::Incomplete
+    } else if !config.has_clean_full_scan() {
+        HeroFlavor::NoBaseline
     } else {
         HeroFlavor::Secure
     };
@@ -245,7 +344,12 @@ fn hero_card(ui: &mut egui::Ui, app: &mut App) {
         HeroFlavor::AtRisk => (
             colors::RED,
             "System Status: At Risk".to_string(),
-            "Threats were found in the last scan. Review them to restore protection.".to_string(),
+            format!(
+                "{outstanding} threat{} still need{} your attention. Review and quarantine or \
+                 ignore them to restore protection.",
+                if outstanding == 1 { "" } else { "s" },
+                if outstanding == 1 { "s" } else { "" },
+            ),
         ),
         HeroFlavor::Incomplete => (
             colors::AMBER,
@@ -257,6 +361,12 @@ fn hero_card(ui: &mut egui::Ui, app: &mut App) {
             colors::ACCENT_BLUE,
             "Start with a full scan".to_string(),
             "Build your protection baseline".to_string(),
+        ),
+        HeroFlavor::NoBaseline => (
+            colors::ACCENT_BLUE,
+            "No threats detected".to_string(),
+            // 快速/自定义扫描干净不等于整机安全：明确下一步，而不是给绿灯。
+            "Run a full scan to confirm that your whole system is clean.".to_string(),
         ),
         HeroFlavor::Secure => {
             // 副标题只给"结论"，不给"时间"——上次扫描的具体时间在下面 FULL SCAN
@@ -336,13 +446,19 @@ fn hero_card(ui: &mut egui::Ui, app: &mut App) {
 /// 英雄卡的标题 + 副标题。
 fn hero_text(ui: &mut egui::Ui, flavor: &HeroFlavor, title: &str, sub: &str) {
     let color = match flavor {
-        HeroFlavor::FirstRun => colors::ACCENT_BLUE,
+        HeroFlavor::FirstRun | HeroFlavor::NoBaseline | HeroFlavor::Running { .. } => {
+            colors::ACCENT_BLUE
+        }
         HeroFlavor::Secure => colors::GREEN,
         HeroFlavor::AtRisk => colors::RED,
         HeroFlavor::Incomplete => colors::AMBER,
-        HeroFlavor::Running { .. } => colors::ACCENT_BLUE,
     };
-    widgets::bold_label(ui, title, 20.0, color);
+    let title_resp = widgets::bold_label(ui, title, 20.0, color);
+    // 自绘标题默认不进 accesskit 树；首页结论是这一屏最重要的信息，补个
+    // Label 语义让屏幕阅读器/UI 测试都能读到。
+    title_resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Label, true, title)
+    });
     ui.add_space(6.0);
     ui.label(egui::RichText::new(sub).color(colors::TEXT_SECONDARY));
 }
@@ -512,7 +628,9 @@ fn hero_ring(ui: &mut egui::Ui, flavor: &HeroFlavor, color: Color32) {
     painter.circle_stroke(center, radius, Stroke::new(3.0, color));
     let glyph_rect = egui::Rect::from_center_size(center, Vec2::splat(DIAMETER * 0.46));
     match flavor {
-        HeroFlavor::FirstRun => icons::shield(&painter, glyph_rect, Stroke::new(2.4, color), None),
+        HeroFlavor::FirstRun | HeroFlavor::NoBaseline => {
+            icons::shield(&painter, glyph_rect, Stroke::new(2.4, color), None)
+        }
         HeroFlavor::Secure => icons::status_glyph_secure(&painter, glyph_rect, color),
         HeroFlavor::AtRisk => icons::status_glyph_at_risk(&painter, glyph_rect, color),
         HeroFlavor::Incomplete => {
@@ -526,47 +644,6 @@ fn hero_ring(ui: &mut egui::Ui, flavor: &HeroFlavor, color: Color32) {
             }
         }
     }
-}
-
-/// 上次扫描（快/全取更糟的那个）共发现多少威胁——决定英雄卡是 Secure
-/// 还是 At Risk。
-fn last_scan_threats(app: &App) -> usize {
-    [
-        app.core
-            .config
-            .last_quick_scan
-            .as_ref()
-            .map(|r| r.threats_found),
-        app.core
-            .config
-            .last_full_scan
-            .as_ref()
-            .map(|r| r.threats_found),
-    ]
-    .into_iter()
-    .flatten()
-    .max()
-    .unwrap_or(0)
-}
-
-/// 上次扫描是否有未完整扫描的文件——有就不能声称"安全"。
-fn last_scan_incomplete(app: &App) -> usize {
-    [
-        app.core
-            .config
-            .last_quick_scan
-            .as_ref()
-            .map(|r| r.incomplete_count),
-        app.core
-            .config
-            .last_full_scan
-            .as_ref()
-            .map(|r| r.incomplete_count),
-    ]
-    .into_iter()
-    .flatten()
-    .max()
-    .unwrap_or(0)
 }
 
 /// 一张信息卡的展示数据。先把数据从 `app` 里读出来（全 owned），渲染闭包里
@@ -584,14 +661,39 @@ struct CardSpec {
 /// 三张信息卡：上次闪电扫描 / 上次全盘扫描 / 病毒库。整卡可点跳转对应页面；
 /// 宽窗口三张并排，窄窗口纵向堆叠（ScrollArea 兜底滚动）。
 fn stat_cards(ui: &mut egui::Ui, app: &mut App, today: &Timestamp) {
+    // 自定义扫描 / 文件管理器「打开方式」不写 last_quick/last_full，但它们是
+    // 用户真实做过的扫描：没有对应类型的记录时，回退到最近活动，避免首页把
+    // 刚扫过的结果显示成"还没扫过"。
+    let custom_activity = |kind: crate::scan::ScanKind| {
+        app.core.config.last_activity.as_ref().filter(|r| {
+            r.kind == kind
+                && matches!(
+                    r.trigger,
+                    crate::scan::ScanTrigger::Custom | crate::scan::ScanTrigger::FileManager
+                )
+        })
+    };
     let scan_spec = |icon: fn(&egui::Painter, egui::Rect, Stroke),
                      label: &'static str,
                      page: Page,
-                     record: Option<&crate::config::ScanRecord>| {
-        let (value, detail) = match record {
-            Some(r) => (
-                r.time.display_relative_to(today),
-                if r.incomplete_count > 0 {
+                     record: Option<&crate::config::ScanRecord>,
+                     fallback: Option<&crate::config::ScanRecord>| {
+        let (record, from_custom) = match record {
+            Some(r) => (Some(r), false),
+            None => (fallback, fallback.is_some()),
+        };
+        let (value, detail, detail_color) = match record {
+            Some(r) if r.cancelled => (
+                "Cancelled".to_string(),
+                format!(
+                    "{} · partial results",
+                    r.time.display_relative_to(today)
+                ),
+                colors::TEXT_MUTED,
+            ),
+            Some(r) => {
+                let open = r.unresolved_count();
+                let base = if r.incomplete_count > 0 {
                     format!("{} not scanned", r.incomplete_count)
                 } else if r.skipped_count > 0 {
                     format!(
@@ -599,27 +701,47 @@ fn stat_cards(ui: &mut egui::Ui, app: &mut App, today: &Timestamp) {
                         crate::config::format_count(r.scanned_count),
                         r.skipped_count
                     )
+                } else if r.threats_found > 0 {
+                    // 自动处置成功的威胁不再算"待处理"，但仍如实说明发现过。
+                    if open > 0 {
+                        format!("{open} need review")
+                    } else {
+                        format!("{} handled", r.threats_found)
+                    }
                 } else {
-                    format!(
-                        "{} files · {} threat{}",
-                        crate::config::format_count(r.scanned_count),
-                        r.threats_found,
-                        if r.threats_found == 1 { "" } else { "s" }
-                    )
-                },
-            ),
+                    format!("{} files · clean", crate::config::format_count(r.scanned_count))
+                };
+                let detail = if from_custom {
+                    format!("Custom · {base}")
+                } else {
+                    base
+                };
+                let color = if r.incomplete_count > 0 {
+                    colors::AMBER
+                } else if open > 0 {
+                    colors::RED
+                } else {
+                    colors::TEXT_MUTED
+                };
+                (r.time.display_relative_to(today), detail, color)
+            }
             // 空状态给"这项扫描能做什么 + 预计多久"，不再写 Never / Run a scan
             // to see results here——新用户需要的是下一步，而不是被提醒什么都没做。
             // 说明行控制在 ~13 字以内：信息卡内文宽只有 ~156px，写长了会被
             // 中间省略成 "Running processe…t a minute" 这种半截话。
-            None => match page {
-                Page::QuickScan => ("Fast first check".to_string(), "About a minute".to_string()),
-                Page::FullScan => (
-                    "Build your baseline".to_string(),
-                    "About 10–30 min".to_string(),
-                ),
-                _ => unreachable!("只有两种扫描信息卡"),
-            },
+            None => (
+                match page {
+                    Page::QuickScan => "Fast first check".to_string(),
+                    Page::FullScan => "Build your baseline".to_string(),
+                    _ => unreachable!("只有两种扫描信息卡"),
+                },
+                match page {
+                    Page::QuickScan => "About a minute".to_string(),
+                    Page::FullScan => "About 10–30 min".to_string(),
+                    _ => unreachable!("只有两种扫描信息卡"),
+                },
+                colors::TEXT_MUTED,
+            ),
         };
         CardSpec {
             icon,
@@ -627,11 +749,7 @@ fn stat_cards(ui: &mut egui::Ui, app: &mut App, today: &Timestamp) {
             value,
             detail,
             value_color: colors::TEXT_PRIMARY,
-            detail_color: match record {
-                Some(r) if r.threats_found > 0 => colors::RED,
-                Some(r) if r.incomplete_count > 0 => colors::AMBER,
-                _ => colors::TEXT_MUTED,
-            },
+            detail_color,
             page,
         }
     };
@@ -651,20 +769,32 @@ fn stat_cards(ui: &mut egui::Ui, app: &mut App, today: &Timestamp) {
         }
         None => ("Checking…".to_string(), None),
     };
+    // 病毒库超过一周没更新就明确提示：过期签名会让新威胁漏检，这比"版本号
+    // 是多少"更重要。
+    let db_stale_days = db_date
+        .as_deref()
+        .and_then(|d| crate::clamav_info::days_old(d, today));
+    let db_outdated = db_stale_days.is_some_and(|days| days >= 7);
+    let db_detail = match (engine_ok, db_date) {
+        (false, _) => "Scan engine not found".to_string(),
+        (true, Some(date)) if db_outdated => {
+            format!("Out of date · {date}")
+        }
+        (true, Some(date)) => date,
+        (true, None) => "Built-in engine ready".to_string(),
+    };
     let db_spec = CardSpec {
         icon: icons::database,
         label: "VIRUS DATABASE",
         value: db_value,
-        detail: match (engine_ok, db_date) {
-            (false, _) => "Scan engine not found".to_string(),
-            (true, Some(date)) => date,
-            (true, None) => "Built-in engine ready".to_string(),
-        },
+        detail: db_detail,
         value_color: colors::TEXT_PRIMARY,
-        detail_color: if engine_ok {
-            colors::TEXT_MUTED
-        } else {
+        detail_color: if !engine_ok {
             colors::RED
+        } else if db_outdated {
+            colors::AMBER
+        } else {
+            colors::TEXT_MUTED
         },
         page: Page::VirusDb,
     };
@@ -675,12 +805,14 @@ fn stat_cards(ui: &mut egui::Ui, app: &mut App, today: &Timestamp) {
             "QUICK SCAN",
             Page::QuickScan,
             app.core.config.last_quick_scan.as_ref(),
+            custom_activity(crate::scan::ScanKind::Quick),
         ),
         scan_spec(
             icons::computer,
             "FULL SCAN",
             Page::FullScan,
             app.core.config.last_full_scan.as_ref(),
+            custom_activity(crate::scan::ScanKind::Full),
         ),
         db_spec,
     ];
@@ -951,5 +1083,77 @@ mod tests {
             crate::app::core::InstallPhase::Confirm,
             "Review 应打开系统自检安装弹窗"
         );
+    }
+
+    /// 首页结论必须与"是否真的验证过整机"一致：
+    /// - 只有干净的快速扫描 → 不能喊 Secure；
+    /// - 干净完整全盘扫描 → Secure；
+    /// - 有未处置威胁（即使最近一次扫描干净）→ At Risk。
+    #[test]
+    fn dashboard_hero_reflects_real_protection_state() {
+        fn hero_label(config: crate::config::AppConfig) -> String {
+            let mut harness = Harness::builder()
+                .with_size(egui::Vec2::new(900.0, 700.0))
+                .with_max_steps(10)
+                .build_ui_state(
+                    move |ui, app| {
+                        let app = app.get_or_insert_with(|| {
+                            let mut app = App::new(ui.ctx(), None);
+                            app.core.config = config.clone();
+                            app.core.virus_db.force_setup_probe(
+                                crate::system_setup::Detection::fixture(true, true, true),
+                            );
+                            app.core.virus_db.db_version =
+                                Some("ClamAV 1.4.4/28088".to_string());
+                            app
+                        });
+                        let ctx = ui.ctx().clone();
+                        dashboard_page(ui, &ctx, app);
+                    },
+                    None,
+                );
+            harness.run();
+            for label in [
+                "System Status: Secure",
+                "System Status: At Risk",
+                "No threats detected",
+                "Start with a full scan",
+                "Partially scanned",
+            ] {
+                if harness.query_by_label(label).is_some() {
+                    return label.to_string();
+                }
+            }
+            panic!("首页英雄卡没有出现任何已知结论");
+        }
+
+        fn clean_record(kind: crate::scan::ScanKind) -> crate::config::ScanRecord {
+            crate::config::ScanRecord {
+                time: Timestamp::now(),
+                scanned_count: 10,
+                kind,
+                ..Default::default()
+            }
+        }
+
+        // 只有一次干净的快速扫描：不能声称整机安全。
+        let mut quick_only = crate::config::AppConfig::default();
+        quick_only.last_quick_scan = Some(clean_record(crate::scan::ScanKind::Quick));
+        assert_eq!(hero_label(quick_only), "No threats detected");
+
+        // 干净完整的全盘扫描：可以 Secure。
+        let mut full_clean = crate::config::AppConfig::default();
+        full_clean.last_full_scan = Some(clean_record(crate::scan::ScanKind::Full));
+        assert_eq!(hero_label(full_clean), "System Status: Secure");
+
+        // 全盘扫描干净，但旧威胁仍未处置（新配置格式的显式集合）：仍 At Risk。
+        let mut outstanding = crate::config::AppConfig::default();
+        outstanding.last_full_scan = Some(clean_record(crate::scan::ScanKind::Full));
+        outstanding.unresolved_known = true;
+        outstanding.unresolved_threats = vec![crate::config::ThreatSnapshot {
+            path: "/tmp/evil".to_string(),
+            virus_name: "Eicar-Test-Signature".to_string(),
+        }];
+        assert_eq!(hero_label(outstanding), "System Status: At Risk");
     }
 }

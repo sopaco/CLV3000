@@ -83,7 +83,11 @@ fn history_content(ui: &mut egui::Ui, app: &mut App) {
 }
 
 fn history_row(ui: &mut egui::Ui, r: &ScanRecord, expanded: bool) {
-    let (badge_text, badge_color) = if r.threats_found > 0 {
+    let (badge_text, badge_color) = if r.cancelled {
+        // 取消的扫描只覆盖了一部分：既不能打 "Clean"，也不该像发现威胁那样
+        // 标红——用中性色明确标注"结果不完整"。
+        ("Cancelled".to_string(), colors::AMBER)
+    } else if r.threats_found > 0 {
         (
             format!(
                 "{} threat{}",
@@ -147,9 +151,16 @@ fn history_row(ui: &mut egui::Ui, r: &ScanRecord, expanded: bool) {
             });
             ui.add_space(6.0);
             ui.label(
-                egui::RichText::new(format!("{} files scanned", format_count(r.scanned_count)))
-                    .color(colors::TEXT_MUTED)
-                    .small(),
+                egui::RichText::new(if r.cancelled {
+                    format!(
+                        "{} files scanned · stopped early",
+                        format_count(r.scanned_count)
+                    )
+                } else {
+                    format!("{} files scanned", format_count(r.scanned_count))
+                })
+                .color(colors::TEXT_MUTED)
+                .small(),
             );
         });
 }

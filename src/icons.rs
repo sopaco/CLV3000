@@ -340,6 +340,37 @@ pub fn minimize(painter: &Painter, rect: Rect, stroke: Stroke) {
     painter.line_segment([map(rect, 0.2, 0.5), map(rect, 0.8, 0.5)], stroke);
 }
 
+/// 标题栏"最大化"按钮图标：一个空心方框。
+pub fn maximize(painter: &Painter, rect: Rect, stroke: Stroke) {
+    let r = Rect::from_min_max(map(rect, 0.24, 0.24), map(rect, 0.76, 0.76));
+    painter.rect_stroke(
+        r,
+        crate::theme::radius::SM,
+        stroke,
+        egui::epaint::StrokeKind::Inside,
+    );
+}
+
+/// 标题栏"还原"按钮图标：两个错位的方框。
+pub fn restore(painter: &Painter, rect: Rect, stroke: Stroke) {
+    let back =
+        Rect::from_min_max(map(rect, 0.34, 0.2), map(rect, 0.8, 0.66));
+    let front =
+        Rect::from_min_max(map(rect, 0.2, 0.34), map(rect, 0.66, 0.8));
+    painter.rect_stroke(
+        back,
+        crate::theme::radius::SM,
+        stroke,
+        egui::epaint::StrokeKind::Inside,
+    );
+    painter.rect_stroke(
+        front,
+        crate::theme::radius::SM,
+        stroke,
+        egui::epaint::StrokeKind::Inside,
+    );
+}
+
 /// 标题栏"关闭"按钮图标：一个 X。
 pub fn close(painter: &Painter, rect: Rect, stroke: Stroke) {
     painter.line_segment([map(rect, 0.2, 0.2), map(rect, 0.8, 0.8)], stroke);

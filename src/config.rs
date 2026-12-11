@@ -39,6 +39,24 @@ pub struct ScanRecord {
     /// 扫描目标（自定义扫描时非空）。
     #[serde(default)]
     pub target: Option<String>,
+    /// 自动处置之后仍需要用户处理的威胁数。老记录没有该字段：`None` 时按
+    /// `threats_found` 处理（保守地视为未处置），避免旧配置被误读成"已安全"。
+    #[serde(default)]
+    pub unresolved: Option<usize>,
+    /// 本次扫描被取消（用户中止 / 代理重启）。取消记录进历史，但不参与
+    /// 「上次扫描」状态，避免半截结果被当成安全结论。
+    #[serde(default)]
+    pub cancelled: bool,
+    /// 本次扫描被自动处置（隔离/删除）的威胁数。
+    #[serde(default)]
+    pub auto_handled: usize,
+}
+
+impl ScanRecord {
+    /// 仍待处理的威胁数。新记录用显式 `unresolved`；老记录退回 `threats_found`。
+    pub fn unresolved_count(&self) -> usize {
+        self.unresolved.unwrap_or(self.threats_found)
+    }
 }
 
 /// 单条记录里最多保留的威胁数——避免历史把 config.toml 撑到几 MB。
@@ -59,6 +77,9 @@ impl Default for ScanRecord {
             skipped_count: 0,
             threats: Vec::new(),
             target: None,
+            unresolved: None,
+            cancelled: false,
+            auto_handled: 0,
         }
     }
 }
@@ -80,7 +101,7 @@ pub fn format_count(n: usize) -> String {
 /// 定时扫描计划：每周几（位掩码，bit0=周一 … bit6=周日）+ 每天固定时刻。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ScheduleConfig {
-    /// 生效的星期几，bit i 表示"周一 + i"生效。
+    /// 生效的星期几，bit i 表示"周一 + i"生效。`daily = true` 时忽略该字段。
     pub days_mask: u8,
     /// 触发时刻（0-23 时）。
     pub hour: u8,
@@ -88,6 +109,9 @@ pub struct ScheduleConfig {
     pub minute: u8,
     /// 扫全盘（false = 闪电扫描）。
     pub scan_full: bool,
+    /// 每天运行（忽略 `days_mask`）。老配置没有该字段，默认按星期选择。
+    #[serde(default)]
+    pub daily: bool,
 }
 
 impl Default for ScheduleConfig {
@@ -97,6 +121,7 @@ impl Default for ScheduleConfig {
             hour: 9,
             minute: 0,
             scan_full: false,
+            daily: false,
         }
     }
 }
@@ -104,12 +129,17 @@ impl Default for ScheduleConfig {
 impl ScheduleConfig {
     /// 某一天（0=周一）是否在计划内。
     pub fn includes_day(&self, weekday: u8) -> bool {
-        self.days_mask & (1 << (weekday % 7)) != 0
+        self.daily || self.days_mask & (1 << (weekday % 7)) != 0
     }
 
-    /// 计划是否有效：至少选了一天，且时刻在合法范围内。
+    /// 计划是否有效：至少选了一天（或每天模式），且时刻在合法范围内。
     pub fn is_valid(&self) -> bool {
-        self.days_mask != 0 && self.hour < 24 && self.minute < 60
+        (self.daily || self.days_mask != 0) && self.hour < 24 && self.minute < 60
+    }
+
+    /// 计划时刻换算成"当天第几分钟"。
+    pub fn minute_of_day(&self) -> i32 {
+        i32::from(self.hour) * 60 + i32::from(self.minute)
     }
 }
 
@@ -137,6 +167,20 @@ pub struct QuarantineEntry {
 pub struct AppConfig {
     pub last_quick_scan: Option<ScanRecord>,
     pub last_full_scan: Option<ScanRecord>,
+    /// 最近一次**完成的**扫描（任意类型/来源），用于首页"最近活动"与自定义
+    /// 扫描的时效显示。老配置没有该字段。
+    #[serde(default)]
+    pub last_activity: Option<ScanRecord>,
+    /// 当前仍需要用户处理的威胁集合（自动处置后剩余 + 手动处置会从中移除）。
+    /// 首页的 "At Risk" 以它为准：一次干净的闪电扫描不会把此前未处理的威胁
+    /// 洗白，手动隔离/忽略后也能立刻恢复安全状态。
+    #[serde(default)]
+    pub unresolved_threats: Vec<ThreatSnapshot>,
+    /// `unresolved_threats` 是否已经是可信的完整集合。老配置没有该字段：
+    /// 在第一次新扫描/处置之前，首页退回按"上次扫描记录"推断（保守地认为
+    /// 当时发现的威胁仍未处理）。
+    #[serde(default)]
+    pub unresolved_known: bool,
     #[serde(default)]
     pub ignored: Vec<IgnoredEntry>,
     /// 已隔离的威胁文件记录，设置页「Quarantine」tab 用来渲染列表 + 支持还原/删除。
@@ -157,6 +201,10 @@ pub struct AppConfig {
     /// 定时扫描计划（按周内天 + 固定时刻）。`None` = 不启用。
     #[serde(default)]
     pub scheduled_scan: Option<ScheduleConfig>,
+    /// 最近一次成功完成的定时扫描时刻。代理用它判断"错过的档位要不要补扫"
+    /// （例如电脑在计划时刻休眠，唤醒后补一次）。
+    #[serde(default)]
+    pub last_scheduled_scan: Option<Timestamp>,
     /// 扫描历史（最新在前，FIFO 淘汰，上限 `MAX_HISTORY`）。
     #[serde(default)]
     pub scan_history: Vec<ScanRecord>,
@@ -169,6 +217,31 @@ pub struct AppConfig {
     /// 启动自检的提醒状态（是否已经关过"缺少组件"的安装引导）。
     #[serde(default)]
     pub setup: SetupOptions,
+    /// GUI 窗口尺寸/最大化状态。由 GUI 保存；代理不修改。
+    #[serde(default)]
+    pub window: WindowOptions,
+}
+
+/// 窗口偏好：允许用户缩放/最大化，并在下次启动时恢复。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct WindowOptions {
+    #[serde(default = "default_window_size")]
+    pub size: [f32; 2],
+    #[serde(default)]
+    pub maximized: bool,
+}
+
+impl Default for WindowOptions {
+    fn default() -> Self {
+        Self {
+            size: default_window_size(),
+            maximized: false,
+        }
+    }
+}
+
+fn default_window_size() -> [f32; 2] {
+    [900.0, 600.0]
 }
 
 /// 启动自检的持久化状态。
@@ -181,6 +254,9 @@ pub struct SetupOptions {
     /// 首页与病毒库页仍会持续提示，用户可以随时手动重新打开。
     #[serde(default)]
     pub auto_install_dismissed: bool,
+    /// 用户看过/关掉了首页的"实时防护还没开启"首次引导。
+    #[serde(default)]
+    pub realtime_prompt_dismissed: bool,
 }
 
 fn default_true() -> bool {
@@ -541,6 +617,9 @@ impl Default for AppConfig {
         Self {
             last_quick_scan: None,
             last_full_scan: None,
+            last_activity: None,
+            unresolved_threats: Vec::new(),
+            unresolved_known: false,
             ignored: Vec::new(),
             quarantined: Vec::new(),
             scan_removable_drives: false,
@@ -551,10 +630,12 @@ impl Default for AppConfig {
             // 发生的事"，必须由用户明确开启。
             auto_scan_on_boot: false,
             scheduled_scan: None,
+            last_scheduled_scan: None,
             scan_history: Vec::new(),
             scan_options: ScanOptions::default(),
             realtime: RealtimeOptions::default(),
             setup: SetupOptions::default(),
+            window: WindowOptions::default(),
         }
     }
 }
@@ -611,6 +692,10 @@ impl AppConfig {
         config.scan_history = disk.scan_history;
         config.last_quick_scan = disk.last_quick_scan;
         config.last_full_scan = disk.last_full_scan;
+        config.last_activity = disk.last_activity;
+        config.unresolved_threats = disk.unresolved_threats;
+        config.unresolved_known = disk.unresolved_known;
+        config.last_scheduled_scan = disk.last_scheduled_scan;
         config.last_update_check = disk.last_update_check;
         config.quarantined = disk.quarantined;
         config.save_unlocked();
@@ -681,14 +766,15 @@ impl AppConfig {
 
     pub fn add_ignored(&mut self, path: String, virus_name: String) {
         let entry = IgnoredEntry {
-            path,
-            virus_name,
+            path: path.clone(),
+            virus_name: virus_name.clone(),
             ignored_at: Some(Timestamp::now()),
         };
         self.commit(|cfg| {
             if !cfg.ignored.contains(&entry) {
                 cfg.ignored.push(entry);
             }
+            cfg.remove_unresolved(&path, &virus_name);
         });
     }
 
@@ -702,7 +788,60 @@ impl AppConfig {
     }
 
     pub fn add_quarantined(&mut self, entry: QuarantineEntry) {
-        self.commit(|cfg| cfg.quarantined.push(entry));
+        let original = entry.original_path.clone();
+        let virus = entry.virus_name.clone();
+        self.commit(|cfg| {
+            cfg.quarantined.push(entry);
+            cfg.remove_unresolved(&original, &virus);
+        });
+    }
+
+    /// 从"待处理威胁"集合里移除一条（手动隔离 / 忽略 / 验证扫描确认已清除）。
+    pub fn remove_unresolved(&mut self, path: &str, virus_name: &str) {
+        self.unresolved_known = true;
+        self.unresolved_threats
+            .retain(|t| !(t.path == path && t.virus_name == virus_name));
+    }
+
+    /// 一条威胁已被用户处置：同步落盘，首页随即恢复安全状态。
+    pub fn mark_threat_handled(&mut self, path: &str, virus_name: &str) {
+        let path = path.to_string();
+        let virus_name = virus_name.to_string();
+        self.commit(|cfg| cfg.remove_unresolved(&path, &virus_name));
+    }
+
+    /// 最近一次完成的扫描（任意来源）。老配置只有 last_quick/last_full 时取
+    /// 两者中较新的一个。
+    pub fn latest_activity(&self) -> Option<&ScanRecord> {
+        [
+            self.last_activity.as_ref(),
+            self.last_quick_scan.as_ref(),
+            self.last_full_scan.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .max_by_key(|r| r.time.stamp())
+    }
+
+    /// 当前需要用户处理的威胁数。新配置以 `unresolved_threats` 为准；老配置
+    /// 尚无该集合时，保守地沿用最近一次扫描的未处置数。
+    pub fn outstanding_threats(&self) -> usize {
+        if self.unresolved_known {
+            self.unresolved_threats.len()
+        } else {
+            self.latest_activity()
+                .filter(|r| !r.cancelled)
+                .map(ScanRecord::unresolved_count)
+                .unwrap_or(0)
+        }
+    }
+
+    /// 是否已经有一次完整、无缺口且没有遗留威胁的全盘扫描（首页可以据此
+    /// 声称 "System Status: Secure"；只有快速扫描干净时不能）。
+    pub fn has_clean_full_scan(&self) -> bool {
+        self.last_full_scan
+            .as_ref()
+            .is_some_and(|r| !r.cancelled && r.unresolved_count() == 0 && r.incomplete_count == 0)
     }
 
     /// 按 `stored_name`（隔离区里的实际文件名，唯一）移除一条隔离记录并落盘；

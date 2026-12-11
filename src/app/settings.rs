@@ -5,7 +5,7 @@
 //! 页面，走常规的顶部对齐布局（标题 → tab 栏 → 内容），不套 `vertically_centered`。
 
 use super::App;
-use super::core::{PathListTarget, PendingPick, SettingsTab};
+use super::core::{PathListTarget, PendingPick, QuarantineConfirm, SettingsTab};
 use crate::config::{DatabaseProfile, IgnoredEntry, QuarantineEntry, ScanAction};
 use crate::icons;
 use crate::localtime::Timestamp;
@@ -69,6 +69,9 @@ pub(super) fn settings_page(ui: &mut egui::Ui, app: &mut App) {
     });
     if app.core.settings.manual_entry.is_some() {
         manual_entry_modal(ui.ctx(), app);
+    }
+    if app.core.settings.quarantine_confirm.is_some() {
+        quarantine_confirm_modal(ui.ctx(), app);
     }
 }
 
@@ -171,26 +174,19 @@ fn quarantine_ignore_tab(ui: &mut egui::Ui, app: &mut App) {
     // 两个列表的待处理动作必须**各自独立**判断：原来用 `let Some(...) = pending_action
     // else { return }` 提前返回，导致「Ignored」列的 Remove 只要同帧没有隔离区
     // 动作就永远不生效（点了没反应）。
+    //
+    // Restore/Delete 尤其不能在点下按钮的同一帧就执行：还原会把文件重新暴露给
+    // 系统，永久删除不可撤销，两者都先弹确认框。
     if let Some((i, action)) = pending_action {
-        // clone 出这条记录再操作，避免一边借用 `app.core.config.quarantined` 一边
-        // 又要 `&mut app.core.config` 调 `remove_quarantined`。
-        let entry = app.core.config.quarantined[i].clone();
-        match action {
-            RowAction::Restore => match crate::quarantine::restore_file(&entry) {
-                Ok(()) => {
-                    app.core.config.remove_quarantined(&entry.stored_name);
-                    app.toast("File restored to its original location");
-                }
-                Err(e) => app.toast(e),
-            },
-            RowAction::Delete => match crate::quarantine::delete_permanently(&entry) {
-                Ok(()) => {
-                    app.core.config.remove_quarantined(&entry.stored_name);
-                    app.toast("Quarantined file deleted");
-                }
-                Err(e) => app.toast(e),
-            },
-            RowAction::None => {}
+        let confirm = match action {
+            RowAction::Restore => Some(QuarantineConfirm::Restore),
+            RowAction::Delete => Some(QuarantineConfirm::Delete),
+            RowAction::None => None,
+        };
+        if let Some(confirm) = confirm
+            && i < app.core.config.quarantined.len()
+        {
+            app.core.settings.quarantine_confirm = Some((i, confirm));
         }
     }
     if let Some(i) = pending_remove {
@@ -351,10 +347,49 @@ fn ignored_row(ui: &mut egui::Ui, entry: &IgnoredEntry) -> bool {
 }
 
 /// 「General」tab：应用级开关的统一分组——一张卡片，里面是一行一行的设置项，
-/// 行间用一条细分割线隔开（不是每个开关各套一张卡片）。这是常见设置面板
-/// （macOS 系统设置/VS Code 设置分组）的标准长相：同类设置聚在一张卡片里，
-/// 靠行内分割线区分，视觉上比"一堆并排小卡片"更整洁、更像一个统一的设置区域。
+/// General tab 的四个分组：启动与后台 / 检测 / 扫描引擎 / 扫描位置。
 fn general_tab(ui: &mut egui::Ui, app: &mut App) {
+    // 之前所有开关堆在一张长卡片里，靠细分隔线分段，滚到底很难分清"哪一段是
+    // 启动行为、哪一段是检测策略"。按用途拆成四组，每组自带标题与小卡片。
+    settings_section(ui, "Startup & background", |ui| {
+        autostart_row(ui, app);
+        ui.add_space(14.0);
+        row_divider(ui);
+        ui.add_space(14.0);
+        auto_scan_rows(ui, app);
+    });
+    settings_section(ui, "Detection", |ui| {
+        removable_drives_row(ui, app);
+        ui.add_space(14.0);
+        row_divider(ui);
+        ui.add_space(14.0);
+        deep_scan_row(ui, app);
+        ui.add_space(14.0);
+        row_divider(ui);
+        ui.add_space(14.0);
+        scan_action_row_ui(ui, app);
+        ui.add_space(14.0);
+        row_divider(ui);
+        ui.add_space(14.0);
+        database_profile_row_ui(ui, app);
+    });
+    settings_section(ui, "Scan engine", |ui| {
+        clamd_row(ui, app);
+    });
+    settings_section(ui, "Scan locations", |ui| {
+        scan_paths_row(ui, app);
+    });
+}
+
+/// 带标题的分组卡片。标题在卡外（小号次级色），让"组"比"行"高一层级；
+/// 组与组之间留白大于组内行距，扫视时先分组再找开关。
+fn settings_section(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
+    ui.label(
+        egui::RichText::new(title)
+            .color(colors::TEXT_SECONDARY)
+            .size(12.5),
+    );
+    ui.add_space(6.0);
     egui::Frame::default()
         .fill(colors::BG_CARD)
         .stroke(Stroke::new(1.0, colors::BORDER))
@@ -364,36 +399,9 @@ fn general_tab(ui: &mut egui::Ui, app: &mut App) {
             // 吃满列宽（同 quarantine/ignored 行卡；原来的 CARD_WIDTH=560 固定宽
             // 在宽窗口下右侧留一大条空白，跟其它页满宽的卡片不搭）。
             ui.set_min_width(ui.available_width());
-            autostart_row(ui, app);
-            ui.add_space(14.0);
-            row_divider(ui);
-            ui.add_space(14.0);
-            auto_scan_rows(ui, app);
-            ui.add_space(14.0);
-            row_divider(ui);
-            ui.add_space(14.0);
-            removable_drives_row(ui, app);
-            ui.add_space(14.0);
-            row_divider(ui);
-            ui.add_space(14.0);
-            deep_scan_row(ui, app);
-            ui.add_space(14.0);
-            row_divider(ui);
-            ui.add_space(14.0);
-            scan_action_row_ui(ui, app);
-            ui.add_space(14.0);
-            row_divider(ui);
-            ui.add_space(14.0);
-            database_profile_row_ui(ui, app);
-            ui.add_space(14.0);
-            row_divider(ui);
-            ui.add_space(14.0);
-            clamd_row(ui, app);
-            ui.add_space(14.0);
-            row_divider(ui);
-            ui.add_space(14.0);
-            scan_paths_row(ui, app);
+            body(ui);
         });
+    ui.add_space(18.0);
 }
 
 /// 自动扫描两件套：开机扫描 / 定时扫描（周内天 + 固定时刻）。
@@ -451,7 +459,8 @@ const WEEKDAYS: [(&str, &str); 7] = [
     ("S", "Sunday"),
 ];
 
-/// 定时扫描的计划编辑器：星期几多选 + 时刻 + 扫描类型。返回是否有改动。
+/// 定时扫描的计划编辑器：每天/星期几多选 + 时刻 + 扫描类型 + 下次运行。
+/// 返回是否有改动。
 fn schedule_editor(ui: &mut egui::Ui, sched: &mut crate::config::ScheduleConfig) -> bool {
     let mut changed = false;
     egui::Frame::default()
@@ -466,13 +475,26 @@ fn schedule_editor(ui: &mut egui::Ui, sched: &mut crate::config::ScheduleConfig)
                         .color(colors::TEXT_SECONDARY)
                         .small(),
                 );
-                for (i, (short, name)) in WEEKDAYS.iter().enumerate() {
-                    if widgets::toggle_chip(ui, short, name, sched.includes_day(i as u8)) {
-                        sched.days_mask ^= 1 << i;
-                        changed = true;
-                    }
+                // 「每天」是绝大多数人的选择：把它做成独立 chip，选中后不再需要
+                // 逐个点亮七个字母（也不会有"两个 T / 两个 S"的选择困难）。
+                if widgets::toggle_chip(ui, "Every day", "Every day", sched.daily) {
+                    sched.daily = !sched.daily;
+                    changed = true;
                 }
+                ui.add_space(6.0);
             });
+            if !sched.daily {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(widgets::measure_text_width(ui, "Runs on", 12.5) + 8.0);
+                    for (i, (short, name)) in WEEKDAYS.iter().enumerate() {
+                        if widgets::toggle_chip(ui, short, name, sched.includes_day(i as u8)) {
+                            sched.days_mask ^= 1 << i;
+                            changed = true;
+                        }
+                    }
+                });
+            }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 ui.label(
@@ -540,17 +562,56 @@ fn schedule_editor(ui: &mut egui::Ui, sched: &mut crate::config::ScheduleConfig)
                 }
             });
         });
-    // 一天都没选时计划永远不触发（`ScheduleConfig::is_valid` 会拒绝）。开关看着
-    // 是开着的却什么都不做，必须就地说明，而不是让用户等一个不会发生的扫描。
-    if sched.days_mask == 0 {
+    // 一天都没选（且不是每天模式）时计划永远不触发（`ScheduleConfig::is_valid`
+    // 会拒绝）。开关看着是开着的却什么都不做，必须就地说明，而不是让用户等一个
+    // 不会发生的扫描。
+    if !sched.daily && sched.days_mask == 0 {
         ui.add_space(8.0);
         ui.label(
             egui::RichText::new("Select at least one day, or this scan never runs.")
                 .color(colors::AMBER)
                 .small(),
         );
+    } else if sched.is_valid() {
+        // 把"下次什么时候跑"直接算出来：只显示星期几 + 时刻，用户仍要自己
+        // 对照日历推下一次是几号，等于没说。
+        let now = Timestamp::now();
+        if let Some(next) = crate::auto_scan::next_occurrence(sched, &now) {
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(format!("Next run: {}", next_run_label(&next, &now)))
+                    .color(colors::TEXT_MUTED)
+                    .small(),
+            );
+        }
     }
     changed
+}
+
+/// 「今天 09:00」/「明天 09:00」/「周三 09:00」/「11/02 09:00」。
+fn next_run_label(next: &Timestamp, now: &Timestamp) -> String {
+    const DAYS: [&str; 7] = [
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+        "Sunday",
+    ];
+    let delta = next.days_since_epoch() - now.days_since_epoch();
+    let day = match delta {
+        0 => "today".to_string(),
+        1 => "tomorrow".to_string(),
+        2..=6 => DAYS[next.weekday() as usize].to_string(),
+        _ => format!("{:02}/{:02}", next.month, next.day),
+    };
+    let time = format!("{:02}:{:02}", next.hour, next.minute);
+    if delta <= 6 {
+        format!("{day} at {time}")
+    } else {
+        format!("{day} {time}")
+    }
 }
 
 /// 全盘扫描是否包含可移动盘（U 盘等）。扫描页的覆盖清单里承诺了「在设置里
@@ -972,6 +1033,87 @@ fn manual_entry_modal(ctx: &egui::Context, app: &mut App) {
     }
 }
 
+/// 「Restore / Delete」二次确认。还原会把文件重新放回原位置（重新可执行/可打开），
+/// 永久删除不可撤销——两者都必须明确点一次确认。
+fn quarantine_confirm_modal(ctx: &egui::Context, app: &mut App) {
+    let Some((index, kind)) = app.core.settings.quarantine_confirm else {
+        return;
+    };
+    let Some(entry) = app.core.config.quarantined.get(index).cloned() else {
+        app.core.settings.quarantine_confirm = None;
+        return;
+    };
+    let (title, body, confirm_label) = match kind {
+        QuarantineConfirm::Restore => (
+            "Restore this file?",
+            "The file will be moved back to its original location and will be usable \
+             again. Only restore files you trust — if it was falsely detected, add it to \
+             exclusions afterwards.",
+            "Restore file",
+        ),
+        QuarantineConfirm::Delete => (
+            "Delete permanently?",
+            "The quarantined copy will be erased from disk. This cannot be undone.",
+            "Delete permanently",
+        ),
+    };
+    let mut cancel = false;
+    let mut confirm = false;
+    egui::Window::new(title)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.set_width(430.0);
+            ui.label(
+                egui::RichText::new(widgets::truncate_middle_to_px(
+                    ui,
+                    &entry.original_path,
+                    12.5,
+                    410.0,
+                ))
+                .color(colors::TEXT_SECONDARY)
+                .small(),
+            );
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new(body).color(colors::TEXT_SECONDARY));
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                if widgets::pill_button(ui, confirm_label, true) {
+                    confirm = true;
+                }
+                ui.add_space(8.0);
+                if widgets::pill_button(ui, "Cancel", false) {
+                    cancel = true;
+                }
+            });
+        });
+
+    if cancel || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        app.core.settings.quarantine_confirm = None;
+        return;
+    }
+    if confirm {
+        app.core.settings.quarantine_confirm = None;
+        match kind {
+            QuarantineConfirm::Restore => match crate::quarantine::restore_file(&entry) {
+                Ok(()) => {
+                    app.core.config.remove_quarantined(&entry.stored_name);
+                    app.toast("File restored to its original location");
+                }
+                Err(e) => app.toast(e),
+            },
+            QuarantineConfirm::Delete => match crate::quarantine::delete_permanently(&entry) {
+                Ok(()) => {
+                    app.core.config.remove_quarantined(&entry.stored_name);
+                    app.toast("Quarantined file deleted");
+                }
+                Err(e) => app.toast(e),
+            },
+        }
+    }
+}
+
 /// 「Real-time」tab：实时监控开关 + 状态 + 监听/排除目录 + 最近检出。
 fn realtime_tab(ui: &mut egui::Ui, app: &mut App) {
     // 挂载表只在"要看这个提示的时候"才读：这一页是唯一会展示可移动盘变更的
@@ -1217,10 +1359,13 @@ mod tests {
     //! egui_kittest 驱动**真实**组件的 UI 测试（见 AGENTS.md「UI 代码验证流程」）。
 
     use super::{
-        database_profile_row, realtime_status_row, realtime_tab, scan_action_row, schedule_editor,
+        database_profile_row, next_run_label, quarantine_confirm_modal, realtime_status_row,
+        realtime_tab, scan_action_row, schedule_editor,
     };
     use crate::app::App;
-    use crate::config::{DatabaseProfile, ScanAction, ScheduleConfig};
+    use crate::app::core::QuarantineConfirm;
+    use crate::config::{DatabaseProfile, QuarantineEntry, ScanAction, ScheduleConfig};
+    use crate::localtime::Timestamp;
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
 
@@ -1421,6 +1566,7 @@ mod tests {
                     hour: 9,
                     minute: 30,
                     scan_full: false,
+                    daily: false,
                 },
             );
         crate::theme::apply(&harness.ctx);
@@ -1439,6 +1585,125 @@ mod tests {
             (hour_center - minute_center).abs(),
             hour,
             minute
+        );
+    }
+
+    /// 「每天」chip：选中后忽略星期选择，星期 chip 不再占位；再点一次恢复。
+    /// 纯渲染状态测试，不落盘 config。
+    #[test]
+    fn schedule_daily_toggle_hides_weekday_chips() {
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(900.0, 600.0))
+            .with_max_steps(10)
+            .build_ui_state(
+                |ui, sched: &mut ScheduleConfig| {
+                    schedule_editor(ui, sched);
+                },
+                ScheduleConfig {
+                    days_mask: 1 << 0,
+                    hour: 9,
+                    minute: 0,
+                    scan_full: false,
+                    daily: false,
+                },
+            );
+        crate::theme::apply(&harness.ctx);
+        harness.run();
+
+        assert!(
+            harness.query_by_label("Monday").is_some(),
+            "未开启每天时，星期选择必须可见"
+        );
+        harness.get_by_label("Every day").click();
+        harness.run();
+        assert!(harness.state().daily, "点击 Every day 后计划应切换为每天");
+        assert!(
+            harness.query_by_label("Monday").is_none(),
+            "每天模式下不再显示星期 chip"
+        );
+
+        // 再点一次恢复为按星期。
+        harness.get_by_label("Every day").click();
+        harness.run();
+        assert!(!harness.state().daily);
+        assert!(harness.query_by_label("Monday").is_some());
+    }
+
+    /// 设置页的「下次运行」文案：今天/明天/本周内星期几/更远日期。
+    #[test]
+    fn next_run_label_is_human_readable() {
+        fn at(day: u16, hour: u16, minute: u16) -> Timestamp {
+            Timestamp {
+                year: 2026,
+                month: 10,
+                day,
+                hour,
+                minute,
+            }
+        }
+        // 2026-10-26 是周一。
+        let now = at(26, 8, 0);
+        assert_eq!(next_run_label(&at(26, 9, 0), &now), "today at 09:00");
+        assert_eq!(next_run_label(&at(27, 9, 0), &now), "tomorrow at 09:00");
+        assert_eq!(next_run_label(&at(28, 9, 0), &now), "Wednesday at 09:00");
+        // 7 天以后不再写星期几（用户还要自己数日历），直接给日期。
+        assert_eq!(
+            next_run_label(
+                &Timestamp {
+                    year: 2026,
+                    month: 11,
+                    day: 2,
+                    hour: 9,
+                    minute: 0,
+                },
+                &now
+            ),
+            "11/02 09:00"
+        );
+    }
+
+    /// 隔离区确认弹窗：Restore/Delete 都先确认；点 Cancel 关闭且不动文件。
+    #[test]
+    fn quarantine_actions_require_confirmation() {
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(900.0, 600.0))
+            .with_max_steps(10)
+            .build_ui_state(
+                |ui, app: &mut Option<App>| {
+                    let app = app.get_or_insert_with(|| {
+                        let mut app = App::new(ui.ctx(), None);
+                        app.core.config = crate::config::AppConfig::default();
+                        app.core.config.quarantined = vec![QuarantineEntry {
+                            original_path: "/home/you/Downloads/sample.exe".to_string(),
+                            virus_name: "Eicar-Test-Signature".to_string(),
+                            quarantined_at: Timestamp::now(),
+                            stored_name: "sample.exe.quarantined".to_string(),
+                        }];
+                        app.core.settings.quarantine_confirm =
+                            Some((0, QuarantineConfirm::Delete));
+                        app
+                    });
+                    quarantine_confirm_modal(ui.ctx(), app);
+                },
+                None,
+            );
+        crate::theme::apply(&harness.ctx);
+        harness.run();
+
+        assert!(
+            harness.query_by_label("Delete permanently?").is_some(),
+            "删除必须先弹出确认弹窗"
+        );
+        harness.get_by_label("Cancel").click();
+        harness.run();
+        assert!(
+            harness.state().as_ref().unwrap().core.settings.quarantine_confirm.is_none(),
+            "Cancel 应关闭确认弹窗"
+        );
+        assert_eq!(
+            harness.state().as_ref().unwrap().core.config.quarantined.len(),
+            1,
+            "取消后隔离条目必须保持不变"
         );
     }
 }

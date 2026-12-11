@@ -11,11 +11,15 @@ use egui::{Stroke, Vec2, ViewportCommand};
 
 pub(super) const TITLE_BAR_HEIGHT: f32 = 44.0;
 
+/// 绘制自绘标题栏。返回 `true` 表示用户点了关闭按钮（由 `App::request_close`
+/// 决定是直接退出还是先提醒"实时防护没开"）。
 pub(super) fn title_bar(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
     icon_texture: &egui::TextureHandle,
-) {
+) -> bool {
+    let mut close_clicked = false;
+    let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
     egui::Panel::top("title_bar")
         .exact_size(TITLE_BAR_HEIGHT)
         .resizable(false)
@@ -43,6 +47,13 @@ pub(super) fn title_bar(
                 ),
                 Vec2::splat(btn_size),
             );
+            let max_rect = egui::Rect::from_center_size(
+                egui::pos2(
+                    min_rect.left() - btn_gap - btn_size / 2.0,
+                    full_rect.center().y,
+                ),
+                Vec2::splat(btn_size),
+            );
 
             if title_bar_button(
                 ui,
@@ -60,8 +71,29 @@ pub(super) fn title_bar(
                     icons::close(painter, rect, stroke);
                 },
             ) {
-                // Linux 没有系统托盘：关闭窗口就是退出程序（见 `main.rs` 顶部说明）。
-                ctx.send_viewport_cmd(ViewportCommand::Close);
+                // 关闭动作交给 App：实时防护没运行时会先弹提醒，而不是悄悄退出。
+                close_clicked = true;
+            }
+            if title_bar_button(
+                ui,
+                max_rect,
+                "maximize",
+                if maximized {
+                    "Restore window"
+                } else {
+                    "Maximize window"
+                },
+                false,
+                |painter, rect, _hovered| {
+                    let stroke = Stroke::new(1.4, colors::TEXT_SECONDARY);
+                    if maximized {
+                        icons::restore(painter, rect, stroke);
+                    } else {
+                        icons::maximize(painter, rect, stroke);
+                    }
+                },
+            ) {
+                ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
             }
             if title_bar_button(
                 ui,
@@ -89,12 +121,12 @@ pub(super) fn title_bar(
                 crate::widgets::bold_label(ui, "CLV3000", 15.0, colors::TEXT_PRIMARY);
             });
 
-            // 整条标题栏（除了右上角两个按钮）都能拖动窗口——包括图标和标题文字
+            // 整条标题栏（除了右上角三个按钮）都能拖动窗口——包括图标和标题文字
             // 那块区域。图标/文字本身只声明了 `Sense::hover()`，不感知拖拽，
             // 所以叠在它们上面这个更大的拖拽区域不会跟点击/悬浮冲突。
             let drag_rect = egui::Rect::from_min_max(
                 egui::pos2(full_rect.left(), full_rect.top()),
-                egui::pos2(min_rect.left() - btn_gap, full_rect.bottom()),
+                egui::pos2(max_rect.left() - btn_gap, full_rect.bottom()),
             );
             if drag_rect.width() > 0.0 {
                 let drag_resp = ui.interact(
@@ -108,8 +140,110 @@ pub(super) fn title_bar(
                 if drag_resp.is_pointer_button_down_on() {
                     ctx.send_viewport_cmd(ViewportCommand::StartDrag);
                 }
+                // 双击标题栏最大化/还原：无边框窗口没有系统标题栏，这个惯例
+                // 需要自己补。放在 drag 检测之后，双击时 StartDrag 也不会造成
+                // 实际位移（同帧窗口管理器还没开始拖）。
+                if drag_resp.double_clicked() {
+                    ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+                }
             }
         });
+    close_clicked
+}
+
+/// 无边框窗口的四边/四角缩放手柄。
+///
+/// `with_decorations(false)` 后，X11/Wayland 没有系统提供的可拖拽边框；只把
+/// viewport 设成 resizable 用户也找不到抓手。这里在窗口最外缘叠 6px（角落 14px）
+/// 的透明拖拽热区，拖动时发 `BeginResize` 交给窗口管理器完成真正的缩放
+/// （与标题栏的 `StartDrag` 同一机制）。
+pub(super) fn resize_grips(ctx: &egui::Context) {
+    use egui::ResizeDirection;
+    let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+    if maximized {
+        return;
+    }
+    let r = ctx.input(|i| i.viewport_rect());
+    const EDGE: f32 = 6.0;
+    const CORNER: f32 = 14.0;
+    let grips = [
+        (
+            "n",
+            egui::Rect::from_min_max(r.min, egui::pos2(r.right(), r.top() + EDGE)),
+            ResizeDirection::North,
+            egui::CursorIcon::ResizeNorth,
+        ),
+        (
+            "s",
+            egui::Rect::from_min_max(
+                egui::pos2(r.left(), r.bottom() - EDGE),
+                egui::pos2(r.right(), r.bottom()),
+            ),
+            ResizeDirection::South,
+            egui::CursorIcon::ResizeSouth,
+        ),
+        (
+            "w",
+            egui::Rect::from_min_max(r.min, egui::pos2(r.left() + EDGE, r.bottom())),
+            ResizeDirection::West,
+            egui::CursorIcon::ResizeWest,
+        ),
+        (
+            "e",
+            egui::Rect::from_min_max(
+                egui::pos2(r.right() - EDGE, r.top()),
+                egui::pos2(r.right(), r.bottom()),
+            ),
+            ResizeDirection::East,
+            egui::CursorIcon::ResizeEast,
+        ),
+        (
+            "nw",
+            egui::Rect::from_min_max(r.min, egui::pos2(r.left() + CORNER, r.top() + CORNER)),
+            ResizeDirection::NorthWest,
+            egui::CursorIcon::ResizeNorthWest,
+        ),
+        (
+            "ne",
+            egui::Rect::from_min_max(
+                egui::pos2(r.right() - CORNER, r.top()),
+                egui::pos2(r.right(), r.top() + CORNER),
+            ),
+            ResizeDirection::NorthEast,
+            egui::CursorIcon::ResizeNorthEast,
+        ),
+        (
+            "sw",
+            egui::Rect::from_min_max(
+                egui::pos2(r.left(), r.bottom() - CORNER),
+                egui::pos2(r.left() + CORNER, r.bottom()),
+            ),
+            ResizeDirection::SouthWest,
+            egui::CursorIcon::ResizeSouthWest,
+        ),
+        (
+            "se",
+            egui::Rect::from_min_max(
+                egui::pos2(r.right() - CORNER, r.bottom() - CORNER),
+                egui::pos2(r.right(), r.bottom()),
+            ),
+            ResizeDirection::SouthEast,
+            egui::CursorIcon::ResizeSouthEast,
+        ),
+    ];
+    for (id, rect, dir, cursor) in grips {
+        egui::Area::new(egui::Id::new(("clv3000_resize_grip", id)))
+            .fixed_pos(rect.min)
+            .order(egui::Order::Foreground)
+            .movable(false)
+            .show(ctx, |ui| {
+                let (_, resp) = ui.allocate_exact_size(rect.size(), egui::Sense::drag());
+                let resp = resp.on_hover_cursor(cursor);
+                if resp.drag_started() {
+                    ctx.send_viewport_cmd(ViewportCommand::BeginResize(dir));
+                }
+            });
+    }
 }
 
 /// `danger=true` 的按钮（关闭）hover 时转红底白图标，行业惯例；其余用品牌蓝底。

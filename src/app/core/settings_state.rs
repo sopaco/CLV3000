@@ -29,6 +29,14 @@ pub(crate) struct PendingPick {
     pub rx: Receiver<Result<Option<PathBuf>, String>>,
 }
 
+/// 隔离区条目的待确认动作。还原会让文件重新变成可执行/可打开状态，永久删除
+/// 不可撤销——两者都不该点一下就执行。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QuarantineConfirm {
+    Restore,
+    Delete,
+}
+
 pub(crate) struct SettingsState {
     pub(crate) tab: SettingsTab,
     pub(crate) autostart_enabled: Option<bool>,
@@ -37,6 +45,8 @@ pub(crate) struct SettingsState {
     pub(crate) picker: Option<PendingPick>,
     /// 没有原生选择器时的手输兜底：`(目标列表, 正在输入的路径)`。
     pub(crate) manual_entry: Option<(PathListTarget, String)>,
+    /// 隔离区待确认的 `(条目下标, 动作)`；确认弹窗关闭后清空。
+    pub(crate) quarantine_confirm: Option<(usize, QuarantineConfirm)>,
 }
 
 impl SettingsState {
@@ -47,6 +57,7 @@ impl SettingsState {
             picker_available: None,
             picker: None,
             manual_entry: None,
+            quarantine_confirm: None,
         }
     }
 
