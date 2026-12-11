@@ -63,7 +63,10 @@ post-scan actions.
   controls what happens automatically: **quarantine** (default), **delete**, or **report only**.
   Scheduled and boot scans never touch files on their own.
 - **Virus Database Management** — View the signature database status and manually trigger
-  `freshclam` to update. Settings offers three database profiles: **daily.cvd only** (default —
+  `freshclam` to update. On apt-based systems automatic checks are delegated to the
+  distribution's `clamav-freshclam.service` instead of prompting for a password at login; the page
+  reports when that service is installed but stopped, so "managed by the system" is never a false
+  promise. Settings offers three database profiles: **daily.cvd only** (default —
   fastest to load, lowest memory), **main.cvd + daily.cvd** (comprehensive, ~3.6M signatures,
   slower startup), and **daily.cvd + bytecode heuristics** (generic rules that catch some unseen
   variants, at a per-file cost). On-demand scans obey the profile; real-time protection follows the
@@ -249,7 +252,9 @@ and the `clv3000-clamonacc.service` keep protecting the machine. Consequently th
    and that `clv3000-agent` is running after login (`pgrep -a clv3000-agent`).
 9. Close the window (the agent keeps running), set a scheduled scan a few minutes ahead, and
    confirm it starts and records history with no GUI open. Check `agent.log` for the periodic
-   database update attempt.
+   database update attempt: on apt systems it either delegates to a running
+   `clamav-freshclam.service` or reports that the service is stopped (enable it to resume
+   automatic updates).
 10. Cross-check CPU/memory values in the bottom status bar against `top` / `htop`.
 
 ## License

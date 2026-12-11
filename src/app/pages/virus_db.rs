@@ -622,16 +622,28 @@ fn db_card(ui: &mut egui::Ui, app: &mut App) {
         let probe = core.virus_db.engine_probe();
         (probe.available, probe.detail_dir.clone())
     };
-    let (freshclam_missing, managed_by_service, apt_available, auto_update_blocked) = {
-        let detection = core.virus_db.setup();
+    let (
+        freshclam_missing,
+        managed_by_service,
+        service_inactive,
+        apt_available,
+        auto_update_blocked,
+    ) = {
+        let detection = core.virus_db.setup().clone();
         let apt_freshclam = detection
             .freshclam
             .as_deref()
             .map(system_setup::is_apt_managed)
             .unwrap_or(false);
+        // "装了 clamav-freshclam 单元" ≠ "它在跑"：服务被停用时自动更新不会
+        // 发生，界面不能继续声称由系统服务保持最新。
+        let service_active = apt_freshclam
+            && detection.freshclam_service
+            && core.virus_db.freshclam_service_active();
         (
             detection.freshclam.is_none(),
-            apt_freshclam && detection.freshclam_service,
+            apt_freshclam && service_active,
+            apt_freshclam && detection.freshclam_service && !service_active,
             detection.apt_get.is_some(),
             // apt 管理的 freshclam 写入 /var/lib/clamav 需要管理员权限。启动时
             // 自动更新不能静默弹 polkit 授权框（见 `agent::schedule_auto_update`），
@@ -836,11 +848,13 @@ fn db_card(ui: &mut egui::Ui, app: &mut App) {
             ui.add_space(12.0);
             widgets::row_divider(ui);
             ui.add_space(10.0);
-            let mut auto = core.config.auto_update_definitions;
+            let mut auto = core.config.auto_update_definitions && !service_inactive;
             // apt + clamav-freshclam 服务：定义库由系统服务持续更新，应用内的
             // 「自动检查」开关不再适用（否则会在启动时静默弹授权框）。
             let auto_desc = if managed_by_service {
                 "Definitions are kept current by the system clamav-freshclam service"
+            } else if service_inactive {
+                "The system ClamAV updater is installed but not running — automatic checks are paused"
             } else if auto_update_blocked {
                 "Needs administrator rights — use Update Database above to update manually"
             } else {
@@ -860,6 +874,8 @@ fn db_card(ui: &mut egui::Ui, app: &mut App) {
             // "上次检查"这一行要说清下一步，而不是只报一个空白状态。
             let last_check = if managed_by_service {
                 "Managed by the system clamav-freshclam service".to_string()
+            } else if service_inactive {
+                "Start the system ClamAV updater to resume automatic checks".to_string()
             } else if auto_update_blocked {
                 "Automatic checks are unavailable without administrator rights".to_string()
             } else {

@@ -415,10 +415,26 @@ fn stream_lines<R: std::io::Read + Send + 'static>(stream: R, tx: Sender<Install
     }
 }
 
-/// `systemctl is-active --quiet clamav-freshclam`。只在更新线程里调用。
+/// 系统病毒库更新是否在运行。
+///
+/// 发行版有两种托管方式：常驻 `clamav-freshclam.service`，或定时器
+/// `clamav-freshclam.timer`（触发一次性 freshclam）。任一处于 active 都算
+/// "系统负责更新"，否则应用不能继续声称由系统服务保持最新。
 pub fn freshclam_service_active() -> bool {
+    freshclam_service_unit_active() || unit_active("clamav-freshclam.timer")
+}
+
+/// `clamav-freshclam.service`**本身**是否在运行。
+///
+/// 手动更新需要先停掉这个守护进程再跑 freshclam，避免它锁住病毒库；定时器
+/// 模式没有常驻进程，不能因为"定时器 active"就去启动一个本不该存在的服务。
+pub fn freshclam_service_unit_active() -> bool {
+    unit_active("clamav-freshclam")
+}
+
+fn unit_active(unit: &str) -> bool {
     Command::new("systemctl")
-        .args(["is-active", "--quiet", "clamav-freshclam"])
+        .args(["is-active", "--quiet", unit])
         .status()
         .map(|status| status.success())
         .unwrap_or(false)

@@ -298,12 +298,16 @@ impl RealtimeManager {
     }
 
     /// 配置里的监听/排除列表是否与正在运行的实例不一致。
+    ///
+    /// 比较的是集合而不是顺序：systemd 服务的清单文件与配置里的目录顺序
+    /// 可能不同（用户重排过列表），但 clamonacc 的行为完全一样，不该因此
+    /// 永远提示"需要重启"。
     pub fn needs_restart(&self, cfg: &RealtimeOptions) -> bool {
         let Some(applied) = &self.started_with else {
             return false;
         };
         let (watch, excludes) = configured_lists(cfg);
-        applied.watch != watch || applied.excludes != excludes
+        !same_paths(&applied.watch, &watch) || !same_paths(&applied.excludes, &excludes)
     }
 
     /// 正在运行的实时防护是否还是旧版配置：`OnAccessPrevention no`（只告警）
@@ -461,6 +465,18 @@ fn configured_lists(cfg: &RealtimeOptions) -> (Vec<PathBuf>, Vec<PathBuf>) {
         existing_dirs(&cfg.resolved_watch()),
         existing_dirs(&cfg.resolved_excludes()),
     )
+}
+
+/// 两个路径清单是否表示同一组目录（忽略顺序）。
+fn same_paths(a: &[PathBuf], b: &[PathBuf]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut a: Vec<&PathBuf> = a.iter().collect();
+    let mut b: Vec<&PathBuf> = b.iter().collect();
+    a.sort();
+    b.sort();
+    a == b
 }
 
 fn read_path_list(path: &Path) -> Option<Vec<PathBuf>> {
@@ -1736,6 +1752,43 @@ mod tests {
         m.started_mounts = Some(started);
         m.last_mount_check = None;
         m
+    }
+
+    /// 监听目录的**顺序**不是行为差异：服务清单与配置里的目录只是排列不同时，
+    /// 不能一直提示"需要重启"（否则用户会看到一个永远消不掉的 Apply）。
+    #[test]
+    fn needs_restart_ignores_path_order() {
+        let cfg = RealtimeOptions {
+            watch_paths: vec!["/usr".to_string(), "/etc".to_string()],
+            exclude_paths: Vec::new(),
+            ..RealtimeOptions::default()
+        };
+        let (watch, excludes) = configured_lists(&cfg);
+        assert_eq!(watch.len(), 2, "测试前提：两个监听目录都存在");
+
+        let mut reordered = watch.clone();
+        reordered.reverse();
+        let m = manager_with_fake_start(
+            Desired {
+                enabled: true,
+                watch: reordered,
+                excludes: excludes.clone(),
+            },
+            Vec::new(),
+        );
+        assert!(!m.needs_restart(&cfg), "同一组目录换个顺序不需要重启");
+
+        let mut missing = watch;
+        missing.pop();
+        let m = manager_with_fake_start(
+            Desired {
+                enabled: true,
+                watch: missing,
+                excludes,
+            },
+            Vec::new(),
+        );
+        assert!(m.needs_restart(&cfg), "真的少了目录必须提示重启");
     }
 
     /// 挂载表改成按需刷新：`poll()`（每帧都会调）绝不能再读挂载表，否则

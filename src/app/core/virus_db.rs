@@ -8,6 +8,10 @@ use crate::system_setup::{self, Detection, InstallMsg, Needs};
 use eframe::egui;
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
+
+/// `systemctl is-active` 会 spawn 子进程；病毒库页每帧都会问一次，必须节流。
+const SERVICE_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 
 /// 安装线程结束后，排空日志时返回给 UI 的结果。
 #[derive(Debug, Clone)]
@@ -44,6 +48,10 @@ pub(crate) struct VirusDbState {
     self_check_done: bool,
     /// 系统里 ClamAV / apt / pkexec / 更新服务的存在性探测（惰性缓存）。
     setup_probe: Option<Detection>,
+    /// 系统 `clamav-freshclam` 服务是否在运行。`Detection.freshclam_service`
+    /// 只说明单元文件存在；服务被停用/停掉时自动更新不会发生，不能继续声称
+    /// "由系统服务负责"。带短缓存，避免每帧 spawn `systemctl`。
+    service_active_probe: Option<(Instant, bool)>,
     pub(crate) install_phase: InstallPhase,
     pub(crate) install_log: Vec<String>,
     pub(crate) install_error: Option<String>,
@@ -62,6 +70,7 @@ impl VirusDbState {
             engine_probe: None,
             self_check_done: false,
             setup_probe: None,
+            service_active_probe: None,
             install_phase: InstallPhase::Idle,
             install_log: Vec::new(),
             install_error: None,
@@ -78,6 +87,32 @@ impl VirusDbState {
 
     pub(crate) fn invalidate_setup_probe(&mut self) {
         self.setup_probe = None;
+        self.service_active_probe = None;
+    }
+
+    /// 系统 `clamav-freshclam` 服务当前是否真的在跑。
+    ///
+    /// 结果缓存 [`SERVICE_CHECK_INTERVAL`]：病毒库页会在每帧询问，而
+    /// `systemctl is-active` 是一次进程 spawn。用户启停服务后最多 10 秒内反映。
+    pub(crate) fn freshclam_service_active(&mut self) -> bool {
+        // UI 测试不探测宿主机服务状态（也不 spawn systemctl）；需要时用
+        // `force_service_active` 注入。
+        if cfg!(test) {
+            return self.service_active_probe.is_some_and(|(_, active)| active);
+        }
+        if let Some((at, active)) = self.service_active_probe
+            && at.elapsed() < SERVICE_CHECK_INTERVAL
+        {
+            return active;
+        }
+        let active = system_setup::freshclam_service_active();
+        self.service_active_probe = Some((Instant::now(), active));
+        active
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_service_active(&mut self, active: bool) {
+        self.service_active_probe = Some((Instant::now(), active));
     }
 
     /// 测试注入：固定探测结果，避免 UI 测试依赖本机是否装了 ClamAV。
@@ -89,6 +124,7 @@ impl VirusDbState {
     /// 用户在应用外手动安装/卸载 ClamAV 后，重新探测引擎与版本。
     pub(crate) fn recheck_environment(&mut self, ctx: &egui::Context) {
         self.setup_probe = None;
+        self.service_active_probe = None;
         self.engine_probe = None;
         self.db_version = None;
         self.version_requested = false;
@@ -275,6 +311,8 @@ impl VirusDbState {
     pub(super) fn finish_update(&mut self, result: &Result<UpdateOutcome, String>) {
         self.updating = false;
         if result.is_ok() {
+            // 手动更新可能刚停/起过系统 freshclam 服务，缓存作废。
+            self.service_active_probe = None;
             self.version_requested = false;
             self.refresh_db_version(egui::Context::default());
         }
@@ -378,5 +416,16 @@ mod tests {
             Some("28170 (Sat Oct 28 09:32:57 2026)")
         );
         assert!(!state.version_requested);
+    }
+
+    /// 系统更新服务是否在跑必须能被探测/注入：它决定界面显示"由系统服务负责"
+    /// 还是"自动检查已暂停"。
+    #[test]
+    fn service_active_probe_is_injectable() {
+        let mut state = VirusDbState::new();
+        state.force_service_active(true);
+        assert!(state.freshclam_service_active());
+        state.force_service_active(false);
+        assert!(!state.freshclam_service_active());
     }
 }

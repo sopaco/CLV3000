@@ -197,6 +197,14 @@ pub fn run() {
     write_pid();
     log(&format!("agent started (pid {})", std::process::id()));
 
+    // 上一个会话可能被注销/崩溃直接杀掉（没走 IPC `Shutdown`），私有 clamd
+    // 会留在后台并继续持有旧病毒库；系统 `clamav-freshclam.service` 可能在应用
+    // 未运行时更新过库。新会话先收掉残留实例，第一次扫描才会重新加载磁盘上的
+    // 最新签名。
+    if crate::scan::clamd::stop_user_daemon() {
+        log("stopped stale private clamd from a previous session");
+    }
+
     let mut agent = Agent::new(listener);
     agent.run();
     log("agent exiting");
@@ -791,9 +799,23 @@ impl Agent {
         // apt 安装的 freshclam 写入 /var/lib/clamav 需要管理员授权。自动检查
         // 不能在登录时静默弹 polkit 密码框：这种情况交给系统
         // `clamav-freshclam` 服务，用户在界面上手动点更新时再提权。
-        if automatic && needs_elevation_for_auto_update() {
-            log("auto update skipped: freshclam needs elevation");
-            return Ok(());
+        if automatic {
+            match detect_auto_update_mode() {
+                AutoUpdateMode::Run => {}
+                AutoUpdateMode::Delegated => {
+                    log("auto update delegated to clamav-freshclam.service");
+                    return Ok(());
+                }
+                AutoUpdateMode::RequiresElevation => {
+                    // 服务只是"装了"不代表在跑：被停用/停掉时自动更新根本不会
+                    // 发生，日志必须点明这一点，方便用户去启用服务。
+                    log(
+                        "auto update skipped: clamav-freshclam.service is not running \
+                         (starting it needs administrator rights)",
+                    );
+                    return Ok(());
+                }
+            }
         }
         let (tx, rx) = channel();
         self.update_rx = Some(rx);
@@ -1092,14 +1114,49 @@ impl Agent {
     }
 }
 
-fn needs_elevation_for_auto_update() -> bool {
+/// 常驻代理做自动更新时的执行方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoUpdateMode {
+    /// 代理自己执行 `freshclam`（root，或非 apt 管理的用户级安装）。
+    Run,
+    /// apt 安装且系统 `clamav-freshclam.service` 正在运行：交给系统服务。
+    Delegated,
+    /// apt 安装但系统服务没在跑：自动更新需要提权，登录时不能弹密码框。
+    RequiresElevation,
+}
+
+/// 纯判定，便于单测覆盖各种系统组合。
+fn auto_update_mode(
+    is_root: bool,
+    apt_managed: bool,
+    service_present: bool,
+    service_active: bool,
+) -> AutoUpdateMode {
+    if !apt_managed || is_root {
+        AutoUpdateMode::Run
+    } else if service_present && service_active {
+        AutoUpdateMode::Delegated
+    } else {
+        AutoUpdateMode::RequiresElevation
+    }
+}
+
+fn detect_auto_update_mode() -> AutoUpdateMode {
     let detection = crate::system_setup::Detection::detect();
-    !detection.is_root
-        && detection
-            .freshclam
-            .as_deref()
-            .map(crate::system_setup::is_apt_managed)
-            .unwrap_or(false)
+    let apt_managed = detection
+        .freshclam
+        .as_deref()
+        .map(crate::system_setup::is_apt_managed)
+        .unwrap_or(false);
+    // 服务状态必须现查：用户可能在代理运行期间启停了服务。
+    let service_active =
+        detection.freshclam_service && crate::system_setup::freshclam_service_active();
+    auto_update_mode(
+        detection.is_root,
+        apt_managed,
+        detection.freshclam_service,
+        service_active,
+    )
 }
 
 /// 距上次成功的病毒库检查是否已满 [`AUTO_UPDATE_INTERVAL`]。
@@ -1172,5 +1229,28 @@ mod tests {
         assert!(update_check_due(Some(&at(2026, 12, 10, 12, 0)), &now));
         // 系统时钟被回拨（记录在未来）：不能把自动更新永久卡死。
         assert!(update_check_due(Some(&at(2026, 12, 12, 12, 0)), &now));
+    }
+
+    /// apt 安装的 freshclam 只有在系统更新服务**真的在跑**时才交给它。
+    /// 只装了服务单元但没启动时，静默"委托"等于让病毒库永远不更新。
+    #[test]
+    fn auto_update_delegates_only_to_a_running_service() {
+        use AutoUpdateMode::{Delegated, RequiresElevation, Run};
+
+        // 非 apt 安装（用户级/随包）：代理自己跑。
+        assert_eq!(auto_update_mode(false, false, false, false), Run);
+        // root 不需要提权，自己跑。
+        assert_eq!(auto_update_mode(true, true, true, false), Run);
+        // apt + 服务正在跑：交给系统服务。
+        assert_eq!(auto_update_mode(false, true, true, true), Delegated);
+        // apt + 服务没跑：自动更新需要提权，不能静默当成已委托。
+        assert_eq!(
+            auto_update_mode(false, true, true, false),
+            RequiresElevation
+        );
+        assert_eq!(
+            auto_update_mode(false, true, false, false),
+            RequiresElevation
+        );
     }
 }

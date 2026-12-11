@@ -32,8 +32,10 @@ pub fn run_freshclam() -> Result<UpdateOutcome, String> {
     let detection = system_setup::Detection::detect();
     let config = paths::freshclam_config_path();
     // 只有 apt 管理的 freshclam 才可能与常驻服务抢锁；服务是否在运行必须
-    // 在更新线程里现查，不要缓存（用户可能刚启停过服务）。
-    let service_active = detection.freshclam_service && system_setup::freshclam_service_active();
+    // 在更新线程里现查，不要缓存（用户可能刚启停过服务）。这里只关心
+    // `clamav-freshclam.service` 本身：定时器模式没有常驻进程可停/起。
+    let service_active =
+        detection.freshclam_service && system_setup::freshclam_service_unit_active();
     let plan = detection.freshclam_plan(config.as_deref(), &db_dir, service_active)?;
 
     let mut cmd = plan.command();
