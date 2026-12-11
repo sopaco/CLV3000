@@ -463,6 +463,16 @@ const WEEKDAYS: [(&str, &str); 7] = [
 /// 返回是否有改动。
 fn schedule_editor(ui: &mut egui::Ui, sched: &mut crate::config::ScheduleConfig) -> bool {
     let mut changed = false;
+    // 下拉框（小时/分钟）直接写 `sched`，没有返回值可判断；用前后快照兜底，
+    // 否则选完时间后 `changed` 仍为 false，调用方不会把本地副本写回配置，
+    // 下一帧重绘又显示旧值（看起来像"选了没反应"）。
+    let before = (
+        sched.days_mask,
+        sched.hour,
+        sched.minute,
+        sched.scan_full,
+        sched.daily,
+    );
     egui::Frame::default()
         .fill(colors::BG_APP)
         .stroke(Stroke::new(1.0, colors::BORDER))
@@ -562,6 +572,16 @@ fn schedule_editor(ui: &mut egui::Ui, sched: &mut crate::config::ScheduleConfig)
                 }
             });
         });
+    if (
+        sched.days_mask,
+        sched.hour,
+        sched.minute,
+        sched.scan_full,
+        sched.daily,
+    ) != before
+    {
+        changed = true;
+    }
     // 一天都没选（且不是每天模式）时计划永远不触发（`ScheduleConfig::is_valid`
     // 会拒绝）。开关看着是开着的却什么都不做，必须就地说明，而不是让用户等一个
     // 不会发生的扫描。
@@ -1627,6 +1647,51 @@ mod tests {
         harness.run();
         assert!(!harness.state().daily);
         assert!(harness.query_by_label("Monday").is_some());
+    }
+
+    /// 回归：用下拉框改小时/分钟后，`schedule_editor` 必须报告"有改动"，
+    /// 否则调用方不会写回配置，重绘时又显示旧值（用户看到"选了没反应"）。
+    #[test]
+    fn schedule_time_dropdown_changes_are_reported() {
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(900.0, 600.0))
+            .with_max_steps(10)
+            .build_ui_state(
+                |ui, state: &mut (ScheduleConfig, bool)| {
+                    // latch：`run()` 会推进多帧，点击那一帧返回 true，之后几帧
+                    // 没有变化返回 false；测试要累计观察。
+                    state.1 |= schedule_editor(ui, &mut state.0);
+                },
+                (
+                    ScheduleConfig {
+                        days_mask: 1 << 0,
+                        hour: 9,
+                        minute: 0,
+                        scan_full: false,
+                        daily: false,
+                    },
+                    false,
+                ),
+            );
+        crate::theme::apply(&harness.ctx);
+        harness.run();
+
+        // 打开小时下拉框并选择 01（靠近顶部，弹窗项在可视区内；分钟选项是
+        // 5 的倍数，不会撞 "01"）。
+        harness.get_by_value("09").click();
+        harness.run();
+        harness.get_by_label("01").click();
+        harness.run();
+        assert_eq!(harness.state().0.hour, 1, "小时选择必须写回状态");
+        assert!(harness.state().1, "小时变化必须报告 changed，才能落盘");
+
+        // 分钟下拉框：选 05。
+        harness.get_by_value("00").click();
+        harness.run();
+        harness.get_by_label("05").click();
+        harness.run();
+        assert_eq!(harness.state().0.minute, 5, "分钟选择必须写回状态");
+        assert!(harness.state().1, "分钟变化必须报告 changed");
     }
 
     /// 设置页的「下次运行」文案：今天/明天/本周内星期几/更远日期。
