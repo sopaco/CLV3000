@@ -335,6 +335,39 @@ pub fn gear(painter: &Painter, rect: Rect, stroke: Stroke) {
     }
 }
 
+/// 地球/网络图标：外圆 + 中央经线 + 两条纬线，侧栏 "SecureNet"（DNS 安全
+/// 浏览）入口用。用采样折线画经线，避免依赖字体或 emoji。
+pub fn globe(painter: &Painter, rect: Rect, stroke: Stroke) {
+    let c = rect.center();
+    let r = rect.width().min(rect.height()) * 0.40;
+    painter.circle_stroke(c, r, stroke);
+
+    // 赤道
+    painter.line_segment(
+        [Pos2::new(c.x - r, c.y), Pos2::new(c.x + r, c.y)],
+        stroke,
+    );
+
+    // 中央经线：一个竖着的椭圆（用参数方程采样）。
+    let pts: Vec<Pos2> = (0..=48)
+        .map(|i| {
+            let t = std::f32::consts::TAU * i as f32 / 48.0;
+            Pos2::new(c.x + r * 0.48 * t.sin(), c.y - r * t.cos())
+        })
+        .collect();
+    painter.add(Shape::line(pts, PathStroke::from(stroke)));
+
+    // 两条纬线：圆内的水平弦。
+    for dy in [-0.5_f32, 0.5] {
+        let y = c.y + r * dy;
+        let half = (r * r - (r * dy) * (r * dy)).sqrt();
+        painter.line_segment(
+            [Pos2::new(c.x - half, y), Pos2::new(c.x + half, y)],
+            stroke,
+        );
+    }
+}
+
 /// 标题栏"最小化"按钮图标：一条横线。
 pub fn minimize(painter: &Painter, rect: Rect, stroke: Stroke) {
     painter.line_segment([map(rect, 0.2, 0.5), map(rect, 0.8, 0.5)], stroke);

@@ -340,6 +340,11 @@ pub(super) fn sidebar(ui: &mut egui::Ui, _ctx: &egui::Context, app: &mut App) {
             draw: |p, r, s| icons::computer(p, r, s),
         },
         SidebarItem {
+            page: Page::SecureNet,
+            label: "SecureNet",
+            draw: |p, r, s| icons::globe(p, r, s),
+        },
+        SidebarItem {
             page: Page::VirusDb,
             label: "Virus Database",
             draw: |p, r, s| icons::database(p, r, s),

@@ -5,7 +5,7 @@
 //!
 //! 运行：`cargo test ui_preview -- --ignored`，然后看 `target/ui_preview/*.png`。
 //!
-//! 标记 `#[ignore]`：常规 `cargo test` 不跑（渲染 13 张 PNG 会让毫秒级的
+//! 标记 `#[ignore]`：常规 `cargo test` 不跑（渲染整套页面状态 PNG 会让毫秒级的
 //! 测试套件变慢），需要时显式运行。只写 `target/`（gitignored），无其它副作用；
 //! 状态全部手工构造，不点任何会落盘/起子进程的路径（见 AGENTS.md 禁止事项）。
 
@@ -195,6 +195,51 @@ fn render_ui_preview() {
     settle(&mut harness);
     let img = save(&mut harness, "02b-scan-history");
     analysis::ascii_preview("02b-scan-history", &img);
+
+    // 2c. SecureNet · 关闭（默认状态：使用网络提供的 DNS）
+    with_app(&mut harness, |app| {
+        app.core.page = Page::SecureNet;
+        reset_config(app);
+        app.core.securenet.snapshot = crate::securenet::Snapshot {
+            status: crate::securenet::DnsStatus::Disabled {
+                nameservers: vec!["192.168.1.1".to_string()],
+            },
+            symlink: false,
+        };
+        app.core.securenet.busy = false;
+        app.core.securenet.message = None;
+        app.core.securenet.manual_command = None;
+        app.core.securenet.requested = None;
+    });
+    settle(&mut harness);
+    let img = save(&mut harness, "02c-securenet-off");
+    analysis::ascii_preview("02c-securenet-off", &img);
+
+    // 2d. SecureNet · 已启用「每日恶意网站防护」
+    with_app(&mut harness, |app| {
+        app.core.securenet.snapshot = crate::securenet::Snapshot {
+            status: crate::securenet::DnsStatus::Active {
+                preset: crate::securenet::Preset::Daily,
+                nameservers: vec![crate::securenet::Preset::Daily.nameserver().to_string()],
+            },
+            symlink: false,
+        };
+    });
+    settle(&mut harness);
+    let img = save(&mut harness, "02d-securenet-active");
+    analysis::ascii_preview("02d-securenet-active", &img);
+
+    // 2e. 退出前的实时防护提醒：Modal 自带遮罩、按内容自适应高度。
+    // 旧实现用固定 440×230 的 Window，内容溢出窗框（按钮被画到外面）。
+    with_app(&mut harness, |app| {
+        app.core.page = Page::Dashboard;
+        reset_config(app);
+        app.close_prompt_open = true;
+    });
+    settle(&mut harness);
+    let img = save(&mut harness, "02e-close-prompt");
+    analysis::ascii_preview("02e-close-prompt", &img);
+    with_app(&mut harness, |app| app.close_prompt_open = false);
 
     // 3. 闪电扫描 · 空闲（简报卡预置上次记录，让卡片有内容可看）
     with_app(&mut harness, |app| {

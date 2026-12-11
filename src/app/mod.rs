@@ -21,6 +21,7 @@ pub(crate) const ABOUT_WINDOW_SIZE: [f32; 2] = [480.0, 512.0];
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Page {
     Dashboard,
+    SecureNet,
     QuickScan,
     VirusDb,
     FullScan,

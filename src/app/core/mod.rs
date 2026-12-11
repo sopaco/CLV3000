@@ -1,14 +1,16 @@
-//! 跨帧保留的业务状态：页面路由、配置、扫描页、病毒库页、设置页。
+//! 跨帧保留的业务状态：页面路由、配置、扫描页、病毒库页、SecureNet 页、设置页。
 //!
 //! 扫描/更新/实时防护的实际执行在 `clv3000-agent`；这里只保存 UI 状态，并把
 //! 代理事件流分发到对应页面。
 
 mod scan_state;
+mod securenet;
 mod settings_state;
 mod virus_db;
 
 pub(crate) use crate::freshclam::UpdateOutcome;
 pub(crate) use scan_state::{ScanPageState, ScanPhase};
+pub(crate) use securenet::{status_headline, SecureNetMessage, SecureNetState};
 pub(crate) use settings_state::{
     PathListTarget, PendingPick, QuarantineConfirm, SettingsState, SettingsTab,
 };
@@ -21,6 +23,7 @@ use crate::realtime_view::RealtimeView;
 use crate::scan::{ScanEvent, ScanKind, ScanTrigger};
 use eframe::egui;
 use std::sync::mpsc::Receiver;
+use std::time::Duration;
 
 pub(crate) struct AppCore {
     pub(crate) page: Page,
@@ -28,6 +31,7 @@ pub(crate) struct AppCore {
     pub(crate) quick: ScanPageState,
     pub(crate) full: ScanPageState,
     pub(crate) virus_db: VirusDbState,
+    pub(crate) securenet: SecureNetState,
     pub(crate) settings: SettingsState,
     /// 实时监控的只读视图：worker 在代理进程里，这里只镜像代理推送的快照。
     pub(crate) realtime: RealtimeView,
@@ -49,6 +53,7 @@ impl AppCore {
             quick: ScanPageState::new(ScanKind::Quick),
             full: ScanPageState::new(ScanKind::Full),
             virus_db: VirusDbState::new(),
+            securenet: SecureNetState::new(),
             settings: SettingsState::new(),
             realtime: RealtimeView::new(),
             agent_events: Some(crate::agent_client::subscribe()),
@@ -62,6 +67,14 @@ impl AppCore {
 
     pub(crate) fn poll_background(&mut self, ctx: &egui::Context) -> Vec<String> {
         let mut toasts = self.drain_agent_events();
+        // SecureNet 的提权命令在后台线程里跑（可能正在等 polkit 密码），
+        // 这里只收结果。忙碌时保持重绘，让页面上的进度文案及时更新。
+        if let Some(toast) = self.securenet.poll() {
+            toasts.push(toast);
+        }
+        if self.securenet.busy {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
         // 初始化自检：每次运行只做一次——探测当前配置依赖的 ClamAV 组件，
         // 缺失且用户没关过引导时自动打开安装弹窗。安装软件包属于系统管理，
         // 仍由 GUI 发起；装好后代理会在下一轮环境预检里接上。
@@ -259,6 +272,7 @@ mod tests {
             quick: ScanPageState::new(ScanKind::Quick),
             full: ScanPageState::new(ScanKind::Full),
             virus_db: VirusDbState::new(),
+            securenet: SecureNetState::default(),
             settings: SettingsState::new(),
             realtime: RealtimeView::default(),
             agent_events: None,

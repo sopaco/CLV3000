@@ -2,10 +2,10 @@
 
 use super::Page;
 use super::core::AppCore;
+use crate::icons;
 use crate::sysmon::{self, ResourceSample, SysMonHandle};
 use crate::theme::{self, colors};
 use crate::widgets::{self, Toast};
-use crate::icons;
 use eframe::egui;
 use std::time::{Duration, Instant};
 
@@ -78,9 +78,7 @@ impl App {
         self.core.config.realtime.authorized = true;
         self.core.config.setup.realtime_prompt_dismissed = true;
         self.core.config.save();
-        self.core
-            .realtime
-            .request_start(&self.core.config.realtime);
+        self.core.realtime.request_start(&self.core.config.realtime);
         self.toast("Starting real-time protection…");
     }
 
@@ -96,10 +94,7 @@ impl App {
         }
         match self.core.realtime.status() {
             Status::Running { .. } | Status::Starting | Status::NotInstalled => false,
-            Status::Off
-            | Status::Degraded(_)
-            | Status::Failed(_)
-            | Status::Unavailable(_) => true,
+            Status::Off | Status::Degraded(_) | Status::Failed(_) | Status::Unavailable(_) => true,
         }
     }
 
@@ -152,21 +147,22 @@ impl App {
         }
         let mut close = false;
         let mut enable_and_close = false;
-        let mut cancel = false;
-        egui::Window::new("Protection is off")
-            .title_bar(false)
-            .collapsible(false)
-            .resizable(false)
-            .fixed_size(egui::vec2(440.0, 230.0))
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+
+        // 用 Modal 而不是固定尺寸的 Window：旧实现把窗口钉死 440×230，
+        // 内容比窗口高，按钮会被画到窗框外面（看起来像"背景透明、布局错乱"）。
+        // Modal 按内容自适应高度，并自带遮罩、挡住背景交互。
+        let modal = egui::Modal::new(egui::Id::new("close_prompt"))
+            .backdrop_color(egui::Color32::from_black_alpha(120))
             .frame(
                 egui::Frame::default()
                     .fill(colors::BG_CARD)
                     .stroke(egui::Stroke::new(1.0, colors::AMBER))
-                    .corner_radius(crate::theme::radius::LG),
+                    .corner_radius(crate::theme::radius::LG)
+                    .inner_margin(egui::Margin::same(24)),
             )
             .show(ctx, |ui| {
-                ui.add_space(6.0);
+                // 定宽保证说明在 400px 处换行；高度由内容自然撑开。
+                ui.set_width(400.0);
                 widgets::bold_label(
                     ui,
                     "Real-time protection is not active",
@@ -194,10 +190,15 @@ impl App {
                     }
                     ui.add_space(10.0);
                     if widgets::ghost_button(ui, "Keep CLV3000 open", false) {
-                        cancel = true;
+                        self.close_prompt_open = false;
                     }
                 });
             });
+
+        // 点遮罩或按 Esc 视同"继续使用"；程序内直接 Close 不算取消。
+        if modal.should_close() {
+            self.close_prompt_open = false;
+        }
 
         if enable_and_close {
             self.enable_realtime();
@@ -208,8 +209,6 @@ impl App {
             self.close_prompt_open = false;
             self.allow_close = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        } else if cancel || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.close_prompt_open = false;
         }
     }
 
@@ -219,6 +218,11 @@ impl App {
 
     pub(super) fn navigate(&mut self, page: Page) {
         self.core.page = page;
+        // SecureNet 不保存开关：每次进入页面都以系统实际 DNS 为准，
+        // 避免网络管理器把配置改回去后界面还显示"已开启"。
+        if page == Page::SecureNet {
+            self.core.securenet.refresh();
+        }
     }
 
     pub(super) fn ensure_ui_resources(&mut self, ctx: &egui::Context) {
@@ -407,6 +411,7 @@ impl App {
                 let page = self.core.page;
                 match page {
                     Page::Dashboard => super::pages::dashboard_page(ui, &ctx, self),
+                    Page::SecureNet => super::pages::securenet_page(ui, self),
                     Page::QuickScan => super::pages::quick_scan_page(ui, self),
                     Page::VirusDb => super::pages::virus_db_page(ui, self),
                     Page::FullScan => super::pages::full_scan_page(ui, self),
@@ -432,7 +437,92 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::focus_gain;
+    use super::*;
+
+    fn prompt_harness() -> egui_kittest::Harness<'static, Option<App>> {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::Vec2::new(900.0, 600.0))
+            .with_max_steps(10)
+            .build_ui_state(
+                |ui, app: &mut Option<App>| {
+                    let app = app.get_or_insert_with(|| {
+                        let mut app = App::new(ui.ctx(), None);
+                        app.close_prompt_open = true;
+                        app
+                    });
+                    app.close_prompt(ui.ctx());
+                },
+                None,
+            );
+        crate::theme::apply(&harness.ctx);
+        harness.run();
+        harness
+    }
+
+    /// 退出提醒的三个动作必须完整可见且互不重叠。旧实现把窗口钉死
+    /// 440×230，内容比窗口高，按钮被画到窗框外（看起来背景透明、布局错乱）。
+    #[test]
+    fn close_prompt_actions_are_fully_visible() {
+        use egui_kittest::kittest::Queryable;
+
+        let harness = prompt_harness();
+        let screen = harness.ctx.input(|i| i.viewport_rect());
+        let primary = harness.get_by_label("Enable protection and close").rect();
+        let close_anyway = harness.get_by_label("Close anyway").rect();
+        let keep = harness.get_by_label("Keep CLV3000 open").rect();
+        for (name, rect) in [
+            ("Enable protection and close", primary),
+            ("Close anyway", close_anyway),
+            ("Keep CLV3000 open", keep),
+        ] {
+            assert!(
+                rect.top() >= screen.top() && rect.bottom() <= screen.bottom(),
+                "{name} 超出窗口可见区域：{rect:?}"
+            );
+        }
+        assert!(
+            primary.bottom() <= close_anyway.top(),
+            "主按钮与次按钮行重叠：primary.bottom={:.1} ghost.top={:.1}",
+            primary.bottom(),
+            close_anyway.top()
+        );
+        assert!(
+            (close_anyway.center().y - keep.center().y).abs() < 1.0,
+            "两个次按钮不在同一行"
+        );
+    }
+
+    #[test]
+    fn close_prompt_can_be_cancelled() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut harness = prompt_harness();
+        harness.get_by_label("Keep CLV3000 open").click();
+        harness.run();
+        assert!(
+            !harness
+                .state()
+                .as_ref()
+                .expect("App 已创建")
+                .close_prompt_open,
+            "点击 Keep CLV3000 open 后应关闭提醒"
+        );
+    }
+
+    #[test]
+    fn escape_dismisses_close_prompt() {
+        let mut harness = prompt_harness();
+        harness.key_press(egui::Key::Escape);
+        harness.run();
+        assert!(
+            !harness
+                .state()
+                .as_ref()
+                .expect("App 已创建")
+                .close_prompt_open,
+            "按 Esc 应关闭提醒"
+        );
+    }
 
     /// 挂载表检查必须由"焦点从无到有"触发；持续聚焦时每帧都读就等于把
     /// 定时轮询换个说法又加回来了。
