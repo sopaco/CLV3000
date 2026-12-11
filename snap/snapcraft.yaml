@@ -1,0 +1,85 @@
+name: clv3000
+base: core26
+build-base: devel
+version: '0.7.8'
+summary: Native antivirus scanner for Linux, powered by ClamAV
+description: |
+  CLV3000 is a security suite for Linux desktops: real-time protection,
+  lightning and full disk scans, and SecureNet DNS filtering, all behind
+  a native GUI. Detections can be quarantined, restored, deleted or
+  ignored. No telemetry, no account, no bundled engine.
+
+  the GUI is unprivileged and talks to a headless agent over a Unix socket.
+
+  CONFINEMENT: this snap uses classic confinement because CLV3000 manages
+  system-wide ClamAV services (clamonacc via systemd/pkexec, fanotify
+  on-access scanning), writes /etc/clv3000 and /var/log/clv3000, and can
+  switch the system DNS resolver. A strictly confined snap cannot perform
+  these privileged operations.
+
+  ClamAV itself is NOT bundled: install the engine from apt with
+  `sudo apt install clamav clamav-freshclam`, or use the app's built-in
+  one-click installer.
+
+grade: devel
+confinement: classic
+platforms:
+  arm64:
+    build-on: [arm64]
+    build-for: [arm64]
+  amd64:
+    build-on: [amd64]
+    build-for: [amd64]
+
+apps:
+  clv3000:
+    command: bin/clv3000
+    desktop: usr/share/applications/clv3000.desktop
+    common-id: clv3000.desktop
+
+parts:
+  clv3000:
+    plugin: rust
+    source: .
+    build-attributes:
+      - enable-patchelf
+    build-packages:
+      - gcc
+      - pkg-config
+      - libxkbcommon-dev
+      - libwayland-dev
+      - libx11-dev
+      - libxcursor-dev
+      - libxrandr-dev
+      - libxi-dev
+    stage-packages:
+      - libgl1
+      - libegl1
+      - libfontconfig1
+      - libx11-6
+      - libxcursor1
+      - libxrandr2
+      - libxi6
+      - libxkbcommon0
+      - libxkbcommon-x11-0
+      - libwayland-client0
+      - libwayland-cursor0
+      - libwayland-egl1
+    override-build: |
+      craftctl default
+      # 两个可执行文件必须同目录：GUI 会按 exe_dir() 找 agent。
+      install -Dm755 "$CRAFT_PART_BUILD/target/release/clv3000" \
+        "$CRAFT_PART_INSTALL/bin/clv3000"
+      install -Dm755 "$CRAFT_PART_BUILD/target/release/clv3000-agent" \
+        "$CRAFT_PART_INSTALL/bin/clv3000-agent"
+      # build.rs 产物的路径含 rustc 哈希；按固定文件名收进 snap，
+      # 安装服务时脚本会把它写到 /usr/lib/clv3000。
+      shim="$(find "$CRAFT_PART_BUILD/target/release/build" \
+        -name libclv3000_ftsfix.so -type f | head -n1)"
+      if [ -n "$shim" ] && [ -s "$shim" ]; then
+        install -Dm755 "$shim" "$CRAFT_PART_INSTALL/lib/clv3000/libclv3000_ftsfix.so"
+      fi
+
+  desktop-files:
+    plugin: dump
+    source: snap/local

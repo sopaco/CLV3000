@@ -3,3 +3,10 @@
 clamav/
 .DS_Store
 .codegraph
+
+# snapcraft 构建产物
+/.craft/
+/parts/
+/prime/
+/stage/
+*.snap

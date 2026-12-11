@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=CLV3000
+GenericName=Antivirus Scanner
+Comment=Lightweight on-demand antivirus scanner
+Exec=clv3000
+Icon=${SNAP}/meta/gui/clv3000.png
+Terminal=false
+Categories=System;Security;
+Keywords=antivirus;virus;scan;security;clamav;
+StartupNotify=false
+StartupWMClass=clv3000
