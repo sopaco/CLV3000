@@ -42,6 +42,9 @@ pub fn page_header(
         );
         ui.add_space(12.0);
         ui.vertical(|ui| {
+            // 标题与副标题贴紧一档：默认 item_spacing.y=10 让页头虚高 ~7px，
+            // 各页首屏内容随之下移（2026-12 Dashboard 首屏被切即与此有关）。
+            ui.spacing_mut().item_spacing.y = 3.0;
             bold_label(ui, title, 20.0, colors::TEXT_PRIMARY);
             ui.label(
                 egui::RichText::new(subtitle)
@@ -253,7 +256,9 @@ pub fn toggle_chip(ui: &mut Ui, label: &str, accessible: &str, selected: bool) -
 /// （实测：卡里只剩底色，文字全没）。自己算行高 + 自己定位，就不会再有
 /// "上 39px / 下 15px"这种不对称留白。
 ///
-/// 内边距 20（2026-10 用户反馈：16 太贴边，"QUICK SCAN" 那行几乎贴着左边框）。
+/// 内边距 2026-12 收紧：旧版四周 20px 让信息卡高 104+，窗口略矮时常被底部
+/// 资源条切掉。横向仍留 16px（"QUICK SCAN" 不贴边），纵向收到 10px，
+/// 卡高约 78px；信息密度不变，只是把无用的上下留白还回去。
 #[allow(clippy::too_many_arguments)]
 pub fn stat_card(
     ui: &mut Ui,
@@ -265,14 +270,15 @@ pub fn stat_card(
     value_color: Color32,
     detail_color: Color32,
 ) -> bool {
-    const PAD: f32 = 20.0;
+    const PAD_X: f32 = 16.0;
+    const PAD_Y: f32 = 10.0;
     const ICON: f32 = 16.0;
     const ICON_GAP: f32 = 8.0;
-    const ROW_GAP: f32 = 10.0; // 标签行 → 主值
-    const VALUE_GAP: f32 = 6.0; // 主值 → 说明行
+    const ROW_GAP: f32 = 6.0; // 标签行 → 主值
+    const VALUE_GAP: f32 = 2.0; // 主值 → 说明行
 
     // 文字预算 = 卡宽 − 左右内边距。
-    let text_w = (width - PAD * 2.0).max(40.0);
+    let text_w = (width - PAD_X * 2.0).max(40.0);
     let value_text = truncate_middle_to_px(ui, value, 16.0, text_w);
     let detail_text = truncate_middle_to_px(ui, detail, 12.5, text_w);
 
@@ -281,15 +287,15 @@ pub fn stat_card(
     let value_h = measure_text_height(ui, &value_text, 16.0);
     let detail_h = measure_text_height(ui, &detail_text, 12.5);
     let row_h = ICON.max(label_h);
-    let card_h = PAD + row_h + ROW_GAP + value_h + VALUE_GAP + detail_h + PAD;
+    let card_h = PAD_Y + row_h + ROW_GAP + value_h + VALUE_GAP + detail_h + PAD_Y;
 
     // 卡皮先占位后回填，保证它排在文字**下面**（直接 add 形状会盖住文字）。
     let bg_idx = ui.painter().add(egui::Shape::Noop);
     let (card_rect, response) = ui.allocate_exact_size(Vec2::new(width, card_h), Sense::click());
     let painter = ui.painter();
 
-    let x = card_rect.left() + PAD;
-    let mut y = card_rect.top() + PAD;
+    let x = card_rect.left() + PAD_X;
+    let mut y = card_rect.top() + PAD_Y;
 
     // 标签行：图标 + 标签文字（同一行，垂直居中对齐）
     let icon_rect =

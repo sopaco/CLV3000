@@ -1018,28 +1018,71 @@ mod analysis {
                 c[0], c[1], c[2]
             );
         }
-        // 4. 背景纯净度：页头与英雄卡之间的净空带（y≈120..132）应完全等于
-        //    背景色——2026-10 用户反馈点阵底纹"太难看"已整体移除，这里反向
-        //    守住：净空带上不得出现任何非背景像素（回归即说明底纹又回来了）。
-        let mut max_l = 0.0f32;
-        let mut min_l = f32::MAX;
-        for y in 120u32..132 {
-            for x in 220u32..880 {
-                let l = luminance(px(img, x, y));
-                max_l = max_l.max(l);
-                min_l = min_l.min(l);
-            }
-        }
-        println!(
-            "  背景净空带亮度区间 [{min_l:.1}, {max_l:.1}]（背景 ≈16；极差应 ≈0，非 0 说明底纹回来了）"
-        );
-        // 5. 卡片列居中：BG_CARD 色块（英雄卡+三张信息卡）的联合包围盒中点
-        //    vs 内容区中心（内容区 x 208..892，中心 = 550）。
-        //    注：egui 0.36 的 Panel 自带 8px margin，中央面板内容不在 x 200..900。
+        // BG_CARD 色块掩码（英雄卡/信息卡/资源条仪表 track 都是这个色）。
         let card_mask = |c: [f32; 3]| {
             let d = (c[0] - 24.0).abs() + (c[1] - 29.0).abs() + (c[2] - 38.0).abs();
             d < 24.0
         };
+        // 某一行上的 BG_CARD 连续区段。信息卡行会给出 3 段；英雄卡/提示条只有 1 段。
+        let card_runs = |y: u32| -> Vec<(u32, u32)> {
+            let mut runs = Vec::new();
+            let mut start: Option<u32> = None;
+            for x in 205u32..img.width() {
+                if card_mask(px(img, x, y)) {
+                    if start.is_none() {
+                        start = Some(x);
+                    }
+                } else if let Some(s) = start.take() {
+                    runs.push((s, x - 1));
+                }
+            }
+            if let Some(s) = start {
+                runs.push((s, img.width() - 1));
+            }
+            runs
+        };
+        // 信息卡行不再写死 y 坐标（布局收紧后旧坐标会落在卡片下方/资源条里）：
+        // 取三张卡内边距里的空白列（x=240/456/672）都为 BG_CARD、且卡间隙
+        // （x=441/657）为背景色的连续行带——英雄卡横跨整行，间隙不是背景色，
+        // 因此不会被误判。
+        let mut stat_band: Option<(u32, u32)> = None;
+        for y in 44u32..img.height().saturating_sub(50) {
+            let inside_cards = [240u32, 456, 672].iter().all(|&x| card_mask(px(img, x, y)))
+                && !card_mask(px(img, 441, y))
+                && !card_mask(px(img, 657, y));
+            if inside_cards {
+                stat_band = Some(match stat_band {
+                    Some((lo, _)) => (lo, y),
+                    None => (y, y),
+                });
+            } else if stat_band.is_some_and(|(_, hi)| y > hi + 4) {
+                break;
+            }
+        }
+
+        // 4. 背景纯净度：信息卡下方到资源条之间的净空带应完全等于背景色——
+        //    2026-10 用户反馈点阵底纹"太难看"已整体移除，这里反向守住：净空带
+        //    上不得出现任何非背景像素（回归即说明底纹又回来了）。位置跟着卡片
+        //    行动态取，布局再调整也不用改探针。
+        if let Some((_, band_bottom)) = stat_band {
+            let y0 = band_bottom + 8;
+            let y1 = (y0 + 12).min(img.height().saturating_sub(50));
+            let mut max_l = 0.0f32;
+            let mut min_l = f32::MAX;
+            for y in y0..y1 {
+                for x in 220u32..880 {
+                    let l = luminance(px(img, x, y));
+                    max_l = max_l.max(l);
+                    min_l = min_l.min(l);
+                }
+            }
+            println!(
+                "  背景净空带 y∈[{y0},{y1}) 亮度区间 [{min_l:.1}, {max_l:.1}]（背景 ≈16；极差应 ≈0，非 0 说明底纹回来了）"
+            );
+        }
+        // 5. 卡片列居中：BG_CARD 色块（英雄卡+三张信息卡）的联合包围盒中点
+        //    vs 内容区中心（内容区 x 208..892，中心 = 550）。
+        //    注：egui 0.36 的 Panel 自带 8px margin，中央面板内容不在 x 200..900。
         let (mut min_x, mut max_x, mut min_y, mut max_y) = (u32::MAX, 0u32, u32::MAX, 0u32);
         for y in 44u32..550 {
             for x in 205u32..img.width() {
@@ -1059,7 +1102,7 @@ mod analysis {
             );
         }
         // 6. 英雄卡状态环（绿色，限卡内左半 x<450，排除右侧绿色标题文字）：
-        //    环心应在卡内左列（环盒 248..448，环心 ≈348）。
+        //    环心应在卡内左列（2026-12 收紧后环盒 136，环心 ≈卡左+20+68）。
         let (mut r_min_x, mut r_max_x, mut r_min_y, mut r_max_y) = (u32::MAX, 0u32, u32::MAX, 0u32);
         for y in 44u32..550 {
             for x in 205u32..450 {
@@ -1076,42 +1119,30 @@ mod analysis {
             let cx = (r_min_x + r_max_x) as f32 / 2.0;
             let cy = (r_min_y + r_max_y) as f32 / 2.0;
             println!(
-                "  英雄卡状态环 x∈[{r_min_x},{r_max_x}] y∈[{r_min_y},{r_max_y}] 中心 ({cx:.0},{cy:.0})（环盒中心 ≈356，英雄卡 ≈y150..387）"
+                "  英雄卡状态环 x∈[{r_min_x},{r_max_x}] y∈[{r_min_y},{r_max_y}] 中心 ({cx:.0},{cy:.0})（应在英雄卡左列内居中）"
             );
         }
-        // 7. 信息卡行：卡内底部留白带水平扫描 BG_CARD 区段，应为 3 段。
-        //    实测卡行 y417..520（104 高），PAD 20 → 底部留白带 ≈503..521，取 y=510。
-        let mut runs = Vec::new();
-        let mut run_start: Option<u32> = None;
-        for x in 205u32..img.width() {
-            if card_mask(px(img, x, 510)) {
-                if run_start.is_none() {
-                    run_start = Some(x);
-                }
-            } else if let Some(s) = run_start.take() {
-                runs.push((s, x - 1));
-            }
+        // 7. 信息卡行：取动态扫描带顶部留白行，水平扫描 BG_CARD 区段，应为 3 段。
+        if let Some((lo, hi)) = stat_band {
+            let sample_y = (lo + 4).min(hi);
+            let runs = card_runs(sample_y);
+            let widths: Vec<String> = runs.iter().map(|(a, b)| format!("{a}..{b}")).collect();
+            println!(
+                "  信息卡行 y={sample_y}（带 y∈[{lo},{hi}]）共 {} 段：{}（应为 3 段，等宽）",
+                runs.len(),
+                widths.join(" ")
+            );
         }
-        if let Some(s) = run_start.take() {
-            runs.push((s, img.width() - 1));
-        }
-        let widths: Vec<String> = runs.iter().map(|(a, b)| format!("{a}..{b}")).collect();
-        println!(
-            "  信息卡行 y=510 共 {} 段：{}（应为 3 段，每段 ≈200px）",
-            runs.len(),
-            widths.join(" ")
-        );
-        // 8. 三卡几何：每张卡的 BG_CARD 填充 y 范围。扫描窗限制在中央面板内
-        //    （y ≤ 542）——底部资源条面板里仪表 track 也是 BG_CARD 色，不限制
-        //    会混进来误报；扫描窗限制在 y 440..530（避开英雄卡底 ≈387 与卡行底
-        //    之下的点阵）。三张卡应顶对齐且等高（116px）。
+        // 8. 三卡几何：每张卡在动态扫描带内的 BG_CARD 填充 y 范围。三张卡应顶
+        //    对齐且等高（2026-12 收紧后约 82px；高度随字体量出，不写死断言）。
         for (name, x0, x1) in [
             ("卡1", 230u32, 437u32),
             ("卡2", 456, 663),
             ("卡3", 682, 899),
         ] {
             let (mut lo, mut hi) = (u32::MAX, 0u32);
-            for y in 410u32..535 {
+            let scan = stat_band.map(|(lo, hi)| (lo.saturating_sub(4), hi + 4));
+            for y in scan.map(|(a, b)| a..b).unwrap_or(0..0) {
                 for x in x0..x1 {
                     if card_mask(px(img, x, y)) {
                         lo = lo.min(y);
@@ -1119,7 +1150,7 @@ mod analysis {
                     }
                 }
             }
-            println!("  信息{name} BG_CARD y∈[{lo},{hi}]（三卡应同顶同底 ≈417..520，高 104）");
+            println!("  信息{name} BG_CARD y∈[{lo},{hi}]（三卡应同顶同底）");
         }
         // 9. 内容列右缘回归：英雄卡与三张信息卡的右缘必须落在同一条线上
         //    （x≈867 = 内容列右缘）。曾经三张信息卡排到 887——宽度预算漏了

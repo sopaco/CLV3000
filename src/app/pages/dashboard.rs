@@ -25,7 +25,11 @@ pub(in crate::app) fn dashboard_page(ui: &mut egui::Ui, ctx: &egui::Context, app
     // 窗口很窄时（MIN_INNER_SIZE 440）页头+英雄卡+三张卡的总高会超出内容区，
     // 包一层滚动兜底；正常尺寸下不出现滚动条。
     egui::ScrollArea::vertical().show(ui, |ui| {
-        ui.add_space(20.0);
+        // 2026-12 收紧竖向节奏：默认 900×600 窗口的内容区只有 ~506px（44 标题栏
+        // + 50 资源条），旧版 20/18/14 的页间距叠上 244px 高的英雄卡后，信息卡
+        // 一打开就被资源条切掉、必须先滚动。这里把页首与区块间距压到 10/8，
+        // 配合英雄卡瘦身，让整页在默认尺寸下一屏可见。
+        ui.add_space(10.0);
         widgets::page_header(
             ui,
             |p, r, s| icons::shield(p, r, s, None),
@@ -33,24 +37,24 @@ pub(in crate::app) fn dashboard_page(ui: &mut egui::Ui, ctx: &egui::Context, app
             "Current protection status",
             |_| {},
         );
-        ui.add_space(18.0);
+        ui.add_space(10.0);
         // 首次使用引导：实时防护还没授权时先讲清楚它是什么、给一次授权动作。
         // 展示期间不再重复画下面的实时状态条（同一件事说两遍）。
         let onboarding = inset_row(ui, |ui| onboarding_card(ui, app));
         if onboarding {
-            ui.add_space(14.0);
+            ui.add_space(8.0);
         }
         // 英雄卡/信息卡行统一：左右各留 PAGE_INSET 的整行容器（Frame 默认只包
         // 内容那么大，不撞满宽度的话卡片会收缩成内容宽，也吃不到页边距）。
         inset_row(ui, |ui| hero_card(ui, app));
-        ui.add_space(14.0);
+        ui.add_space(8.0);
         // 依赖自检条：缺组件时排在英雄卡下方，比设置页深处的开关更容易发现。
         if inset_row(ui, |ui| setup_strip(ui, app)) {
-            ui.add_space(14.0);
+            ui.add_space(8.0);
         }
         if !onboarding {
             inset_row(ui, |ui| realtime_strip(ui, app));
-            ui.add_space(14.0);
+            ui.add_space(8.0);
         }
         inset_row(ui, |ui| stat_cards(ui, app, &today));
     });
@@ -91,7 +95,7 @@ fn setup_strip(ui: &mut egui::Ui, app: &mut App) -> bool {
         .fill(colors::BG_CARD)
         .stroke(Stroke::new(1.0, colors::AMBER))
         .corner_radius(crate::theme::radius::MD)
-        .inner_margin(egui::Margin::symmetric(16, 10))
+        .inner_margin(egui::Margin::symmetric(16, 4))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -163,15 +167,15 @@ fn realtime_strip(ui: &mut egui::Ui, app: &mut App) {
 
     // 默认配置 `enabled = true` 但没授权过：首页直接给 "Enable now"，不要让
     // 用户自己钻进设置页找授权按钮。
-    let needs_authorization = enabled && !app.core.config.realtime.authorized
-        && !matches!(status, Status::NotInstalled);
+    let needs_authorization =
+        enabled && !app.core.config.realtime.authorized && !matches!(status, Status::NotInstalled);
     let mut goto_settings = false;
     let mut enable_now = false;
     egui::Frame::default()
         .fill(colors::BG_CARD)
         .stroke(Stroke::new(1.0, colors::BORDER))
         .corner_radius(crate::theme::radius::MD)
-        .inner_margin(egui::Margin::symmetric(16, 10))
+        .inner_margin(egui::Margin::symmetric(16, 4))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             // 从右往左排：动作固定在右缘，左侧状态文字吃剩余宽度并截断，
@@ -225,7 +229,7 @@ fn onboarding_card(ui: &mut egui::Ui, app: &mut App) -> bool {
         .fill(colors::BG_CARD)
         .stroke(Stroke::new(1.0, colors::ACCENT_BLUE))
         .corner_radius(crate::theme::radius::MD)
-        .inner_margin(egui::Margin::symmetric(18, 14))
+        .inner_margin(egui::Margin::symmetric(16, 8))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -383,7 +387,7 @@ fn hero_card(ui: &mut egui::Ui, app: &mut App) {
         .fill(colors::BG_CARD)
         .stroke(Stroke::new(1.0, colors::BORDER))
         .corner_radius(crate::theme::radius::LG)
-        .inner_margin(egui::Margin::symmetric(24, 22))
+        .inner_margin(egui::Margin::symmetric(20, 12))
         .show(ui, |ui| {
             // Frame 只包内容那么大——主动撞满可用宽度，英雄卡才能铺满整行。
             ui.set_min_width(ui.available_width());
@@ -395,7 +399,9 @@ fn hero_card(ui: &mut egui::Ui, app: &mut App) {
             // 严丝合缝对齐，不会像之前那样把卡片撑出内容列。
             let spec = hero_actions_spec(running, first_run);
             let actions_w = hero_actions_width(ui, &spec);
-            const RING_BOX: f32 = 200.0; // 120px 环 + 两侧各 40px 光晕留白
+            // 128 = 80px 环 + 两侧各 24px 光晕留白。旧版 200（120px 环）让英雄
+            // 卡高达 244px，窗口略矮时下面的信息卡必然被资源条切掉。
+            const RING_BOX: f32 = 128.0;
             const GAP: f32 = 10.0;
             // 横向布局会在两个子控件之间自动插入 item_spacing.x（主题里 10），
             // 宽度预算里必须算进去，否则整行会宽出 2×10 而把卡片撑破。
@@ -456,9 +462,7 @@ fn hero_text(ui: &mut egui::Ui, flavor: &HeroFlavor, title: &str, sub: &str) {
     let title_resp = widgets::bold_label(ui, title, 20.0, color);
     // 自绘标题默认不进 accesskit 树；首页结论是这一屏最重要的信息，补个
     // Label 语义让屏幕阅读器/UI 测试都能读到。
-    title_resp.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Label, true, title)
-    });
+    title_resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, title));
     ui.add_space(6.0);
     ui.label(egui::RichText::new(sub).color(colors::TEXT_SECONDARY));
 }
@@ -612,11 +616,11 @@ fn hero_actions_height(ui: &egui::Ui, spec: &HeroActions) -> f32 {
     }
 }
 
-/// 英雄卡左侧的状态环：120px 圆 + 光晕 + 中心图形。安全=盾牌打勾、有威胁=
+/// 英雄卡左侧的状态环：80px 圆 + 光晕 + 中心图形。安全=盾牌打勾、有威胁=
 /// 警告三角、扫描中=对应扫描类型的图标（闪电/主机），跟标题文字同色。
 fn hero_ring(ui: &mut egui::Ui, flavor: &HeroFlavor, color: Color32) {
-    const DIAMETER: f32 = 120.0;
-    const GLOW_MARGIN: f32 = 40.0;
+    const DIAMETER: f32 = 80.0;
+    const GLOW_MARGIN: f32 = 24.0;
     let (response, painter) = ui.allocate_painter(
         Vec2::splat(DIAMETER + GLOW_MARGIN * 2.0),
         egui::Sense::hover(),
@@ -685,10 +689,7 @@ fn stat_cards(ui: &mut egui::Ui, app: &mut App, today: &Timestamp) {
         let (value, detail, detail_color) = match record {
             Some(r) if r.cancelled => (
                 "Cancelled".to_string(),
-                format!(
-                    "{} · partial results",
-                    r.time.display_relative_to(today)
-                ),
+                format!("{} · partial results", r.time.display_relative_to(today)),
                 colors::TEXT_MUTED,
             ),
             Some(r) => {
@@ -709,7 +710,10 @@ fn stat_cards(ui: &mut egui::Ui, app: &mut App, today: &Timestamp) {
                         format!("{} handled", r.threats_found)
                     }
                 } else {
-                    format!("{} files · clean", crate::config::format_count(r.scanned_count))
+                    format!(
+                        "{} files · clean",
+                        crate::config::format_count(r.scanned_count)
+                    )
                 };
                 let detail = if from_custom {
                     format!("Custom · {base}")
@@ -888,6 +892,47 @@ mod tests {
     use super::*;
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
+
+    /// 默认窗口（900×600）打开 Dashboard 时整页必须一屏可见，不能要求滚动。
+    ///
+    /// 2026-12 用户反馈：启动后信息卡被底部资源条切掉，必须滚一下才看得到。
+    /// 页面可用高 = 600 − 44（标题栏）− 50（资源条）= 506；这里直接把
+    /// dashboard_page 放进同高的 harness（内容区坐标从 0 起算），断言最后一行
+    /// 信息卡的底边没有越过 506。用最拥挤的配置（依赖提示条 + 实时防护条
+    /// 同时出现）做判据，留出正常配置的余量。
+    #[test]
+    fn dashboard_fits_default_window_without_scrolling() {
+        const CONTENT_HEIGHT: f32 = 506.0;
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(690.0, CONTENT_HEIGHT))
+            .with_max_steps(10)
+            .build_ui_state(
+                |ui, app| {
+                    let app = app.get_or_insert_with(|| {
+                        let mut app = App::new(ui.ctx(), None);
+                        app.core.config = crate::config::AppConfig::default();
+                        app.core.virus_db.force_setup_probe(
+                            crate::system_setup::Detection::fixture(true, true, false),
+                        );
+                        app.core.virus_db.db_version = Some("ClamAV 1.4.4/28088".to_string());
+                        app
+                    });
+                    let ctx = ui.ctx().clone();
+                    dashboard_page(ui, &ctx, app);
+                },
+                None,
+            );
+        harness.run();
+
+        let bottom = harness
+            .get_by_label("Open VIRUS DATABASE")
+            .rect()
+            .bottom();
+        assert!(
+            bottom <= CONTENT_HEIGHT,
+            "Dashboard 最后一行信息卡底边 y={bottom:.1} 超出默认窗口内容区 {CONTENT_HEIGHT:.0}px，首屏会需要滚动"
+        );
+    }
 
     /// 信息卡整卡可点、且无障碍名不与侧栏同名项撞车（"Open …" 句式）。
     #[test]
@@ -1103,8 +1148,7 @@ mod tests {
                             app.core.virus_db.force_setup_probe(
                                 crate::system_setup::Detection::fixture(true, true, true),
                             );
-                            app.core.virus_db.db_version =
-                                Some("ClamAV 1.4.4/28088".to_string());
+                            app.core.virus_db.db_version = Some("ClamAV 1.4.4/28088".to_string());
                             app
                         });
                         let ctx = ui.ctx().clone();

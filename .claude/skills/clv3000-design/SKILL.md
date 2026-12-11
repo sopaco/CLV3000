@@ -67,7 +67,7 @@ version: 0.1.0
 - 侧边栏导航：`Panel::left` 的 frame 给 `inner_margin(symmetric(8, 0))`（导航行不贴窗口边缘）；宽形态每行 = 内容宽、高 40，用 `allocate_exact_size` + 自绘（背景圆角 MD、图标 20、文字 14、active 行 ACCENT_BLUE_BG + 左缘 2.5px 指示条）。**指示条要收进 12px 圆角的直边里**（x = left+0.5…left+3，y = top+11…bottom−11），画满整行高度会从圆角外侧支出来、看着像贴歪的蓝标签。纯图标窄栏必须带 `on_hover_text` tooltip + `widget_info`；文字用 `painter.text` 直画，不要 `ui.label`（accesskit 双节点，kittest 多匹配 panic）。行宽在循环外算一次传进 `labeled_nav_item`，不要每行现算 `available_width()`（坑 10 的横向版）。
 - 复选框：用 `widgets::toggle_checkbox`（自绘 18px 圆角方框：未选=BORDER_STRONG 描边 / 选中=ACCENT_ACTION 实底+白色对勾 / 禁用=BORDER 灰态），不要用 egui 内置 `ui.checkbox`——本主题下它的方框与卡片同色，是隐形的（坑 17）。
 - 小圆角标签（可选中）：`widgets::toggle_chip(ui, 可见文字, 无障碍名, 选中)`——用于"周内天"多选、"扫描类型"单选。可见文字用单字母时**无障碍名必须用全称**（两个 T、两个 S 会撞名 → kittest 多匹配 panic）。
-- **信息卡**（Dashboard 三张）：`widgets::stat_card` 整张**自绘**（不套 egui 布局流）——内边距固定 20px、上下左右对称（2026-10 用户反馈：16 太贴边）。自绘的原因见坑 19/20：嵌套布局算不准行高与留白。
+- **信息卡**（Dashboard 三张）：`widgets::stat_card` 整张**自绘**（不套 egui 布局流）——内边距横向 16px、纵向 10px（2026-12 首屏收紧：旧版四周 20px 让卡高 104+，窗口略矮时整行被底部资源条切掉；16 横向保证 "QUICK SCAN" 不贴边）。自绘的原因见坑 19/20：嵌套布局算不准行高与留白。
 - Toast 浮层：锚在窗口右下角但要让开底部资源条（`widgets::RESOURCE_BAR_HEIGHT`），否则整个压在 CPU/Memory 仪表上。
 - 圆点背景网格：间距 28px，半径 1px，颜色 `DOT_GRID`（premultiplied `(16,16,16,16)`，≈6% 不透明度的白）——含蓄的纹理感而不是视觉主体，但 8/255 时几乎不可见（实测亮度差仅 ~8），16 是校准后的下限。（premultiplied 语义见坑 3。）
 
@@ -103,8 +103,8 @@ version: 0.1.0
 
 - **页头**：`widgets::page_header(icon, title, subtitle, right_side)`——38px 图标砖（ACCENT_BLUE_BG 底 + ACCENT_BLUE 描边图形）+ 20px 粗体标题 + 副标题；主操作按钮挂 `right_side`（比如扫描页的 Cancel、取消按钮用 ghost 形态）。五页共用，别自造页头。
 - **主操作按钮**：`widgets::primary_button` —— ACCENT_ACTION 实底 + 白字（实测 5.40:1 AA），hover 换 ACCENT_ACTION_HOVER（4.69:1）。文字**必须 galley 直画**，不能用 `ui.label`——否则 accesskit 双节点，kittest `get_by_label` 多匹配 panic。页面上只放一个实底主按钮（视觉优先级），次要操作用 `ghost_button`/`action_button`。
-- **仪表盘英雄卡**：`BG_CARD` + LG 圆角 + 1px BORDER。**三栏结构**：左 120px 状态环（Secure 绿/At Risk 红/Running 蓝）+ 中间标题/副标题 + 右侧动作列（Quick Scan 实底 + Full Scan 描边，竖排）。三栏都显式定宽，整行宽度恰好等于卡内宽——右缘跟下面三张信息卡严丝合缝对齐（2026-10 改版前是"环 + 文字 + 按钮"靠左一坨，右半张卡空着 200 多像素）。**纵向对齐要自己算**（坑 19）：环占固定高 200，文字块与动作列各自量出内容高度后补 `(200 − 内容高)/2` 的顶部留白，三者共享同一条中线。文字列宽度 = 卡内宽 − 环(200) − 间距 − 动作列 − 间距。副标题太长会折行，别让它太长。窄窗退化为竖排（环在上、文字与按钮在下）。首次使用（没有任何扫描记录）时：标题 `Start with a full scan`、副标题 `Build your protection baseline`、主行动是 Full Scan（先建立保护基线）——**不要**声称 "Secure"（还没验证过）。
-- **信息卡行**：`widgets::stat_card`（整卡可点跳页，hover 只提描边不换底色，accessible 名 "Open {label}" 避免与侧栏撞名）。定高 104，三张等宽并排：行用 `ui.horizontal_top` + 逐卡 `allocate_ui_with_layout((card_w, 104), top_down(Min))`（坑 10/11 的正确示范）。**宽度预算要算上隐含的 `item_spacing.x`（坑 16）**。窄窗（< 560）纵向堆叠。**卡内四周内边距**：闭包内 `horizontal + add_space(PAD) + vertical(set_width(卡宽-2PAD))` 的 inset_row 式缩进——旧版只有顶部 PAD，图标/数值贴左边框 0px（2026-10 用户反馈“缺内边距”，修复后左缘 ≈20px）。
+- **仪表盘英雄卡**：`BG_CARD` + LG 圆角 + 1px BORDER。**三栏结构**：左 80px 状态环（Secure 绿/At Risk 红/Running 蓝）+ 中间标题/副标题 + 右侧动作列（Quick Scan 实底 + Full Scan 描边，竖排）。三栏都显式定宽，整行宽度恰好等于卡内宽——右缘跟下面三张信息卡严丝合缝对齐（2026-10 改版前是"环 + 文字 + 按钮"靠左一坨，右半张卡空着 200 多像素）。**纵向对齐要自己算**（坑 19）：环占固定高 128（80 环 + 两侧各 24 光晕），卡内上下留白 12，整卡高 152；文字块与动作列各自量出内容高度后补 `(128 − 内容高)/2` 的顶部留白，三者共享同一条中线。文字列宽度 = 卡内宽 − 环盒(128) − 间距 − 动作列 − 间距。副标题太长会折行，别让它太长。窄窗退化为竖排（环在上、文字与按钮在下）。首次使用（没有任何扫描记录）时：标题 `Start with a full scan`、副标题 `Build your protection baseline`、主行动是 Full Scan（先建立保护基线）——**不要**声称 "Secure"（还没验证过）。
+- **信息卡行**：`widgets::stat_card`（整卡可点跳页，hover 只提描边不换底色，accessible 名 "Open {label}" 避免与侧栏撞名）。卡高由内容量出（2026-12 收紧后约 78），三张等宽并排：行用 `ui.horizontal_top` + 逐卡 `allocate_exact_size`（坑 10/11 的正确示范）。**宽度预算要算上隐含的 `item_spacing.x`（坑 16）**。窄窗（< 560）纵向堆叠。**卡内四周内边距**：自绘时 `PAD_X=16 / PAD_Y=10`，图标/数值左缘 ≈16px（2026-10 版是 20px，2026-12 首屏收紧回 16/10）。
 - **扫描页**（Quick/Full 共用 `scan_page`）：页头 + 居中主体。**空闲态版式（2026-10 重排）**：64px 描边图标（不是大圆环——120px 的环 + 一行字 + 一个按钮占满整屏，像 landing page 不像功能页）→ **覆盖清单卡**（`widgets::coverage_card`：三行"图标 + 说明"，14px 正文色，是页面的视觉重心）→ 一行"上次扫描结果 / 首次扫描耗时预期" → 主操作按钮。标题与副标题在页头，空闲态不再重复一遍。扫描中仍是进度环 + 数据胶囊 + 威胁入口。窄内容区由页面 ScrollArea 兜底。
 - **覆盖清单**：`widgets::coverage_card(ui, rows)`，行内容 = 20px 品牌蓝描边图标 + 14px `TEXT_PRIMARY` 文字（原来这套信息被压成 12.5px 灰色小字，是全页信息量最大的部分却最不显眼）。文案必须与引擎实际行为一致（见"文案规则"）。
 - **限宽居中卡**（病毒库页/扫描页覆盖清单）：`horizontal_top` 里手动 `add_space(left)` + `allocate_ui_with_layout((card_w, ⋯), ...)` + 卡内 Frame 闭包开头 `set_min_width(available)`；路径/版本行用 `truncate_middle_to_px` 像素截断（坑 14）。病毒库页英雄卡内不重复页面名——主标题让给 `Version 28,167`（千分位）+ 状态行 `Updated Oct 28, 2026 · Built-in database ready`；页面底部加**自动更新开关**（`widgets::toggle_setting_row`）+ 上次检查时间（`config::auto_update_definitions` / `config::last_update_check`，启动后自动检查一次，见 `VirusDbState::maybe_auto_update`）。
@@ -187,7 +187,7 @@ egui 0.36 的 `Placer::set_min_height` 实现是 `next_widget_space_ignore_wrap_
 - `allocate_ui_with_layout(desired, layout, |ui| { ui.set_min_size(desired); /* 内容 */ })`——`set_min_*` 放闭包**开头**，cursor 还在顶部时申请，min_rect 就是 `[top, top+desired]`，后续内容只在里面流，不会叠加。
 - 反过来，`set_max_width` 不受 cursor 影响（它只改 max_rect），可以随时调。
 - **要"整行等宽 + 命中区精确"的行（侧栏导航项这种）根本别用 `allocate_ui_with_layout`**：自己算精确矩形 + `ui.allocate_exact_size(size, Sense::click())`，背景/图标/文字全部自绘（`painter.text` 直画，文字不要再用 `ui.label`，否则 accesskit 多一个同名文本节点）。行宽在循环外算一次传进去，不要每行现算 `available_width()`。
-- 验证手段：`ui_preview` 的探针 8（三卡几何 y∈[401,509] 同顶同底 104 高）就是这次的回归探针。
+- 验证手段：`ui_preview` 的探针 8（三卡几何：动态扫描带内同顶同底）就是这次的回归探针。
 
 ### 坑 11：`ui.horizontal` 的 cross-align 是 Center——嵌套 allocate 的 cell 会在"行高"里垂直居中，卡片一高就阶梯错位
 
