@@ -511,6 +511,19 @@ pub struct RealtimeOptions {
     /// 进来时才需要它们兜底。
     #[serde(default = "default_realtime_excludes")]
     pub exclude_paths: Vec<String>,
+    /// 按**目录名/文件名**排除的条目，不限定绝对路径：`target` 会跳过任意
+    /// 项目里的 `target/`，`node_modules` 会跳过任意层级的 `node_modules/`。
+    ///
+    /// 这些目录几乎全是构建工具生成、可随时重建的内容；实时扫描它们只会把
+    /// `cargo build`、`npm install`、`flutter run` 拖慢几个数量级。默认清单按
+    /// 语言/生态给出（Rust、.NET、Node/Web、Python、Java/Kotlin/Android、
+    /// iOS、Flutter），用户可在配置里追加（如 `*.egg-info`）。
+    ///
+    /// 注意：这是**目录名级**规则，无法区分"项目里的 node_modules"和"用户
+    /// 自己命名成 node_modules 的资料目录"。需要更精确的范围时请用
+    /// `exclude_paths` 指定绝对路径。
+    #[serde(default = "default_realtime_exclude_names")]
+    pub exclude_names: Vec<String>,
 }
 
 impl Default for RealtimeOptions {
@@ -520,6 +533,7 @@ impl Default for RealtimeOptions {
             authorized: false,
             watch_paths: default_realtime_watch(),
             exclude_paths: default_realtime_excludes(),
+            exclude_names: default_realtime_exclude_names(),
         }
     }
 }
@@ -592,6 +606,254 @@ pub fn default_realtime_excludes() -> Vec<String> {
     .into_iter()
     .map(str::to_string)
     .collect()
+}
+
+/// 默认按名字排除的目录：各语言/生态的构建产物与包缓存。
+///
+/// 只放**名字本身已经足够独特**的项；`build`、`bin`、`obj`、`dist` 这类
+/// 普通用户也会用的名字不在这里，而是由 [`GENERATED_DIR_RULES`] 结合项目
+/// 标记文件（`build.gradle`、`.csproj`、`package.json`…）判断，避免把
+/// `~/Downloads/build` 里真正需要扫描的内容误排除。
+pub fn default_realtime_exclude_names() -> Vec<String> {
+    vec![
+        // 版本控制内部数据：对象库体积大、内容不可执行，且损坏时由 VCS 重建。
+        ".git",
+        ".svn",
+        ".hg",
+        ".bzr",
+        // Rust
+        "target",
+        ".cargo",
+        ".rustup",
+        // Node / 前端
+        "node_modules",
+        "bower_components",
+        ".npm",
+        ".yarn",
+        ".pnpm-store",
+        ".bun",
+        ".next",
+        ".nuxt",
+        ".svelte-kit",
+        ".turbo",
+        ".parcel-cache",
+        ".angular",
+        ".expo",
+        // Python
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".tox",
+        ".nox",
+        ".venv",
+        "venv",
+        "virtualenv",
+        // Java / Kotlin / Android
+        ".gradle",
+        ".idea",
+        ".kotlin",
+        ".android",
+        ".cxx",
+        ".externalNativeBuild",
+        // iOS / Swift
+        "Pods",
+        "DerivedData",
+        ".build",
+        "xcuserdata",
+        // Flutter / Dart
+        ".dart_tool",
+        ".pub-cache",
+        ".flutter-plugins",
+        ".flutter-plugins-dependencies",
+        // .NET
+        ".vs",
+        ".nuget",
+        ".m2",
+        "TestResults",
+        // Terraform / 基础设施
+        ".terraform",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
+/// 「名字很普通、但在项目里通常是生成目录」的规则。
+///
+/// `markers` 是项目根标记文件：只有当匹配目录的祖先里存在这些文件之一时，
+/// 才认为它是构建产物。比如 `~/Downloads/build` 不会被排除，而
+/// `~/code/app/build`（旁边有 `build.gradle`）会被整棵跳过。
+/// 空 `markers` 表示无条件排除。
+struct GeneratedDirRule {
+    pattern: &'static str,
+    markers: &'static [&'static str],
+}
+
+const GENERATED_DIR_RULES: &[GeneratedDirRule] = &[
+    GeneratedDirRule {
+        pattern: "build",
+        markers: &[
+            "build.gradle",
+            "build.gradle.kts",
+            "settings.gradle",
+            "settings.gradle.kts",
+            "pom.xml",
+            "pubspec.yaml",
+            "Package.swift",
+            "Podfile",
+            "CMakeLists.txt",
+            "meson.build",
+        ],
+    },
+    GeneratedDirRule {
+        pattern: "bin",
+        markers: &["*.csproj", "*.fsproj", "*.vbproj", "*.sln"],
+    },
+    GeneratedDirRule {
+        pattern: "obj",
+        markers: &["*.csproj", "*.fsproj", "*.vbproj", "*.sln"],
+    },
+    GeneratedDirRule {
+        pattern: "dist",
+        markers: &[
+            "package.json",
+            "pyproject.toml",
+            "setup.py",
+            "Cargo.toml",
+            "pom.xml",
+            "*.csproj",
+        ],
+    },
+    GeneratedDirRule {
+        pattern: "out",
+        markers: &[
+            "build.gradle",
+            "build.gradle.kts",
+            "pom.xml",
+            "package.json",
+        ],
+    },
+    GeneratedDirRule {
+        pattern: "coverage",
+        markers: &[
+            "package.json",
+            "pyproject.toml",
+            ".nycrc",
+            ".coveragerc",
+            "jest.config.js",
+        ],
+    },
+    GeneratedDirRule {
+        pattern: "vendor",
+        markers: &["go.mod", "composer.json", "Gemfile"],
+    },
+    GeneratedDirRule {
+        pattern: "packages",
+        markers: &[".sln", "package.json", "lerna.json", "pnpm-workspace.yaml"],
+    },
+    GeneratedDirRule {
+        pattern: "artifacts",
+        markers: &["*.sln", "*.csproj", "Cargo.toml"],
+    },
+];
+
+/// 是否为「构建/包管理器生成、可随时重建」的目录名。
+///
+/// 这是实时监控与扫描共用的判定：`path` 的任意一层目录命中规则即返回
+/// `true`。`extra_names` 是用户在配置里追加的名字（无条件排除），支持
+/// `*` / `?` 通配。
+pub fn is_generated_excluded_path(path: &std::path::Path, extra_names: &[String]) -> bool {
+    for ancestor in path.ancestors() {
+        let Some(name) = ancestor.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if extra_names
+            .iter()
+            .any(|pattern| name_matches(pattern, name))
+        {
+            return true;
+        }
+        let Some(rule) = GENERATED_DIR_RULES.iter().find(|r| r.pattern == name) else {
+            continue;
+        };
+        if rule.markers.is_empty() || has_project_marker(ancestor, rule.markers) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 从 `dir` 向上最多看 6 层，找规则里的标记文件。项目根通常就在匹配目录的
+/// 上一两层；限制层数避免在 `/` 下做大范围 stat。
+fn has_project_marker(dir: &std::path::Path, markers: &[&str]) -> bool {
+    let mut current = Some(dir);
+    for _ in 0..6 {
+        let Some(candidate) = current else {
+            break;
+        };
+        for marker in markers {
+            if marker_glob_match(candidate, marker) {
+                return true;
+            }
+        }
+        current = candidate.parent();
+    }
+    false
+}
+
+/// 标记文件既可以是普通文件名，也可以带 `*`（如 `*.csproj`）。
+fn marker_glob_match(dir: &std::path::Path, marker: &str) -> bool {
+    if !marker.contains('*') && !marker.contains('?') {
+        return dir.join(marker).exists();
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| glob_match(marker, name))
+    })
+}
+
+/// 目录名匹配：无通配符的常见项直接做字符串比较，避免每个事件都为几十个
+/// 默认名字分配 `Vec<char>`（实时事件路径上这点分配开销会被放大）。
+fn name_matches(pattern: &str, name: &str) -> bool {
+    if !pattern.contains(['*', '?']) {
+        return pattern == name;
+    }
+    glob_match(pattern, name)
+}
+
+/// 极简通配匹配：只支持 `*`（任意长度）和 `?`（任意单字符），不跨 `/`。
+/// 目录名里不会有 `/`，所以不需要路径分隔符语义。
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star, mut star_ti) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(star_pos) = star {
+            pi = star_pos + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 impl RealtimeOptions {
@@ -804,6 +1066,7 @@ impl AppConfig {
         let mut roots = self.realtime.resolved_excludes();
         roots.extend(self.exclude_paths());
         roots.iter().any(|root| candidate.starts_with(root))
+            || is_generated_excluded_path(candidate, &self.realtime.exclude_names)
     }
 
     pub fn add_ignored(&mut self, path: String, virus_name: String) {
@@ -955,16 +1218,19 @@ impl AppConfig {
 
     /// 忽略条目超过 30 天后自动失效：忽略是"这次误报别再打扰我"，
     /// 不是永久放行。文件换了内容或病毒库大版本升级后必须重新报出来。
-    pub fn prune_expired_ignores(&mut self) {
+    ///
+    /// 返回是否真的删掉了条目——**落盘由调用方决定**。早先这里直接
+    /// `self.save()`，于是任何持有 `AppConfig::default()` 的测试调用它都会把
+    /// 测试用的默认配置写进用户真实的 `config.toml`（`cargo test` 会把
+    /// `realtime.authorized` 清成 false，直接把正在运行的服务停掉）。
+    pub fn prune_expired_ignores(&mut self) -> bool {
         let before = self.ignored.len();
         self.ignored.retain(|e| {
             e.ignored_at
                 .map(|t| now_secs() - t.stamp() < IGNORE_TTL_SECS)
                 .unwrap_or(false)
         });
-        if self.ignored.len() != before {
-            self.save();
-        }
+        self.ignored.len() != before
     }
 }
 
@@ -1138,9 +1404,11 @@ mod tests {
                 ignored_at: Some(Timestamp::now()),
             },
         ];
-        config.prune_expired_ignores();
+        // 落盘由调用方负责：本方法在测试里绝不能碰真实的 config.toml。
+        assert!(config.prune_expired_ignores());
         assert_eq!(config.ignored.len(), 1);
         assert_eq!(config.ignored[0].path, "/fresh");
+        assert!(!config.prune_expired_ignores(), "没有变化时返回 false");
     }
 
     #[test]
@@ -1176,6 +1444,14 @@ last_quick_scan = { time = { year = 2026, month = 1, day = 1, hour = 0, minute =
         assert!(
             parsed.realtime.exclude_paths.iter().any(|p| p == "/proc"),
             "默认排除清单必须包含伪文件系统"
+        );
+        assert!(
+            parsed
+                .realtime
+                .exclude_names
+                .iter()
+                .any(|p| p == "node_modules"),
+            "缺少 realtime 段的旧配置应落到新的目录名排除清单"
         );
         assert!(
             !parsed.setup.auto_install_dismissed,
@@ -1234,6 +1510,24 @@ last_quick_scan = { time = { year = 2026, month = 1, day = 1, hour = 0, minute =
             !rt.watch_paths.iter().any(|p| p == "~"),
             "不应再默认监听整个家目录"
         );
+        // 各语言/生态的构建产物默认按目录名跳过（可随配置覆盖）。
+        for must in [
+            "target",
+            "node_modules",
+            ".git",
+            ".cargo",
+            ".rustup",
+            "__pycache__",
+            ".venv",
+            ".gradle",
+            "Pods",
+            ".dart_tool",
+        ] {
+            assert!(
+                rt.exclude_names.iter().any(|p| p == must),
+                "默认目录名排除清单缺少 {must}"
+            );
+        }
         for must in [
             "/proc",
             "/sys",
@@ -1339,6 +1633,79 @@ last_quick_scan = { time = { year = 2026, month = 1, day = 1, hour = 0, minute =
             excludes.iter().any(|p| p.ends_with("Downloads/private")),
             "排除路径必须解析成绝对路径交给 clamonacc"
         );
+    }
+
+    /// 目录名排除规则必须对**任意层级**生效，而不只是硬编码的绝对路径。
+    /// 这是 Rust/Node/Python 等项目的构建产物不再拖慢实时扫描的基础。
+    #[test]
+    fn generated_dir_names_match_anywhere() {
+        let names = default_realtime_exclude_names();
+        for path in [
+            "/home/u/proj/target/debug/app",
+            "/home/u/proj/node_modules/react/index.js",
+            "/home/u/proj/.git/objects/ab/cdef",
+            "/home/u/.cargo/registry/cache/x.crate",
+            "/home/u/.rustup/toolchains/stable/lib/libx.so",
+            "/home/u/app/__pycache__/x.cpython-312.pyc",
+            "/home/u/app/.venv/lib/python3.12/site-packages/x.py",
+            "/home/u/app/.gradle/caches/x.bin",
+            "/home/u/ios/Pods/AFNetworking/x.m",
+            "/home/u/flutter/.dart_tool/package_config.json",
+        ] {
+            assert!(
+                is_generated_excluded_path(std::path::Path::new(path), &names),
+                "{path} 应被目录名规则排除"
+            );
+        }
+        for path in [
+            "/home/u/Downloads/invoice.pdf",
+            "/home/u/Documents/project/src/main.rs",
+            "/home/u/Downloads/build", // 没有项目标记：不能误排除
+            "/home/u/Downloads/bin",
+        ] {
+            assert!(
+                !is_generated_excluded_path(std::path::Path::new(path), &names),
+                "{path} 不应被排除"
+            );
+        }
+    }
+
+    /// `build` / `bin` / `obj` 这类普通名字只有旁边存在项目标记时才排除。
+    #[test]
+    fn ambiguous_dir_needs_project_marker() {
+        let root = std::env::temp_dir().join(format!(
+            "clv3000-exclude-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let project = root.join("app");
+        let build = project.join("build");
+        let loose = root.join("loose").join("build");
+        std::fs::create_dir_all(&build).unwrap();
+        std::fs::create_dir_all(&loose).unwrap();
+        std::fs::write(project.join("build.gradle"), "").unwrap();
+        let names = default_realtime_exclude_names();
+
+        assert!(
+            is_generated_excluded_path(&build.join("lib/app.jar"), &names),
+            "build.gradle 旁边的 build/ 应被排除"
+        );
+        assert!(
+            !is_generated_excluded_path(&loose.join("notes.txt"), &names),
+            "没有项目标记的 build/ 不能误排除"
+        );
+
+        // 用户追加的通配规则同样生效。
+        let mut extra = names.clone();
+        extra.push("*.egg-info".to_string());
+        assert!(is_generated_excluded_path(
+            std::path::Path::new("/home/u/proj/foo.egg-info/PKG-INFO"),
+            &extra
+        ));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// 排除目录里的实时检出必须被完全忽略（不告警、不隔离、不进最近列表）。

@@ -96,6 +96,8 @@ pub fn run(
     deep_mode: bool,
     extra_roots: Vec<PathBuf>,
     exclude_paths: Vec<PathBuf>,
+    // 按目录名排除的项目生成目录（`target`、`node_modules`…）。
+    exclude_names: Vec<String>,
     use_daemon: bool,
     profile: crate::config::DatabaseProfile,
 ) {
@@ -104,8 +106,14 @@ pub fn run(
     // 1. 遍历磁盘，收集所有待扫文件路径（期间发 WalkProgress 驱动 UI）。walk 边发现
     //    边流式落盘，只拿回 (临时文件路径, 条数)。
     let (source, total_files) = {
-        let (path, count) =
-            real_linux::walk(&tx, &cancel, include_removable, extra_roots, exclude_paths);
+        let (path, count) = real_linux::walk(
+            &tx,
+            &cancel,
+            include_removable,
+            extra_roots,
+            exclude_paths,
+            exclude_names,
+        );
         (PathSource::File { path, count }, count)
     };
 
@@ -182,12 +190,14 @@ pub fn run_paths(
 /// 用户显式选中的目标（文件管理器「打开方式」/ `--scan-path` / 应用内自定义）：
 /// 不做类型过滤，收目录下所有常规文件——用户点名扫这个目录，脚本 / 文档 /
 /// 压缩包载荷都要看。阻塞执行，调用者需要自己 spawn 一个线程来跑它。
+#[allow(clippy::too_many_arguments)]
 pub fn run_custom_target(
     tx: Sender<ScanEvent>,
     cancel: CancelFlag,
     target: std::path::PathBuf,
     deep_mode: bool,
     exclude_paths: Vec<PathBuf>,
+    exclude_names: Vec<String>,
     use_daemon: bool,
     profile: crate::config::DatabaseProfile,
 ) {
@@ -210,7 +220,8 @@ pub fn run_custom_target(
     let (source, total_files) = if target.is_file() {
         (PathSource::InMemory(vec![target]), 1)
     } else {
-        let (path, count) = real_linux::walk_single(&tx, &cancel, &target, exclude_paths);
+        let (path, count) =
+            real_linux::walk_single(&tx, &cancel, &target, exclude_paths, exclude_names);
         (PathSource::File { path, count }, count)
     };
 
@@ -259,6 +270,7 @@ mod real_linux {
 
     /// 遍历单个根目录，把匹配的待扫文件边发现边写进 `writer`。返回
     /// `false` 表示中途被取消。
+    #[allow(clippy::too_many_arguments)]
     fn walk_root(
         root: &Path,
         writer: &mut WalkListWriter,
@@ -266,6 +278,7 @@ mod real_linux {
         cancel: &CancelFlag,
         last_reported: &mut usize,
         exclude_paths: &[PathBuf],
+        exclude_names: &[String],
         collect_all: bool,
     ) -> bool {
         use std::os::unix::fs::MetadataExt;
@@ -297,7 +310,9 @@ mod real_linux {
                 // `/snap`、`/media`、`/dev`…，`/dev` 是别的文件系统、没被
                 // 压栈，`filter_entry` 对它的 `skip_current_dir()` 弹掉了根
                 // 目录，遍历立刻结束，一个文件都没收到。
-                if entry.depth() > 0 && should_prune_dir(&entry, root_dev, exclude_paths) {
+                if entry.depth() > 0
+                    && should_prune_dir(&entry, root_dev, exclude_paths, exclude_names)
+                {
                     walker.skip_current_dir();
                 }
                 continue;
@@ -331,10 +346,12 @@ mod real_linux {
         entry: &walkdir::DirEntry,
         root_dev: Option<u64>,
         exclude_paths: &[PathBuf],
+        exclude_names: &[String],
     ) -> bool {
         if entry.file_name() != std::ffi::OsStr::new(".git")
             && !is_excluded(entry.path())
             && !exclude_paths.iter().any(|p| entry.path().starts_with(p))
+            && !crate::config::is_generated_excluded_path(entry.path(), exclude_names)
         {
             return false;
         }
@@ -349,6 +366,7 @@ mod real_linux {
         include_removable: bool,
         extra_roots: Vec<PathBuf>,
         exclude_paths: Vec<PathBuf>,
+        exclude_names: Vec<String>,
     ) -> (PathBuf, usize) {
         let mut roots = local_drive_roots(include_removable);
         // 用户自定义的额外根目录（如 `/mnt/data`）：去重后追加。只有真实存在的目录
@@ -369,6 +387,7 @@ mod real_linux {
                 cancel,
                 &mut last_reported,
                 &exclude_paths,
+                &exclude_names,
                 false,
             ) {
                 break;
@@ -386,6 +405,7 @@ mod real_linux {
         cancel: &CancelFlag,
         target: &Path,
         exclude_paths: Vec<PathBuf>,
+        exclude_names: Vec<String>,
     ) -> (PathBuf, usize) {
         let mut writer = WalkListWriter::create();
         let mut last_reported = 0usize;
@@ -399,6 +419,7 @@ mod real_linux {
             cancel,
             &mut last_reported,
             &exclude_paths,
+            &exclude_names,
             true,
         );
         report_walk_progress(tx, writer.count, &mut last_reported);
@@ -511,13 +532,57 @@ mod real_linux {
                 .expect("应遍历到 .git 目录");
 
             assert!(
-                should_prune_dir(git_entry, Some(root_dev), &[]),
+                should_prune_dir(git_entry, Some(root_dev), &[], &[]),
                 "同设备的 .git 目录应整棵剪枝"
             );
             assert!(
-                !should_prune_dir(git_entry, Some(root_dev.wrapping_add(1)), &[]),
+                !should_prune_dir(git_entry, Some(root_dev.wrapping_add(1)), &[], &[]),
                 "跨设备目录不会被 walkdir 压栈，绝不能对它调用 skip_current_dir"
             );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// 项目里的构建产物目录（`target/`、`node_modules/`…）必须整棵跳过，
+        /// 否则每次全盘扫描都会把可执行的编译中间产物重新收集一遍。
+        #[test]
+        fn prunes_generated_project_dirs() {
+            use std::os::unix::fs::MetadataExt;
+
+            let dir = std::env::temp_dir()
+                .join(format!("clv3000_generated_prune_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("repo").join("target").join("debug")).unwrap();
+            std::fs::create_dir_all(dir.join("repo").join("node_modules").join("pkg")).unwrap();
+
+            let root_dev = std::fs::metadata(&dir).unwrap().dev();
+            let entries: Vec<_> = WalkDir::new(&dir)
+                .into_iter()
+                .filter_map(|e| e.ok())
+                .collect();
+            let names = crate::config::default_realtime_exclude_names();
+            for name in ["target", "node_modules"] {
+                let entry = entries
+                    .iter()
+                    .find(|e| e.file_name() == std::ffi::OsStr::new(name))
+                    .expect("应遍历到生成目录");
+                assert!(
+                    should_prune_dir(entry, Some(root_dev), &[], &names),
+                    "{name}/ 应被目录名规则剪枝"
+                );
+            }
+
+            // 用户自己命名的普通目录不能被误剪。
+            std::fs::create_dir_all(dir.join("repo").join("notes")).unwrap();
+            let entries: Vec<_> = WalkDir::new(&dir)
+                .into_iter()
+                .filter_map(|e| e.ok())
+                .collect();
+            let notes = entries
+                .iter()
+                .find(|e| e.file_name() == std::ffi::OsStr::new("notes"))
+                .expect("应遍历到 notes 目录");
+            assert!(!should_prune_dir(notes, Some(root_dev), &[], &names));
 
             let _ = std::fs::remove_dir_all(&dir);
         }

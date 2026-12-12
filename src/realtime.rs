@@ -73,11 +73,23 @@ impl Detection {
     }
 }
 
+/// 实时引擎主动跳过的文件（目前只有"超过单文件上限"）。
+///
+/// 与检出分开记录：跳过**不是**"干净"，必须在 UI 里明确告诉用户"这个文件
+/// 没有被扫描"，否则又回到"假干净"的老问题。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SkipRecord {
+    pub path: String,
+    pub reason: String,
+}
+
 /// worker → UI 的事件。
 #[derive(Debug)]
 enum Event {
     Status(Status),
     Detection(Detection),
+    /// 命中文件大小上限等原因被引擎跳过、没有真正扫描。
+    Skipped(SkipRecord),
     /// worker 已经读到日志的哪个字节偏移。UI 退出时用这个游标把"已读但还没
     /// 轮询到"之后的行交给后台代理，避免从头重读整份日志（历史行会被重复
     /// 隔离/通知，尤其是用户从隔离区恢复过的文件）。
@@ -128,6 +140,8 @@ pub struct RealtimeManager {
     upgrade_check: Option<(Instant, bool)>,
     /// 最近检出的威胁（新的在前，限长，供设置页展示）。
     recent: Vec<Detection>,
+    /// 最近被引擎跳过（超上限）的文件，供设置页提示"这些文件没有被扫描"。
+    recent_skips: Vec<SkipRecord>,
     /// 累计检出次数（不随列表淘汰）。
     total_detections: usize,
     /// worker 已经读到日志的字节偏移（见 [`Event::Cursor`]）。
@@ -166,6 +180,7 @@ impl RealtimeManager {
             last_mount_check: None,
             upgrade_check: None,
             recent: Vec::new(),
+            recent_skips: Vec::new(),
             total_detections: 0,
             log_cursor: 0,
         }
@@ -186,6 +201,7 @@ impl RealtimeManager {
             last_mount_check: None,
             upgrade_check: None,
             recent: Vec::new(),
+            recent_skips: Vec::new(),
             total_detections: 0,
             log_cursor: 0,
         }
@@ -214,6 +230,11 @@ impl RealtimeManager {
 
     pub fn recent(&self) -> &[Detection] {
         &self.recent
+    }
+
+    /// 最近被引擎跳过、没有真正扫描的文件。
+    pub fn recent_skips(&self) -> &[SkipRecord] {
+        &self.recent_skips
     }
 
     /// 撤回一条刚轮询到的、被用户忽略/排除的检出。
@@ -398,6 +419,17 @@ impl RealtimeManager {
                     self.recent.truncate(MAX_RECENT);
                     fresh.push(d);
                 }
+                Ok(Event::Skipped(skip)) => {
+                    // 同一路径可能被多次访问/多次上报，按 path+reason 去重。
+                    let duplicate = self
+                        .recent_skips
+                        .iter()
+                        .any(|s| s.path == skip.path && s.reason == skip.reason);
+                    if !duplicate {
+                        self.recent_skips.insert(0, skip);
+                        self.recent_skips.truncate(MAX_RECENT);
+                    }
+                }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => break,
             }
@@ -493,20 +525,26 @@ fn read_path_list(path: &Path) -> Option<Vec<PathBuf>> {
     )
 }
 
-/// 实际下发给 clamonacc 的清单。
+/// 实际下发给引擎的清单。
 ///
 /// 应用重启后内存里的 `started_with` 已经丢了，但服务可能还在用上一次的配置
-/// 运行。systemd 模式下从 `/etc/clv3000/*.txt` 读回真实清单，`needs_restart`
-/// 才不会在用户改过目录后误报"已经生效"。
+/// 运行。systemd 模式下从 `/etc/clv3000/rtwatch.toml` 读回真实清单，
+/// `needs_restart` 才不会在用户改过目录后误报"已经生效"。（旧安装仍可能只有
+/// clamonacc 的 `watch.txt`/`exclude.txt`，依次回退。）
 fn applied_lists(cfg: &RealtimeOptions) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    if crate::realtime_service::supported()
-        && crate::realtime_service::query().is_active()
-        && let (Some(watch), Some(excludes)) = (
+    if crate::realtime_service::supported() && crate::realtime_service::query().is_active() {
+        if let Some(watcher) = std::fs::read_to_string(crate::rtwatch::Paths::config())
+            .ok()
+            .and_then(|text| crate::rtwatch::parse_config(&text).ok())
+        {
+            return (watcher.watch, watcher.exclude_paths);
+        }
+        if let (Some(watch), Some(excludes)) = (
             read_path_list(&paths::realtime_system_watch_list()),
             read_path_list(&paths::realtime_system_exclude_list()),
-        )
-    {
-        return (watch, excludes);
+        ) {
+            return (watch, excludes);
+        }
     }
     configured_lists(cfg)
 }
@@ -553,7 +591,16 @@ fn current_mounts(watch: &[PathBuf], excludes: &[PathBuf]) -> MountSnapshot {
 
 /// 不启动任何东西，只判断"能不能用"。
 pub fn preflight_status() -> Status {
-    if !paths::clamonacc_available() || !paths::clamd_available() {
+    // systemd 路径用的是我们自己的 watcher：只需要 clamd（INSTREAM 执行拦截）
+    // 与 clamdscan（批量扫描）。clamonacc 只在非 systemd 回退路径里还需要。
+    if !paths::clamd_available() {
+        return Status::NotInstalled;
+    }
+    if crate::realtime_service::supported() {
+        if !paths::clamdscan_available() {
+            return Status::NotInstalled;
+        }
+    } else if !paths::clamonacc_available() {
         return Status::NotInstalled;
     }
     // 服务由 systemd 托管且在跑：即使配置里的 `authorized` 被改坏/清掉，也要
@@ -648,6 +695,15 @@ pub fn parse_detection(line: &str) -> Option<Detection> {
         path: path.to_string(),
         virus: virus.to_string(),
     })
+}
+
+/// 解析引擎写下的跳过记录：`CLV3000-SKIP {"path": "...", "reason": "..."}`。
+///
+/// 引擎用 JSON 而不是纯文本，是因为路径里可能有空格/冒号（clamdscan 的
+/// `path: OK` 格式无法表达）。
+pub fn parse_skip(line: &str) -> Option<SkipRecord> {
+    let payload = line.trim().strip_prefix("CLV3000-SKIP ")?;
+    serde_json::from_str(payload).ok()
 }
 
 /// 同一条实时检出的去重窗口。
@@ -852,9 +908,22 @@ impl Runner {
         let socket = paths::system_clamd_socket().ok_or_else(|| {
             "The system ClamAV daemon is not running. Start clamav-daemon first.".to_string()
         })?;
-        let clamonacc = absolute_program("clamonacc", paths::clamonacc_path())
-            .ok_or_else(|| "clamonacc is not installed (clamav-daemon package).".to_string())?;
-        let clamd_user = system_clamd_user().unwrap_or_else(|| "clamav".to_string());
+        // watcher 由我们自己的二进制运行：优先用与 GUI 并列的 `clv3000-agent`
+        // （打包时同为 `/usr/bin`，开发构建则是 `target/{debug,release}`，永远是
+        // 本次构建的版本）。回退到 `/usr/bin`，避免把开发构建误当成已安装版本。
+        // 安装脚本会把它复制到 root 拥有的 `/usr/lib/clv3000`，service 不从
+        // 用户可写路径执行。
+        let agent_src = {
+            let sibling = paths::agent_exe_path();
+            if sibling.is_file() {
+                sibling
+            } else {
+                PathBuf::from("/usr/bin/clv3000-agent")
+            }
+        };
+        if !agent_src.is_file() {
+            return Err("clv3000-agent is missing; reinstall CLV3000.".to_string());
+        }
 
         let watch = existing_dirs(watch);
         if watch.is_empty() {
@@ -869,13 +938,31 @@ impl Runner {
         // 同一时间存在两个 root 监听；脚本执行时会再确认 `/proc/<pid>/comm`。
         let legacy_pid = self.adopt_legacy().filter(|pid| Some(*pid) != state.pid());
 
-        let conf = generate_clamonacc_conf(&socket, &clamd_user, &paths::quarantine_dir());
+        // 信任缓存按"当前档位实际加载的库文件"失效：freshclam 更新后，旧的
+        // clean 结论不能再复用，否则新签名扫不到旧文件。
+        let app_config = crate::config::AppConfig::load();
+        let db = paths::resolve_database(app_config.scan_options.database_profile);
+        let watcher = crate::rtwatch::WatchConfig {
+            watch: watch.clone(),
+            exclude_paths: excludes.clone(),
+            exclude_names: app_config.realtime.exclude_names.clone(),
+            // 与旧 clamonacc 的 `OnAccessExcludePath` 等价：隔离区不参与监听。
+            quarantine: Some(paths::quarantine_dir()),
+            log: paths::realtime_system_log(),
+            clamd_socket: Some(socket.clone()),
+            clamdscan: paths::clamdscan_path(),
+            scan_conf: Some(crate::rtwatch::Paths::scan_conf()),
+            cache_path: Some(crate::rtwatch::Paths::cache()),
+            db_files: db.files.clone(),
+            ..crate::rtwatch::WatchConfig::default()
+        };
+        let watcher_conf = crate::rtwatch::config_text(&watcher)?;
+
         let start_pos = file_len(&self.log_path);
         let script = crate::realtime_service::install_script(
-            &clamonacc,
-            &conf,
-            &watch,
-            &excludes,
+            &agent_src,
+            &watcher_conf,
+            &socket,
             legacy_pid,
             // 系统 clamd 默认 `MaxFileSize 25M`，比实时监控的 100M 还低：
             // 不改的话 25M 以上的文件会被 clamd 直接判 OK（等于没扫）。
@@ -1069,8 +1156,12 @@ impl Runner {
             }
         }
 
-        for d in read_new_detections(&self.log_path, &mut self.log_pos) {
+        let log = read_new_events(&self.log_path, &mut self.log_pos);
+        for d in log.detections {
             let _ = ev.send(Event::Detection(d));
+        }
+        for skip in log.skips {
+            let _ = ev.send(Event::Skipped(skip));
         }
         let _ = ev.send(Event::Cursor(self.log_pos));
         None
@@ -1078,8 +1169,12 @@ impl Runner {
 
     fn tick_systemd(&mut self, ev: &Sender<Event>) -> Option<Status> {
         // 检出读取不受状态查询限流：日志是顺序文件，读完即可。
-        for d in read_new_detections(&self.log_path, &mut self.log_pos) {
+        let log = read_new_events(&self.log_path, &mut self.log_pos);
+        for d in log.detections {
             let _ = ev.send(Event::Detection(d));
+        }
+        for skip in log.skips {
+            let _ = ev.send(Event::Skipped(skip));
         }
         let _ = ev.send(Event::Cursor(self.log_pos));
         if self
@@ -1304,13 +1399,23 @@ fn log_tail(path: &Path) -> String {
     lines.join(" | ")
 }
 
-/// 读日志里自 `pos` 之后新增的内容，按行解析检出。
+/// 一次日志增量里的两类记录。
+pub(crate) struct NewLog {
+    pub detections: Vec<Detection>,
+    pub skips: Vec<SkipRecord>,
+}
+
+/// 读日志里自 `pos` 之后新增的内容，按行解析检出与跳过记录。
 ///
 /// 只消费到最后一个完整行（见函数体注释）。代理（`clv3000-agent`）也用这个
 /// 读取器持续推进日志游标，两边对"半行"的处理必须一致。
-pub(crate) fn read_new_detections(path: &Path, pos: &mut u64) -> Vec<Detection> {
+pub(crate) fn read_new_events(path: &Path, pos: &mut u64) -> NewLog {
+    let mut out = NewLog {
+        detections: Vec::new(),
+        skips: Vec::new(),
+    };
     let Ok(mut file) = std::fs::File::open(path) else {
-        return Vec::new();
+        return out;
     };
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
     if len < *pos {
@@ -1318,23 +1423,42 @@ pub(crate) fn read_new_detections(path: &Path, pos: &mut u64) -> Vec<Detection> 
         *pos = 0;
     }
     if file.seek(SeekFrom::Start(*pos)).is_err() {
-        return Vec::new();
+        return out;
     }
     let mut bytes = Vec::new();
     if file.read_to_end(&mut bytes).is_err() {
-        return Vec::new();
+        return out;
     }
-    // 只消费到最后一个完整行：clamonacc 写日志时可能刚好写到一半，把半行
+    // 只消费到最后一个完整行：引擎写日志时可能刚好写到一半，把半行
     // 解析掉并跳过，会永久漏掉这条检出。路径也可能不是 UTF-8，所以按字节
     // 找换行、再做 lossy 解码（`pos` 始终是字节偏移）。
     let Some(end) = bytes.iter().rposition(|&b| b == b'\n') else {
-        return Vec::new();
+        return out;
     };
     *pos += (end + 1) as u64;
-    String::from_utf8_lossy(&bytes[..=end])
-        .lines()
-        .filter_map(parse_detection)
-        .collect()
+    for line in String::from_utf8_lossy(&bytes[..=end]).lines() {
+        // 先认带前缀的引擎行：`CLV3000-SKIP` 的 reason 里理论上可能出现
+        // `... FOUND` 之类的字样，不能让它先被当成检出解析。
+        if let Some(s) = parse_skip(line) {
+            // 日志是追加式的，可能包含早已删除的文件（包括测试残留）。文件
+            // 都不在了，"未扫描"就不再是风险；不过滤的话，代理重启读全量
+            // 日志时设置页会一直挂着幽灵条目。
+            if std::path::Path::new(&s.path).exists() {
+                out.skips.push(s);
+            }
+        } else if line.starts_with("CLV3000-") {
+            continue;
+        } else if let Some(d) = parse_detection(line) {
+            out.detections.push(d);
+        }
+    }
+    out
+}
+
+/// 只取检出（保留旧接口给测试）。
+#[cfg(test)]
+pub(crate) fn read_new_detections(path: &Path, pos: &mut u64) -> Vec<Detection> {
+    read_new_events(path, pos).detections
 }
 
 /// 把整份日志读到最后一个完整行，返回检出与游标（字节偏移）。
@@ -1856,5 +1980,53 @@ mod tests {
         assert!(m.mounts_changed(), "限流内的普通刷新不应读表");
         m.refresh_mounts_now();
         assert!(!m.mounts_changed(), "强制刷新必须无视限流重算");
+    }
+
+    /// 引擎的超大文件跳过记录必须被解析成独立事件，不能混进检出、也不能
+    /// 当成"干净"静默吞掉。
+    #[test]
+    fn reads_skip_records_separately_from_detections() {
+        let dir = std::env::temp_dir().join(format!(
+            "clv3000-skip-log-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("clamonacc.log");
+        // 跳过记录只对**仍然存在**的文件有意义；同一份日志里再放一条早已
+        // 删除的幽灵记录，必须被过滤掉。
+        let big = dir.join("big.iso");
+        std::fs::write(&big, b"x").unwrap();
+        std::fs::write(
+            &log,
+            format!(
+                "CLV3000-INFO watcher started\n\
+                 CLV3000-SKIP {{\"path\":\"{}\",\"reason\":\"larger than 100 MB; not scanned\"}}\n\
+                 CLV3000-SKIP {{\"path\":\"{}/gone.iso\",\"reason\":\"larger than 100 MB; not scanned\"}}\n\
+                 -> /home/u/evil.sh: Eicar-Test-Signature FOUND\n",
+                big.display(),
+                dir.display()
+            ),
+        )
+        .unwrap();
+
+        let mut pos = 0;
+        let events = read_new_events(&log, &mut pos);
+        assert_eq!(events.skips.len(), 1);
+        assert_eq!(events.skips[0].path, big.to_string_lossy());
+        assert!(events.skips[0].reason.contains("100 MB"));
+        assert_eq!(events.detections.len(), 1);
+        assert_eq!(events.detections[0].path, "/home/u/evil.sh");
+        // 读完整个文件：游标停在末尾，重复读取不会重复上报。
+        assert_eq!(pos, std::fs::metadata(&log).unwrap().len());
+        assert!(read_new_events(&log, &mut pos).detections.is_empty());
+        assert!(read_new_events(&log, &mut pos).skips.is_empty());
+
+        assert!(parse_skip("garbage").is_none());
+        assert!(parse_skip("CLV3000-SKIP not json").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

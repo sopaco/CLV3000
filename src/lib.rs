@@ -26,6 +26,7 @@ pub mod quarantine;
 pub mod realtime;
 pub mod realtime_service;
 pub mod realtime_view;
+pub mod rtwatch;
 pub mod scan;
 pub mod securenet;
 pub mod single_instance;

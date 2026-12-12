@@ -232,7 +232,9 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
         rm -f /etc/systemd/system/clv3000-clamonacc.service
         systemctl daemon-reload >/dev/null 2>&1 || true
     fi
-    # 服务进程通过 LD_PRELOAD 加载这个垫片；unit 没了它也不会再被使用。
+    # 服务进程是 /usr/lib/clv3000 下由 root 拥有的引擎副本（安装脚本复制），
+    # 包里的 /usr/bin 二进制删除后它不会自动消失。
+    rm -f /usr/lib/clv3000/clv3000-agent
     rm -f /usr/lib/clv3000/libclv3000-ftsfix.so
     if command -v update-desktop-database >/dev/null 2>&1; then
         update-desktop-database -q /usr/share/applications || true
@@ -243,7 +245,7 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
 fi
 
 if [ "$1" = "purge" ]; then
-    rm -rf /etc/clv3000 /var/log/clv3000
+    rm -rf /etc/clv3000 /var/log/clv3000 /var/lib/clv3000
 fi
 
 exit 0

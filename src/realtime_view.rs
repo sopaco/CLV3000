@@ -6,7 +6,7 @@
 
 use crate::agent::{RealtimeAction, RealtimeSnapshot};
 use crate::config::RealtimeOptions;
-use crate::realtime::{self, Detection, Status};
+use crate::realtime::{self, Detection, SkipRecord, Status};
 use std::time::{Duration, Instant};
 
 /// 与 `RealtimeManager` 的挂载检查节流一致：设置页每帧调用 `refresh_mounts`
@@ -44,6 +44,17 @@ impl RealtimeView {
 
     pub fn total_detections(&self) -> usize {
         self.snapshot.total
+    }
+
+    /// 最近被引擎跳过、没有真正扫描的文件。
+    pub fn recent_skips(&self) -> &[SkipRecord] {
+        &self.snapshot.skips
+    }
+
+    /// 测试用：直接注入跳过记录，不需要真跑 root 引擎。
+    #[cfg(test)]
+    pub fn set_skips_for_test(&mut self, skips: Vec<SkipRecord>) {
+        self.snapshot.skips = skips;
     }
 
     pub fn needs_restart(&self, _cfg: &RealtimeOptions) -> bool {

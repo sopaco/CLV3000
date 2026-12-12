@@ -18,7 +18,7 @@ use crate::config::{AppConfig, RealtimeOptions, ScanAction, ScanRecord, ThreatSn
 use crate::freshclam::{self, UpdateOutcome};
 use crate::localtime::Timestamp;
 use crate::paths;
-use crate::realtime::{self, Detection, RealtimeManager, Status};
+use crate::realtime::{self, Detection, RealtimeManager, SkipRecord, Status};
 use crate::scan::{self, IncompleteReason, ScanEvent, ScanKind, ScanTrigger, Threat};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -117,6 +117,9 @@ pub struct AgentStatus {
 pub struct RealtimeSnapshot {
     pub status: Status,
     pub recent: Vec<Detection>,
+    /// 因超过单文件上限被跳过的文件（不是"干净"，UI 必须提示）。
+    #[serde(default)]
+    pub skips: Vec<SkipRecord>,
     pub total: usize,
     pub needs_restart: bool,
     pub mounts_changed: bool,
@@ -128,6 +131,7 @@ impl Default for RealtimeSnapshot {
         Self {
             status: Status::Off,
             recent: Vec::new(),
+            skips: Vec::new(),
             total: 0,
             needs_restart: false,
             mounts_changed: false,
@@ -225,6 +229,32 @@ pub fn run() {
         log("stopped private clamd on shutdown");
     }
     cleanup_state();
+}
+
+/// `--rtwatch` 入口：由 systemd 以 root 运行实时防护引擎（见 `src/rtwatch.rs`）。
+///
+/// 它与普通代理**互斥**：不绑定 `agent.sock`、不碰用户配置目录，只读
+/// `/etc/clv3000/rtwatch.toml`。失败时直接以非零码退出，让 systemd 按
+/// `Restart=on-failure` 重试，并把原因写进 systemd 日志。
+pub fn run_rtwatch(args: &[String]) {
+    if cfg!(test) {
+        return;
+    }
+    set_process_name();
+    let mut config: Option<PathBuf> = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if let Some(value) = arg.strip_prefix("--config=") {
+            config = Some(PathBuf::from(value));
+        } else if arg == "--config" {
+            config = iter.next().map(PathBuf::from);
+        }
+    }
+    let path = config.unwrap_or_else(crate::rtwatch::Paths::config);
+    if let Err(err) = crate::rtwatch::run_file(&path) {
+        eprintln!("clv3000-agent --rtwatch: {err}");
+        std::process::exit(1);
+    }
 }
 
 fn bind_singleton() -> Option<UnixListener> {
@@ -613,6 +643,7 @@ impl Agent {
                         target,
                         true,
                         config.exclude_paths(),
+                        config.realtime.exclude_names.clone(),
                         false,
                         config.scan_options.database_profile,
                     );
@@ -632,6 +663,7 @@ impl Agent {
                             config.scan_options.deep_mode,
                             config.extra_scan_roots(),
                             config.exclude_paths(),
+                            config.realtime.exclude_names.clone(),
                             config.scan_options.use_clamd,
                             config.scan_options.database_profile,
                         ),
@@ -1205,6 +1237,7 @@ impl Agent {
         RealtimeSnapshot {
             status: self.realtime.status().clone(),
             recent: self.realtime.recent().to_vec(),
+            skips: self.realtime.recent_skips().to_vec(),
             total: self.realtime.total_detections(),
             needs_restart: self.realtime.needs_restart(&cfg.realtime),
             mounts_changed: self.realtime.mounts_changed(),

@@ -57,7 +57,9 @@ impl AppCore {
         // 陈旧的忽略项（30 天）在启动时清一次，避免"永久放行"绕过。放在这里
         // 而不是每帧的 `poll_background`：忽略表可能上百条，没必要每秒扫 60 遍。
         let mut config = AppConfig::load();
-        config.prune_expired_ignores();
+        if config.prune_expired_ignores() {
+            config.save();
+        }
         Self {
             page: Page::Dashboard,
             config,
@@ -266,7 +268,9 @@ impl AppCore {
 
     fn reload_config(&mut self) {
         let mut config = AppConfig::load();
-        config.prune_expired_ignores();
+        if config.prune_expired_ignores() {
+            config.save();
+        }
         self.config = config;
     }
 }

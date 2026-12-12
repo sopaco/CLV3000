@@ -35,10 +35,14 @@ The GUI is unprivileged and talks to the agent over a Unix socket.
 
 ## Features
 
-- **Real-time protection** — kernel-level on-access scanning via `clamonacc` (fanotify).
-  Watches user content, user apps and removable drives; blocks the offending access and
-  quarantines the file. Started with one authorization and managed as a systemd service
-  that keeps running at boot and after logout.
+- **Real-time protection** — a fanotify engine built into `clv3000-agent` watches user
+  content, user apps and removable drives. Executable launches are scanned synchronously
+  and blocked when infected; other opens and writes are scanned asynchronously in batches,
+  so normal file access is never stalled. Build-output folders (`target/`, `node_modules/`,
+  `~/.cargo`, …) are excluded by name at any depth, and a persistent content-hash cache
+  means each file is scanned only once per virus-database version. Blocked files are
+  quarantined. Started with one authorization and managed as a systemd service that keeps
+  running at boot and after logout.
 - **Quick scan** — inspects running processes and their loaded modules via `/proc`.
 - **Full scan** — scans executable, script, package, document and system-unit types on
   local disks; virtual filesystems, network mounts, container layers and caches are pruned.

@@ -244,6 +244,13 @@ impl ScanCache {
         }
     }
 
+    /// 当前缓存对应的病毒库版本号。实时扫描进程长期运行，必须定期与磁盘上的
+    /// 库文件指纹比较；freshclam 更新后要重建缓存，否则新签名永远扫不到旧
+    /// 文件（见 [`revision_for_files`]）。
+    pub fn revision(&self) -> u64 {
+        self.current_rev
+    }
+
     /// 快速哈希：路径 + 当前 `(size, mtime)` 与上次记录的完全一致时，直接返回
     /// 上次算出的内容哈希，跳过重新读取整个文件——重复扫描（"Run Again"、
     /// 隔天再跑一次全盘扫描）里绝大多数文件都没变过，这一步能省掉最贵的
@@ -551,6 +558,12 @@ fn db_revision_of(files: &[PathBuf]) -> u64 {
     let mut bytes = [0u8; 8];
     bytes.copy_from_slice(&h.as_bytes()[..8]);
     u64::from_le_bytes(bytes)
+}
+
+/// 按当前磁盘上的库文件计算版本指纹。供长期运行的实时扫描进程判断是否需要
+/// 重建缓存；与 [`ScanCache::open_for_files`] 使用同一套 [`db_revision_of`]。
+pub fn revision_for_files(files: &[PathBuf]) -> u64 {
+    db_revision_of(files)
 }
 
 /// 计算文件内容的 BLAKE3 哈希（十六进制）。读不了（被锁/无权限）返回 None，

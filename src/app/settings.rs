@@ -1204,6 +1204,17 @@ fn realtime_tab(ui: &mut egui::Ui, app: &mut App) {
                 );
             }
 
+            // 超上限被跳过的文件不是"干净"：必须明确告诉用户，否则等于假干净。
+            // 只显示最近一条，完整清单在日志里。
+            if let Some(skip) = app.core.realtime.recent_skips().first() {
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(format!("Not scanned: {} ({})", skip.path, skip.reason))
+                        .color(colors::AMBER)
+                        .small(),
+                );
+            }
+
             ui.add_space(14.0);
             row_divider(ui);
             ui.add_space(14.0);
@@ -1387,6 +1398,40 @@ mod tests {
             .click();
         harness.run();
         assert_eq!(harness.state().1, Some(ScanAction::Report));
+    }
+
+    /// 超过单文件上限被跳过的文件必须显式出现在设置页：跳过不是"干净"，
+    /// 静默吞掉等于假干净。
+    #[test]
+    fn realtime_tab_reports_skipped_files() {
+        let skip = crate::realtime::SkipRecord {
+            path: "/home/u/big.iso".to_string(),
+            reason: "larger than 100 MB; not scanned".to_string(),
+        };
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(900.0, 900.0))
+            .with_max_steps(10)
+            .build_ui_state(
+                |ui, app: &mut Option<App>| {
+                    let app = app.get_or_insert_with(|| {
+                        let mut app = App::new(ui.ctx(), None);
+                        app.core.config = crate::config::AppConfig::default();
+                        app.core.realtime.set_skips_for_test(vec![skip.clone()]);
+                        app
+                    });
+                    realtime_tab(ui, app);
+                },
+                None,
+            );
+        crate::theme::apply(&harness.ctx);
+        harness.run();
+
+        assert!(
+            harness
+                .query_by_label("Not scanned: /home/u/big.iso (larger than 100 MB; not scanned)")
+                .is_some(),
+            "被跳过的文件必须出现在实时监控设置页"
+        );
     }
 
     /// 实时监控 tab：两个路径列表都必须渲染成「每行路径 + 行尾 −」+ 底部「+」，
