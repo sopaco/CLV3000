@@ -329,7 +329,10 @@ impl RealtimeManager {
                 || crate::realtime_service::plan_clamd_limits().is_some()
                 // glibc >= 2.44 下 clamonacc 的目录树/排除逻辑会静默失效：
                 // 旧 unit 没有 `LD_PRELOAD` 垫片时必须提示用户 Apply 一次。
-                || crate::realtime_service::installed_unit_needs_fts_workaround());
+                || crate::realtime_service::installed_unit_needs_fts_workaround()
+                // 垫片内容本身也会随版本修正（如去掉 fanotify 读访问标记）。
+                // unit 里有 LD_PRELOAD 但 .so 是旧版时同样需要重装。
+                || crate::realtime_service::installed_shim_is_stale());
         self.upgrade_check = Some((Instant::now(), value));
         value
     }
@@ -601,6 +604,12 @@ pub const ON_ACCESS_MAX_FILE_SIZE: &str = "100M";
 /// 这里曾是 `no`（只告警放行），等于"检出即放行"——恶意文件在被通知的同时
 /// 就已经跑完了。开着它的代价是所有被监控目录里的文件打开都要等一次扫描，
 /// 所以默认监听范围只覆盖用户内容目录与可移动盘（见 `config::default_realtime_watch`）。
+///
+/// 注意：clamonacc 在 prevention 模式下还会加 `FAN_ACCESS_PERM`，内核会对
+/// **每一次 `read()`** 都发权限事件并要求整文件重扫——复制/解压大文件会退化成
+/// O(读取次数 × 扫描时间)。`src/ftsfix.c` 的 LD_PRELOAD 垫片会在 `fanotify_mark`
+/// 入口去掉 `FAN_ACCESS(_PERM)`，只保留 open 级拦截；这里的 `OnAccessPrevention
+/// yes` 仍表示"检出即拒绝打开"。
 ///
 /// 文件被拒绝访问后，CLV3000 主进程还会把它移进隔离区（`app/core/mod.rs`），
 /// 让"拒绝一次"变成"从原地移除"，即使 CLV3000 没在运行，fanotify 的拒绝也仍然生效。

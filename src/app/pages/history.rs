@@ -146,22 +146,51 @@ fn scan_history_content(ui: &mut egui::Ui, app: &mut App) {
     }
 
     let expanded = app.core.history_expanded;
+    let today = Timestamp::now();
     let mut clicked: Option<Option<usize>> = None;
 
     for (i, record) in records.iter().enumerate() {
         let is_expanded = expanded == Some(i);
-        history_row(ui, record, is_expanded);
-        // 点击展开/收起：靠透明按钮的 sense 覆盖整卡，按钮本体不画。
-        let rect = ui.min_rect();
-        let resp = ui.interact(
-            rect,
-            egui::Id::new("history_row").with(i),
-            egui::Sense::click(),
-        );
-        if resp.clicked() {
-            clicked = Some(if is_expanded { None } else { Some(i) });
+        // 只有真能展开出内容的记录才可点、才画 chevron。Clean 记录没有威胁/
+        // 未扫描/跳过的明细，展开后是一片空白——看起来像"点了没反应"。
+        let expandable = has_details(record);
+        let row = history_row(ui, record, &today, is_expanded, expandable);
+
+        // 点击热区必须限制在这张卡**自己的** rect 上（取 Frame 的 response），
+        // 不能用 `ui.min_rect()`：那是"本 Ui 至今画过的所有内容"，第 N 行的热区
+        // 会覆盖第 1..N-1 行，而 egui 命中测试优先最后一个 widget——结果是点
+        // 第一条记录，展开的却是下一条（历史页 2026-12 反馈的就是这个 bug）。
+        if expandable {
+            let resp = row
+                .response
+                .interact(egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            // 自绘热区不会自动进 accesskit 树（AGENTS.md 规则 3）；顺带让
+            // 屏幕阅读器/键盘（Space/Enter）也能展开这一行。
+            resp.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::Button,
+                    true,
+                    row_a11y_label(record, &today, is_expanded),
+                )
+            });
+            if resp.hovered() {
+                // 深色主题里不整卡提亮，只把描边提一档：暗示"这张卡可以点"。
+                ui.painter().rect_stroke(
+                    row.response.rect,
+                    crate::theme::radius::MD,
+                    Stroke::new(1.0, colors::BORDER_STRONG),
+                    egui::epaint::StrokeKind::Inside,
+                );
+            }
+            if resp.clicked() {
+                clicked = Some(if is_expanded { None } else { Some(i) });
+            }
         }
-        if is_expanded {
+
+        if is_expanded && expandable {
+            // 明细和摘要卡之间留一点缝，否则两块卡片贴在一起像同一张卡。
+            ui.add_space(6.0);
             threat_snapshot(ui, record);
         }
         ui.add_space(8.0);
@@ -204,8 +233,85 @@ fn empty_state(ui: &mut egui::Ui, title: &str, body: &str) {
         });
 }
 
-fn history_row(ui: &mut egui::Ui, r: &ScanRecord, expanded: bool) {
-    let (badge_text, badge_color) = if r.cancelled {
+fn history_row(
+    ui: &mut egui::Ui,
+    r: &ScanRecord,
+    today: &Timestamp,
+    expanded: bool,
+    expandable: bool,
+) -> egui::InnerResponse<()> {
+    let (badge_text, badge_color) = status_badge(r);
+
+    egui::Frame::default()
+        .fill(colors::BG_CARD)
+        .stroke(Stroke::new(1.0, colors::BORDER))
+        .corner_radius(crate::theme::radius::MD)
+        .inner_margin(egui::Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    widgets::bold_label(
+                        ui,
+                        &r.time.display_relative_to(today),
+                        14.0,
+                        colors::TEXT_PRIMARY,
+                    );
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} scan · {} · {}",
+                            kind_label(r),
+                            r.trigger.label(),
+                            format_duration(r.elapsed_secs)
+                        ))
+                        .color(colors::TEXT_SECONDARY)
+                        .small(),
+                    );
+                    if let Some(target) = &r.target {
+                        let shown = widgets::truncate_middle_to_px(
+                            ui,
+                            target,
+                            12.0,
+                            (ui.available_width() - 40.0).max(60.0),
+                        );
+                        let resp = ui.label(
+                            egui::RichText::new(&shown)
+                                .color(colors::TEXT_MUTED)
+                                .small(),
+                        );
+                        // 截断只是布局手段，全文仍要能看：hover 出完整目标路径。
+                        if shown != *target {
+                            resp.on_hover_text(target);
+                        }
+                    }
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if expandable {
+                        chevron(ui, expanded);
+                        ui.add_space(8.0);
+                    }
+                    ui.label(egui::RichText::new(&badge_text).color(badge_color));
+                });
+            });
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(if r.cancelled {
+                    format!(
+                        "{} files scanned · stopped early",
+                        format_count(r.scanned_count)
+                    )
+                } else {
+                    format!("{} files scanned", format_count(r.scanned_count))
+                })
+                .color(colors::TEXT_MUTED)
+                .small(),
+            );
+        })
+}
+
+/// 右侧状态徽标（"Clean" / "3 threats" / "1 not scanned" …）。
+fn status_badge(r: &ScanRecord) -> (String, egui::Color32) {
+    if r.cancelled {
         // 取消的扫描只覆盖了一部分：既不能打 "Clean"，也不该像发现威胁那样
         // 标红——用中性色明确标注"结果不完整"。
         ("Cancelled".to_string(), colors::AMBER)
@@ -224,66 +330,22 @@ fn history_row(ui: &mut egui::Ui, r: &ScanRecord, expanded: bool) {
         (format!("{} skipped", r.skipped_count), colors::TEXT_MUTED)
     } else {
         ("Clean".to_string(), colors::GREEN)
-    };
+    }
+}
 
-    egui::Frame::default()
-        .fill(colors::BG_CARD)
-        .stroke(Stroke::new(1.0, colors::BORDER))
-        .corner_radius(crate::theme::radius::MD)
-        .inner_margin(egui::Margin::symmetric(14, 12))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    widgets::bold_label(
-                        ui,
-                        &r.time.display_relative_to(&Timestamp::now()),
-                        14.0,
-                        colors::TEXT_PRIMARY,
-                    );
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{} scan · {} · {}",
-                            kind_label(r),
-                            r.trigger.label(),
-                            format_duration(r.elapsed_secs)
-                        ))
-                        .color(colors::TEXT_SECONDARY)
-                        .small(),
-                    );
-                    if let Some(target) = &r.target {
-                        ui.label(
-                            egui::RichText::new(widgets::truncate_middle_to_px(
-                                ui,
-                                target,
-                                12.0,
-                                (ui.available_width() - 40.0).max(60.0),
-                            ))
-                            .color(colors::TEXT_MUTED)
-                            .small(),
-                        );
-                    }
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    chevron(ui, expanded);
-                    ui.add_space(8.0);
-                    ui.label(egui::RichText::new(&badge_text).color(badge_color));
-                });
-            });
-            ui.add_space(6.0);
-            ui.label(
-                egui::RichText::new(if r.cancelled {
-                    format!(
-                        "{} files scanned · stopped early",
-                        format_count(r.scanned_count)
-                    )
-                } else {
-                    format!("{} files scanned", format_count(r.scanned_count))
-                })
-                .color(colors::TEXT_MUTED)
-                .small(),
-            );
-        });
+/// 可展开行的无障碍名：时间 + 状态徽标 + 当前动作（展开/收起）。
+fn row_a11y_label(r: &ScanRecord, today: &Timestamp, expanded: bool) -> String {
+    let (badge, _) = status_badge(r);
+    format!(
+        "{} · {} · {}",
+        r.time.display_relative_to(today),
+        badge,
+        if expanded {
+            "hide details"
+        } else {
+            "show details"
+        }
+    )
 }
 
 /// 实时监控检出的一行：时间 + 病毒名 + 路径 + 处置结果。
@@ -317,13 +379,16 @@ fn realtime_row(ui: &mut egui::Ui, r: &RealtimeDetection, today: &Timestamp) {
                         .small(),
                     );
                     ui.add_space(2.0);
-                    ui.label(
-                        egui::RichText::new(widgets::truncate_middle_to_px(
-                            ui, &r.path, 12.0, text_w,
-                        ))
-                        .color(colors::TEXT_MUTED)
-                        .small(),
+                    let shown = widgets::truncate_middle_to_px(ui, &r.path, 12.0, text_w);
+                    let resp = ui.label(
+                        egui::RichText::new(&shown)
+                            .color(colors::TEXT_MUTED)
+                            .small(),
                     );
+                    // 截断只是布局手段：hover 能看到完整路径，方便用户自己定位文件。
+                    if shown != r.path {
+                        resp.on_hover_text(&r.path);
+                    }
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     // 隔离失败的记录必须显眼：文件被拦下但仍在原处，用户可能
@@ -365,8 +430,14 @@ fn chevron(ui: &mut egui::Ui, expanded: bool) {
     ));
 }
 
+/// 这条记录展开后是否有内容可看。与 `threat_snapshot` 的渲染条件共用，
+/// 保证"有 chevron / 可点击"和"展开后有东西"永远一致。
+fn has_details(r: &ScanRecord) -> bool {
+    !r.threats.is_empty() || r.incomplete_count > 0 || r.skipped_count > 0
+}
+
 fn threat_snapshot(ui: &mut egui::Ui, r: &ScanRecord) {
-    if r.threats.is_empty() && r.incomplete_count == 0 && r.skipped_count == 0 {
+    if !has_details(r) {
         return;
     }
     egui::Frame::default()
@@ -538,6 +609,142 @@ mod tests {
         assert!(
             harness.query_by_label("Linux.Coinminer-Real-1").is_none(),
             "切回 Scans 后实时检出要消失"
+        );
+    }
+
+    /// 历史页回归测试：点哪条就展开哪条。
+    ///
+    /// 旧实现用 `ui.min_rect()` 当点击热区——那是"本 Ui 至今画过的全部内容"，
+    /// 第 N 行的热区把前面所有行都盖住；egui 命中测试优先最后一个 widget，于是
+    /// 点第一条记录实际展开的是第二条（"点了没反应/展开的却是别的记录"）。
+    #[test]
+    fn clicking_a_scan_row_expands_that_row_only() {
+        let mut first = sample_scan();
+        first.time = Timestamp::now();
+        first.threats = vec![crate::config::ThreatSnapshot {
+            path: "/home/saw/Downloads/first".to_string(),
+            virus_name: "Win.Trojan.First".to_string(),
+        }];
+        first.threats_found = 1;
+
+        // 第二条改成 2 个威胁：徽标不同，两条记录的无障碍名才可区分。
+        let mut second = first.clone();
+        second.threats = vec![
+            crate::config::ThreatSnapshot {
+                path: "/home/saw/Downloads/second-a".to_string(),
+                virus_name: "Win.Trojan.Second-A".to_string(),
+            },
+            crate::config::ThreatSnapshot {
+                path: "/home/saw/Downloads/second-b".to_string(),
+                virus_name: "Win.Trojan.Second-B".to_string(),
+            },
+        ];
+        second.threats_found = 2;
+
+        let scans = vec![first.clone(), second.clone()];
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(690.0, 900.0))
+            .with_max_steps(10)
+            .build_ui_state(
+                move |ui, app| {
+                    let app = app.get_or_insert_with(|| {
+                        let mut app = App::new(ui.ctx(), None);
+                        app.core.config = crate::config::AppConfig::default();
+                        app.core.config.scan_history = scans.clone();
+                        app
+                    });
+                    history_page(ui, app);
+                },
+                None,
+            );
+        harness.run();
+
+        let label_first = row_a11y_label(&first, &Timestamp::now(), false);
+        let label_second = row_a11y_label(&second, &Timestamp::now(), false);
+        assert_ne!(
+            label_first, label_second,
+            "两条可展开行的无障碍名必须能区分"
+        );
+
+        // 可展开行 hover 显示手型光标（与全应用其他按钮一致）。
+        harness.get_by_label(&label_first).hover();
+        harness.run();
+        assert_eq!(
+            harness.output().platform_output.cursor_icon,
+            egui::CursorIcon::PointingHand,
+            "可展开的扫描行 hover 应显示手型光标"
+        );
+
+        harness.get_by_label(&label_first).click();
+        harness.run();
+        assert_eq!(
+            harness.state().as_ref().expect("app").core.history_expanded,
+            Some(0),
+            "点第一条必须展开第一条，而不是被下一条的热区抢走"
+        );
+        assert!(
+            harness.query_by_label("Win.Trojan.First").is_some(),
+            "展开后要看到第一条记录的威胁明细"
+        );
+        assert!(
+            harness.query_by_label("Win.Trojan.Second-A").is_none(),
+            "展开第一条时第二条必须保持收起"
+        );
+
+        // 再点一次收起（标签跟着变成 hide details）。
+        let label_first_expanded = row_a11y_label(&first, &Timestamp::now(), true);
+        harness.get_by_label(&label_first_expanded).click();
+        harness.run();
+        assert_eq!(
+            harness.state().as_ref().expect("app").core.history_expanded,
+            None
+        );
+        assert!(harness.query_by_label("Win.Trojan.First").is_none());
+
+        // 点第二条必须展开第二条。
+        harness.get_by_label(&label_second).click();
+        harness.run();
+        assert_eq!(
+            harness.state().as_ref().expect("app").core.history_expanded,
+            Some(1)
+        );
+        assert!(harness.query_by_label("Win.Trojan.Second-A").is_some());
+        assert!(harness.query_by_label("Win.Trojan.First").is_none());
+    }
+
+    /// Clean 记录没有明细可展开：不该画 chevron、也不该进 accesskit 树变成
+    /// 一个点了没反应的按钮。
+    #[test]
+    fn clean_scan_rows_have_no_expander() {
+        let mut clean = sample_scan();
+        clean.time = Timestamp::now();
+        clean.threats.clear();
+        clean.threats_found = 0;
+
+        let scans = vec![clean.clone()];
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(690.0, 900.0))
+            .with_max_steps(10)
+            .build_ui_state(
+                move |ui, app| {
+                    let app = app.get_or_insert_with(|| {
+                        let mut app = App::new(ui.ctx(), None);
+                        app.core.config = crate::config::AppConfig::default();
+                        app.core.config.scan_history = scans.clone();
+                        app
+                    });
+                    history_page(ui, app);
+                },
+                None,
+            );
+        harness.run();
+
+        assert!(harness.query_by_label("Clean").is_some());
+        assert!(
+            harness
+                .query_by_label(&row_a11y_label(&clean, &Timestamp::now(), false))
+                .is_none(),
+            "Clean 记录没有可展开明细，不应出现展开按钮"
         );
     }
 

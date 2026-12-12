@@ -53,15 +53,45 @@
  * 由安装脚本写到 root 拥有的 `/usr/lib/clv3000/`，systemd unit 通过
  * `Environment=LD_PRELOAD=...` 加载。非 systemd 的 pkexec 回退路径不加载它：
  * 那是用户可写的路径，root 进程 LD_PRELOAD 用户文件等于提权。
+ *
+ * ─── 第二个修正：不要对每次 read() 重扫整个文件 ──────────────────────
+ *
+ * `OnAccessPrevention yes` 时 clamonacc 给 fanotify mark 的掩码是
+ * `FAN_ACCESS_PERM | FAN_OPEN_PERM`（见 ClamAV `clamonacc/fanotif/fanotif.c`
+ * 的 `onas_setup_fanotif()`）。内核因此对**每一次 read()** 都发一个权限
+ * 事件，clamonacc 每次都会把整个文件重新交给 clamd 扫一遍：
+ *
+ *   - 读 8MB 文件一次：扫描 1 次，约 6s；
+ *   - 同一个文件按 128KB 分 64 次读：排 64 次队、每次全量重扫，>2 分钟；
+ *   - 复制 38MB 文件（文件管理器按 128KB 读）≈ 300 次全量重扫。
+ *
+ * 这就是"实时监控开着时 copy 极慢、进度条停在 37%、剩余 92 小时"的原因：
+ * 不是扫描慢，而是 O(读取次数 × 全量扫描时间) 的二次方开销，且 prevention
+ * 让每一次 read() 都等自己的扫描结果。
+ *
+ * 修法：在 `fanotify_mark` 的掩码里去掉 `FAN_ACCESS` / `FAN_ACCESS_PERM`，
+ * 保留 `FAN_OPEN(_PERM)`。语义变化很小、防护不降级：
+ *   - `open()`（包括 `open(O_WRONLY)` 与 `execve` 前的打开）仍触发一次扫描，
+ *     检出时仍是 `FAN_DENY`，进程拿不到文件；
+ *   - 已经 `open()` 过的 fd 不再被反复扫描——而 FAN_ACCESS_PERM 本来也
+ *     无法撤销已经返回给进程的 fd，重复扫描只会让正常读写排队；
+ *   - 写入完成后的新文件仍由 `OnAccessExtraScanning`（inotify IN_CLOSE_WRITE）
+ *     扫一次，下载/解压落地的内容不会漏掉。
+ *
+ * 这也是 ClamAV 上游 issue #1942 建议的方向（"仅监听 close-write + exec"），
+ * 只是上游还没有对应的配置项。
  */
 
 #define _GNU_SOURCE
 #define _FILE_OFFSET_BITS 64
 
 #include <dlfcn.h>
+#include <errno.h>
 #include <fts.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdlib.h>
+#include <sys/fanotify.h>
 #include <sys/stat.h>
 
 typedef FTSENT64 *(*fts64_children_fn)(FTS64 *, int);
@@ -257,4 +287,41 @@ int fts64_close(FTS64 *ftsp)
         return -1;
     }
     return real_fts64_close(ftsp);
+}
+
+/* ── fanotify：只拦 open，不在每次 read 上重扫 ─────────────────────── */
+
+typedef int (*fanotify_mark_fn)(int, unsigned int, uint64_t, int,
+                                const char *);
+
+static fanotify_mark_fn real_fanotify_mark;
+
+/* 单独抽出来是为了能在 Rust 侧 dlopen 后直接验证：只去掉读访问位。 */
+uint64_t clv3000_filter_fanotify_mask(uint64_t mask)
+{
+    uint64_t drop = 0;
+#ifdef FAN_ACCESS
+    drop |= (uint64_t)FAN_ACCESS;
+#endif
+#ifdef FAN_ACCESS_PERM
+    drop |= (uint64_t)FAN_ACCESS_PERM;
+#endif
+    return mask & ~drop;
+}
+
+int fanotify_mark(int fanotify_fd, unsigned int flags, uint64_t mask,
+                  int dirfd, const char *pathname)
+{
+    if (real_fanotify_mark == NULL) {
+        real_fanotify_mark =
+            (fanotify_mark_fn)dlsym(RTLD_NEXT, "fanotify_mark");
+        if (real_fanotify_mark == NULL) {
+            errno = ENOSYS;
+            return -1;
+        }
+    }
+    /* FAN_OPEN(_PERM) 保留：一次 open 扫一次。读事件去掉，见文件头注释。 */
+    return real_fanotify_mark(fanotify_fd, flags,
+                              clv3000_filter_fanotify_mask(mask), dirfd,
+                              pathname);
 }

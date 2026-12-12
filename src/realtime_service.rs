@@ -29,6 +29,11 @@ use std::process::Command;
 /// 编译成功时存在；没有它时 unit 不写 `LD_PRELOAD`，行为退回上游实现。
 #[cfg(has_ftsfix)]
 const FTSFIX_SO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libclv3000_ftsfix.so"));
+/// 构建期没有垫片（cc 缺失）时的占位：`include_bytes!` 的目标虽然存在
+/// （`build.rs` 会写空文件），但把它当成"已安装垫片"没有意义。所有用到它的
+/// 逻辑都另有 `fts_workaround_available()` 守卫。
+#[cfg(not(has_ftsfix))]
+const FTSFIX_SO: &[u8] = b"";
 
 /// 服务名。unit 文件名和 `systemctl` 参数都用它。
 pub const SERVICE_NAME: &str = "clv3000-clamonacc.service";
@@ -191,11 +196,14 @@ pub fn unit_text(clamonacc: &Path) -> String {
     )
 }
 
-/// `LD_PRELOAD` 行：把 clamonacc 的 fts 兼容垫片注入服务进程。
+/// `LD_PRELOAD` 行：把 clamonacc 的兼容垫片注入服务进程。
+///
+/// 垫片做两件事（见 `src/ftsfix.c`）：
+/// 1. 修正 glibc 2.44 的 fts 语义（子目录漏保护、嵌套排除会让 DDD 线程退出）；
+/// 2. 去掉 fanotify mark 的读访问事件，避免每次 `read()` 都全量重扫文件。
 ///
 /// 只在构建期成功编出垫片时才写（见 `build.rs`）。没有垫片时保持原样，服务
-/// 仍然能启动，只是回到上游 glibc 2.44 的破损行为（子目录漏保护、嵌套排除
-/// 会让 DDD 线程退出）。
+/// 仍然能启动，只是回到上游的破损/低性能行为。
 fn ld_preload_directive() -> String {
     #[cfg(has_ftsfix)]
     {
@@ -237,6 +245,28 @@ fn unit_has_fts_workaround(text: &str) -> bool {
         "Environment=LD_PRELOAD={}",
         paths::realtime_system_ftsfix().display()
     ))
+}
+
+/// 已安装的垫片是否落后于当前构建。unit 里有 `LD_PRELOAD` 只说明"有垫片"，
+/// 不能说明它是这一版：垫片内容本身会随版本修正（例如去掉 fanotify 的读访问
+/// 标记，避免每次 `read()` 都重扫整个文件）。旧 `.so` 会被继续加载，用户以为
+/// 已经修好，实际仍在逐次读取时全量重扫——应用启动时把它并进
+/// `pending_upgrade`，提示用户 Apply 一次重写垫片。
+pub fn installed_shim_is_stale() -> bool {
+    if !fts_workaround_available() {
+        return false;
+    }
+    std::fs::read(paths::realtime_system_ftsfix())
+        .map(|bytes| !shim_bytes_are_current(&bytes))
+        .unwrap_or(true)
+}
+
+/// 纯函数版判断：已安装的垫片字节是否与当前构建内嵌的一致。
+///
+/// 垫片是构建期产出的原生共享库，同一版本二进制内嵌的内容是确定的；直接比较
+/// 字节比解析 ELF/版本号可靠（也不依赖 `nm` 之类的工具）。
+fn shim_bytes_are_current(installed: &[u8]) -> bool {
+    installed == FTSFIX_SO
 }
 
 /// 判断一份 clamonacc 配置文本是否已经包含当前版本要求的两条关键设置：
@@ -645,10 +675,76 @@ mod tests {
     /// 构建期 embed 的必须是真正的 ELF 共享库，而不是 cc 失败后留下的空文件
     /// （空文件会让 `LD_PRELOAD` 静默不生效，却仍然写进 unit）。
     #[test]
+    #[cfg(has_ftsfix)]
     fn embedded_fts_shim_is_a_shared_object() {
-        if fts_workaround_available() {
-            assert!(FTSFIX_SO.starts_with(b"\x7fELF"), "嵌入的垫片不是 ELF 文件");
-            assert!(FTSFIX_SO.len() > 4096, "垫片体积异常，构建可能失败");
+        assert!(FTSFIX_SO.starts_with(b"\x7fELF"), "嵌入的垫片不是 ELF 文件");
+        assert!(FTSFIX_SO.len() > 4096, "垫片体积异常，构建可能失败");
+    }
+
+    /// 旧版垫片也必须被识别为"需要 Apply"：unit 里的 `LD_PRELOAD` 行没变，
+    /// 但 `.so` 内容变了（例如去掉 fanotify 读访问标记），只靠 unit 文本检查
+    /// 会漏掉升级。
+    #[test]
+    #[cfg(has_ftsfix)]
+    fn detects_stale_shim_bytes() {
+        assert!(shim_bytes_are_current(FTSFIX_SO));
+        let mut stale = FTSFIX_SO.to_vec();
+        stale.push(0);
+        assert!(!shim_bytes_are_current(&stale));
+        assert!(!shim_bytes_are_current(b""));
+    }
+
+    /// 垫片必须真的把 `FAN_ACCESS` / `FAN_ACCESS_PERM` 从 fanotify mark 掩码里
+    /// 去掉，同时保留 `FAN_OPEN` / `FAN_OPEN_PERM`。否则 `OnAccessPrevention`
+    /// 会对每一次 `read()` 都发起一次全文件扫描——复制/解压大文件时是
+    /// O(读取次数 × 扫描时间)，本机实测 8MB 文件分 64 次读超过 2 分钟。
+    #[test]
+    #[cfg(has_ftsfix)]
+    fn shim_filters_fanotify_access_events() {
+        // linux/fanotify.h 里的常量；不依赖 libc crate 是否导出它们。
+        const FAN_ACCESS: u64 = 0x0000_0001;
+        const FAN_OPEN: u64 = 0x0000_0020;
+        const FAN_ACCESS_PERM: u64 = 0x0002_0000;
+        const FAN_OPEN_PERM: u64 = 0x0008_0000;
+
+        let path = std::env::temp_dir().join(format!(
+            "clv3000-shim-{}-{}.so",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::write(&path, FTSFIX_SO).expect("write shim");
+        let cpath = std::ffi::CString::new(path.to_string_lossy().as_bytes()).expect("path");
+        let handle = unsafe { libc::dlopen(cpath.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        assert!(!handle.is_null(), "dlopen 垫片失败: {}", dl_error_text());
+        unsafe {
+            let sym = libc::dlsym(handle, c"clv3000_filter_fanotify_mask".as_ptr());
+            assert!(!sym.is_null(), "垫片没有导出 clv3000_filter_fanotify_mask");
+            let filter: extern "C" fn(u64) -> u64 = std::mem::transmute(sym);
+            assert_eq!(filter(FAN_ACCESS | FAN_OPEN), FAN_OPEN);
+            assert_eq!(filter(FAN_ACCESS_PERM | FAN_OPEN_PERM), FAN_OPEN_PERM);
+            assert_eq!(
+                filter(FAN_ACCESS | FAN_ACCESS_PERM | FAN_OPEN | FAN_OPEN_PERM),
+                FAN_OPEN | FAN_OPEN_PERM
+            );
+            let mark = libc::dlsym(handle, c"fanotify_mark".as_ptr());
+            assert!(!mark.is_null(), "垫片必须 interpose fanotify_mark");
+            libc::dlclose(handle);
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(has_ftsfix)]
+    fn dl_error_text() -> String {
+        unsafe {
+            let err = libc::dlerror();
+            if err.is_null() {
+                String::new()
+            } else {
+                std::ffi::CStr::from_ptr(err).to_string_lossy().into_owned()
+            }
         }
     }
 

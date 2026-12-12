@@ -1172,9 +1172,9 @@ fn realtime_tab(ui: &mut egui::Ui, app: &mut App) {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     let message = if upgrade_pending {
-                        // 旧版服务仍在"只告警"或只扫 25M：必须重装一次才会
-                        // 真正拦截大文件，不能靠应用重启自动生效。
-                        "Restart protection to enable blocking and 100 MB scanning."
+                        // 旧版服务仍在"只告警"、只扫 25M，或加载着旧垫片：
+                        // 必须重装一次才会按当前策略运行，不能靠应用重启自动生效。
+                        "Restart protection to apply updated scan settings."
                     } else if needs_restart && mounts_changed {
                         "Folder and drive changes apply after a restart."
                     } else if mounts_changed {
