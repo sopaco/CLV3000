@@ -331,6 +331,11 @@ pub fn agent_pid() -> PathBuf {
     app_data_dir().join("agent.pid")
 }
 
+/// 代理 supervisor 的单实例锁文件（见 `supervisor.rs`）。
+pub fn supervisor_lock() -> PathBuf {
+    app_data_dir().join("supervisor.lock")
+}
+
 /// 代理自己的诊断日志。
 pub fn agent_log() -> PathBuf {
     app_data_dir().join("agent.log")
@@ -345,6 +350,14 @@ pub fn agent_exe_path() -> PathBuf {
         return PathBuf::from(path);
     }
     exe_dir().join("clv3000-agent")
+}
+
+/// GUI 可执行文件：与代理同目录的 `clv3000`。
+///
+/// 用于完整性基线（检测二进制被替换）和 IPC 对端受信判定（见 `selfprotect`）。
+/// 开发构建在 `target/{debug,release}/` 下与代理并列。
+pub fn gui_exe_path() -> PathBuf {
+    exe_dir().join("clv3000")
 }
 
 // ───────────────────────── ClamAV 守护进程（clamd） ─────────────────────────

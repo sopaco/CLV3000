@@ -1004,6 +1004,8 @@ impl AppConfig {
         let tmp = path.with_extension(format!("toml.{}.tmp", std::process::id()));
         if std::fs::write(&tmp, text).is_ok() {
             let _ = std::fs::rename(&tmp, &path);
+            // 应用自己写的配置，同步更新完整性基线；外部改动才会被识别为篡改。
+            crate::selfprotect::record_written(&path);
         }
     }
 

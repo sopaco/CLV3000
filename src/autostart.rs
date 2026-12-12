@@ -16,6 +16,30 @@ pub fn is_enabled() -> bool {
     imp::is_enabled()
 }
 
+/// 自启动 desktop 文件的路径（文件可能不存在）。完整性校验用它建立基线，
+/// 以便发现「恶意程序悄悄写了一个 autostart 做持久化」。
+pub fn desktop_file_path() -> Option<std::path::PathBuf> {
+    imp::desktop_path()
+}
+
+/// 把旧版（直接启动代理、没有 `--supervise`）的自启动条目升级为当前格式。
+///
+/// 只在用户已经启用自启动时改写；幂等，写文件仍走 `set_enabled` 的统一路径。
+pub fn migrate_if_needed() {
+    if !is_enabled() {
+        return;
+    }
+    let Some(path) = desktop_file_path() else {
+        return;
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    if !text.contains("--supervise") {
+        let _ = set_enabled(true);
+    }
+}
+
 /// 开启/关闭开机自启动。失败时返回可展示给用户的错误信息。
 pub fn set_enabled(enabled: bool) -> Result<(), String> {
     imp::set_enabled(enabled)
@@ -30,7 +54,7 @@ mod imp {
 
     /// `~/.config/autostart/clv3000-agent.desktop`（`BaseDirs::config_dir()` 在
     /// Linux 上遵守 `XDG_CONFIG_HOME`，默认就是 `~/.config`）。
-    fn desktop_path() -> Option<PathBuf> {
+    pub(super) fn desktop_path() -> Option<PathBuf> {
         let base = directories::BaseDirs::new()?;
         Some(base.config_dir().join("autostart").join(FILE_NAME))
     }
@@ -64,7 +88,7 @@ mod imp {
                  Type=Application\n\
                  Name=CLV3000 Protection\n\
                  Comment=CLV3000 background protection (real-time scanning, scheduled scans, updates)\n\
-                 Exec=\"{}\"\n\
+                 Exec=\"{}\" --supervise\n\
                  Terminal=false\n\
                  NoDisplay=true\n\
                  X-GNOME-Autostart-enabled=true\n",
@@ -72,6 +96,8 @@ mod imp {
             );
             std::fs::write(&path, contents)
                 .map_err(|e| format!("Failed to write autostart entry: {e}"))?;
+            // 这是应用自己写的，同步更新完整性基线；否则会被当成外部篡改。
+            crate::selfprotect::record_written(&path);
             // 旧版 GUI 自启动文件：删掉，避免登录时又弹一次窗口。
             if let Some(legacy) = legacy_desktop_path()
                 && legacy.exists()
@@ -84,6 +110,8 @@ mod imp {
             if path.exists() {
                 std::fs::remove_file(&path)
                     .map_err(|e| format!("Failed to remove autostart entry: {e}"))?;
+                // 记录「已删除」，避免校验时把缺失当成异常。
+                crate::selfprotect::record_written(&path);
             }
             if let Some(legacy) = legacy_desktop_path()
                 && legacy.exists()

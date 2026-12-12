@@ -166,6 +166,9 @@ impl AppCore {
                     // 而代理在此期间可能写入了隔离记录/扫描历史。以磁盘为准
                     // 再同步一次，避免 GUI 的旧副本之后覆盖代理的写入。
                     self.reload_config();
+                    if !status.tamper.is_empty() {
+                        toasts.push("Protection files changed outside CLV3000".to_string());
+                    }
                     if let Some(version) = status.db_version {
                         self.virus_db.set_db_version(version);
                     }
@@ -234,6 +237,11 @@ impl AppCore {
                 }
                 AgentEvent::ConfigChanged => self.reload_config(),
                 AgentEvent::Toast(message) => toasts.push(message),
+                AgentEvent::TamperDetected { items } => {
+                    if let Some(item) = items.first() {
+                        toasts.push(format!("Protection file modified: {}", item.path));
+                    }
+                }
                 AgentEvent::Disconnected => {
                     // 与代理的连接断开意味着代理进程不在了，它拥有的扫描/更新
                     // 也随之中断：不要把界面永久卡在"进行中"。重连成功后
@@ -321,6 +329,30 @@ mod tests {
             },
         );
         assert_eq!(core.quick.threats.len(), 1);
+    }
+
+    /// 关键文件被外部改动：GUI 必须给出可见提示（Toast），不能静默。
+    #[test]
+    fn tamper_event_surfaces_a_toast() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut core = core_for_test();
+        core.agent_events = Some(rx);
+        tx.send(crate::agent::AgentEvent::TamperDetected {
+            items: vec![crate::selfprotect::TamperInfo {
+                path: "/etc/clv3000/rtwatch.toml".to_string(),
+                kind: "optional".to_string(),
+                reason: "changed".to_string(),
+            }],
+        })
+        .unwrap();
+
+        let toasts = core.drain_agent_events();
+        assert!(
+            toasts
+                .iter()
+                .any(|t| t.contains("/etc/clv3000/rtwatch.toml")),
+            "expected a toast mentioning the tampered file, got {toasts:?}"
+        );
     }
 
     /// 代理给出的最终结果（自动处置后）要覆盖 UI 列表，不能把已隔离项继续

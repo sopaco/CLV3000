@@ -114,6 +114,9 @@ pub fn subscribe() -> Receiver<AgentEvent> {
 }
 
 /// 确保代理在运行；没有就拉起同目录的 `clv3000-agent`。
+///
+/// 用 `--supervise` 启动监督进程：代理之后崩溃/被杀会被它自动拉起来（见
+/// `supervisor.rs`）。若已有代理在跑，`supervisor` 会先等它退出再接管。
 pub fn ensure_running() -> Result<(), String> {
     if cfg!(test) {
         return Ok(());
@@ -121,12 +124,18 @@ pub fn ensure_running() -> Result<(), String> {
     if ping() {
         return Ok(());
     }
+    // socket 正被某个进程占着但不响应 ping（挂死/长请求）：再拉 supervisor
+    // 也抢不到 socket，等它自己恢复或退出，别制造进程风暴。
+    if socket_bound() {
+        return Err("background agent is not responding".to_string());
+    }
     let exe = paths::agent_exe_path();
     if !exe.is_file() {
         return Err(format!("background agent not found at {}", exe.display()));
     }
     let mut cmd = std::process::Command::new(&exe);
-    cmd.stdin(std::process::Stdio::null())
+    cmd.arg("--supervise")
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .current_dir("/");
@@ -140,7 +149,7 @@ pub fn ensure_running() -> Result<(), String> {
     }
     cmd.spawn()
         .map_err(|e| format!("failed to start {}: {e}", exe.display()))?;
-    // 等 socket 就绪（代理启动要读配置/起实时监控 manager）。
+    // 等 socket 就绪（supervisor 会拉起真正的代理，要读配置/起实时监控 manager）。
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         if ping() {
@@ -151,8 +160,41 @@ pub fn ensure_running() -> Result<(), String> {
     Err("background agent did not become ready".to_string())
 }
 
+/// 启动 GUI 侧看门狗：代理被同用户进程 kill、或 supervisor 自身也挂了时，
+/// 只要 GUI 还在就能把防护拉回来。进程级只启动一次。
+///
+/// 这不是唯一恢复路径：autostart 会在下次登录用 supervisor 拉起；supervisor
+/// 负责 GUI 关闭时的自动复活。两者叠加覆盖「GUI 开/关」两种场景。
+pub fn start_watchdog() {
+    if cfg!(test) {
+        return;
+    }
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("clv3000-watchdog".to_string())
+            .spawn(|| {
+                loop {
+                    std::thread::sleep(Duration::from_secs(3));
+                    if ping() {
+                        continue;
+                    }
+                    // 代理不在了：尝试（重新）拉起 supervisor。它内部会先
+                    // ping，避免和正在重启的实例互相竞争。
+                    let _ = ensure_running();
+                    crate::wakeup::wake();
+                }
+            });
+    });
+}
+
 fn ping() -> bool {
     matches!(send(&Request::Ping), Ok(Response::Ok))
+}
+
+/// socket 是否被某个进程监听（不判断它是否响应）。
+fn socket_bound() -> bool {
+    UnixStream::connect(paths::agent_socket()).is_ok()
 }
 
 pub fn request_scan(

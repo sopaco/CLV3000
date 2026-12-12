@@ -13,5 +13,10 @@ fn main() {
         clv3000::agent::run_rtwatch(&args);
         return;
     }
+    // 监督进程：拉起真正的代理并在其崩溃/被杀后自动重启（见 `supervisor.rs`）。
+    if args.iter().any(|arg| arg == "--supervise") {
+        clv3000::supervisor::run();
+        return;
+    }
     clv3000::agent::run();
 }

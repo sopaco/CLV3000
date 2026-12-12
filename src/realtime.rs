@@ -978,6 +978,11 @@ impl Runner {
         run_plan(&plan)
             .map_err(|e| format!("Could not install the real-time protection service: {e}"))?;
 
+        // 这两个文件刚由（提权的）安装脚本写入。把它们纳入/刷新完整性基线，
+        // 否则下一次后台校验会把它们当成「外部创建」误报。
+        crate::selfprotect::record_written(&paths::realtime_service_unit());
+        crate::selfprotect::record_written(&crate::rtwatch::Paths::config());
+
         match wait_for_service_pid(Duration::from_secs(8)) {
             Some(pid) => {
                 self.pid = Some(pid);
@@ -1231,6 +1236,8 @@ impl Runner {
             if run_plan(&plan).is_err() {
                 return false;
             }
+            // unit 已被 stop 脚本移除：同步基线，避免校验把「缺失」误报成篡改。
+            crate::selfprotect::record_written(&paths::realtime_service_unit());
             self.pid = None;
             self.child = None;
             self.systemd = false;

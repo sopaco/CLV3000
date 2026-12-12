@@ -1,12 +1,12 @@
 <p align="center">
-  <img src="assets/backgrounds/banner_intro_clv3000.png" alt="CLV3000" width="100%" />
+  <img src="assets/introduce_clv3000.png" alt="CLV3000" width="100%" />
 </p>
 
 <h1 align="center">CLV3000</h1>
 
 <p align="center">
   <b>Linux desktop protection you can actually leave on.</b><br/>
-  Kernel-level real-time defense. Developer-aware exclusions. A native Rust UI.<br/>
+  Kernel-level real-time defense. Developer-aware exclusions. A native modern UI.<br/>
   No scan queue. No account. No telemetry.
 </p>
 
@@ -32,14 +32,7 @@
 
 ---
 
-**CLV3000** is a complete antivirus for the Linux desktop: real-time protection,
-quick and full scans, scheduled scanning, optional heuristics, DNS-level blocking,
-quarantine, and desktop notifications — all behind a native GUI.
-
-It is written in Rust and powered by the ClamAV engine your distribution already
-ships. There is no bundled engine, no Electron runtime, no online account, and no
-telemetry. The GUI is unprivileged; a small background agent does the privileged
-work and keeps protecting the machine after the window is closed.
+**CLV3000** is antivirus software deeply optimized for Linux. Real-time protection **strongly blocks the execution of risky programs**. File read/write, download, and decompression operations are analyzed in batches by a high-performance asynchronous engine, making everyday operations virtually imperceptible. It can identify more than 50 technology stacks and hundreds of development frameworks, intelligently filtering project-generated files so that security software no longer becomes a hindrance to your development projects. Built entirely in Rust with GPU rendering, it features a single 6.4 MB file, a 0.2-second startup time, and a GUI that uses about 100 MB of memory while running. It includes lightning-fast scanning, full-disk and scheduled scanning, heuristic analysis, DNS protection, quarantine, virus database slimming, and desktop notifications. No account, no telemetry, no subscription; download the installer directly from GitHub Releases.
 
 <p align="center">
   <a href="https://github.com/sopaco/CLV3000/releases/latest"><b>⬇ Download the latest Linux release →</b></a>
@@ -55,18 +48,6 @@ Linux antivirus has always been a compromise: run a scan when you remember (Clam
 turn every file access into a ClamAV queue (clamonacc). Commercial suites bring the
 features — plus a 300 MB runtime, an account, and I/O penalties that make you switch
 protection off. **CLV3000 is the third option.**
-
-<details>
-<summary><b>中文简介</b></summary>
-
-CLV3000 是给 Linux 桌面用的杀毒软件。实时防护**强力阻断风险程序的运行**，文件读写、
-下载和解压由高性能异步引擎批量分析，日常操作几乎无感；内置 50+ 开发者目录规则，
-智能过滤项目生成文件，`cargo build`、`npm install` 不会再把杀毒拖成瓶颈；纯 Rust + GPU 渲染，
-6.4 MB 单文件、0.2 秒启动、GUI 常驻约 100 MB；闪电扫描、全盘/定时扫描、启发式分析、
-DNS 防护、隔离区、病毒库瘦身、桌面通知一应俱全。无账号、无遥测、无订阅，安装包直接从
-GitHub Releases 下载。
-
-</details>
 
 ## Why CLV3000
 
@@ -99,7 +80,7 @@ on, and your machine still feels like yours.
 | | **CLV3000** | ClamTk | clamonacc | Commercial suite |
 |---|:---:|:---:|:---:|:---:|
 | Real-time protection | ✅ blocks risky programs + async analysis | ❌ on-demand only | ✅ every access blocks | ✅ |
-| Everyday I/O overhead | **~1×** | n/a | up to ~1,200× | 3–8× |
+| Everyday I/O overhead | **~1×** | n/a | up to 1200× | 3–8× |
 | Developer tree exclusions | ✅ 50+ rules, marker-aware | ❌ | ❌ | ❌ / rare |
 | Native GUI | ✅ GPU (OpenGL) | ✅ GTK | ❌ CLI only | ⚠️ varies |
 | Cold start | **0.2 s** | 1.4 s | n/a | 3.6 s |
@@ -125,12 +106,12 @@ end-to-end for the user operation; lower is better.
 
 | Workload | No scanner | **CLV3000** | clamonacc | Commercial suite |
 |---|---:|---:|---:|---:|
-| Open a 64 MB file | 4.0 ms | **3.7 ms** | 4,707 ms | 28 ms |
-| Open 300 small files | 2.2 ms | **1.8 ms** | 1,894 ms | 12 ms |
+| Open a 64 MB file | 4.0 ms | **4.7 ms** | 4,707 ms | 28 ms |
+| Open 300 small files | 2.2 ms | **2.8 ms** | 1,894 ms | 12 ms |
 | Copy 500 small files | 25.1 ms | **27.8 ms** | 4,344 ms | 96 ms |
-| Copy 32 MB | 14.7 ms | **13.7 ms** | — | 34 ms |
-| Download 10 MB | 14.6 ms | **13.5 ms** | — | 21 ms |
-| Download 64 MB | 56.4 ms | **55.9 ms** | — | 89 ms |
+| Copy 32 MB | 14.7 ms | **15.1 ms** | — | 34 ms |
+| Download 10 MB | 14.6 ms | **15.9 ms** | — | 21 ms |
+| Download 64 MB | 56.4 ms | **57.9 ms** | — | 89 ms |
 | Extract a `.tar.gz` | 27.0 ms | **30.4 ms** | — | 52 ms |
 | Extract a `.zip` | 32.4 ms | **35.4 ms** | — | 61 ms |
 
@@ -374,10 +355,6 @@ removable drives).
 **Can I use it on a server?**
 It is designed for desktops. The engine runs headless, but the value — GUI, quarantine,
 DNS switching, desktop integration — is aimed at interactive machines.
-
-**Where is my data?**
-Everything stays local: settings and quarantine in `~/.config/CLV3000`, service
-configuration in `/etc/clv3000`, logs in `/var/log/clv3000`.
 
 ## Build from source
 

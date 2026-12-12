@@ -20,8 +20,9 @@ use crate::localtime::Timestamp;
 use crate::paths;
 use crate::realtime::{self, Detection, RealtimeManager, SkipRecord, Status};
 use crate::scan::{self, IncompleteReason, ScanEvent, ScanKind, ScanTrigger, Threat};
+use crate::selfprotect::{RequestClass, TamperInfo};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -43,6 +44,8 @@ const AUTO_UPDATE_START_DELAY: Duration = Duration::from_secs(30);
 const AUTO_UPDATE_RETRY: Duration = Duration::from_secs(3600);
 /// 实时监控挂载表刷新周期（发现新插入的 U 盘）。
 const MOUNT_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+/// 关键文件完整性校验周期。只读几个小文件 + 两个二进制，60s 足够便宜。
+const INTEGRITY_INTERVAL: Duration = Duration::from_secs(60);
 
 // ───────────────────────────── IPC 协议 ─────────────────────────────
 
@@ -87,6 +90,25 @@ pub enum Request {
     Shutdown,
 }
 
+impl Request {
+    /// 请求的危险等级，供 IPC 对端鉴权使用（见 `selfprotect::policy`）。
+    ///
+    /// - 查询/订阅/扫描/更新：同用户即可；
+    /// - **停止实时防护 / 关停代理**：要求对端可执行文件受信，避免同用户下
+    ///   任意脚本把防护关掉。
+    fn class(&self) -> RequestClass {
+        match self {
+            Request::Ping | Request::Status | Request::Subscribe => RequestClass::ReadOnly,
+            Request::Shutdown => RequestClass::Destructive,
+            Request::Realtime {
+                action: RealtimeAction::Stop,
+                ..
+            } => RequestClass::Destructive,
+            _ => RequestClass::Control,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Response {
     Ok,
@@ -109,6 +131,9 @@ pub struct AgentStatus {
     pub scanning: Option<ScanRunning>,
     pub update_running: bool,
     pub db_version: Option<String>,
+    /// 关键文件被外部改动的记录。GUI 连接时通过 `Hello` 拿到当前集合。
+    #[serde(default)]
+    pub tamper: Vec<TamperInfo>,
 }
 
 /// 实时监控的只读快照：代理是唯一持有 `RealtimeManager` 的进程，GUI 通过它
@@ -190,6 +215,10 @@ pub enum AgentEvent {
     Toast(String),
     /// 代理不可达（GUI 订阅线程会每隔几秒重试）。
     Disconnected,
+    /// 关键文件被外部改动（config / autostart / 二进制 / unit 等）。
+    TamperDetected {
+        items: Vec<TamperInfo>,
+    },
 }
 
 // ───────────────────────────── 进程入口 ─────────────────────────────
@@ -262,6 +291,7 @@ fn bind_singleton() -> Option<UnixListener> {
     paths::ensure_dir(&dir);
     let sock = paths::agent_socket();
     if let Ok(listener) = UnixListener::bind(&sock) {
+        restrict_socket(&sock);
         let _ = listener.set_nonblocking(true);
         return Some(listener);
     }
@@ -271,8 +301,16 @@ fn bind_singleton() -> Option<UnixListener> {
     }
     let _ = std::fs::remove_file(&sock);
     let listener = UnixListener::bind(&sock).ok()?;
+    restrict_socket(&sock);
     let _ = listener.set_nonblocking(true);
     Some(listener)
+}
+
+/// 把 IPC socket 收紧到 0600：即使 `$XDG_RUNTIME_DIR` 权限异常，其他用户也
+/// 连不上代理。只靠目录权限是不够的（见 `selfprotect` 的对端认证）。
+fn restrict_socket(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
 }
 
 fn set_process_name() {
@@ -402,11 +440,27 @@ struct Agent {
     realtime_seen: HashMap<String, Instant>,
     last_snapshot: Option<RealtimeSnapshot>,
     last_mount_refresh: Option<Instant>,
+    /// 关键文件完整性校验的上次执行时刻；`None` 表示还没有校验过。
+    last_integrity_check: Option<Instant>,
+    /// 当前确认的篡改记录（随 `Hello`/`Status` 推给 GUI）。
+    tamper: Vec<TamperInfo>,
+    /// 已经告警过的篡改项，避免每轮重复弹通知。
+    tamper_seen: HashSet<String>,
     exit: bool,
 }
 
 impl Agent {
     fn new(listener: UnixListener) -> Self {
+        // 启动时先核对关键文件是否被外部改过：manifest 缺失会在这里建立基线。
+        // 结果随 `Hello` 一起给 GUI，避免用户错过启动阶段的告警。
+        let tamper = crate::selfprotect::verify_all();
+        if !tamper.is_empty() {
+            for item in &tamper {
+                log(&format!("integrity: {}", item.describe()));
+            }
+            crate::notify::send("CLV3000 integrity warning", &tamper[0].describe(), true);
+        }
+        let tamper_seen = tamper.iter().map(TamperInfo::key).collect();
         Self {
             listener,
             subscribers: Arc::new(Mutex::new(Vec::new())),
@@ -425,6 +479,9 @@ impl Agent {
             realtime_seen: HashMap::new(),
             last_snapshot: None,
             last_mount_refresh: None,
+            last_integrity_check: None,
+            tamper,
+            tamper_seen,
             exit: false,
         }
     }
@@ -438,6 +495,7 @@ impl Agent {
             self.poll_update();
             self.poll_version();
             self.poll_realtime();
+            self.poll_integrity();
             self.schedule_auto_tasks();
             if self.exit {
                 break;
@@ -469,6 +527,15 @@ impl Agent {
     }
 
     fn handle_connection(&mut self, stream: UnixStream) {
+        // 先认人再读内容：读不到对端凭据的连接直接拒绝，不解析任何请求。
+        let Some(peer) = crate::selfprotect::Peer::from_stream(&stream) else {
+            log("rejected IPC connection: peer credentials unavailable");
+            respond(
+                &stream,
+                &Response::Error("unauthorized: peer credentials unavailable".to_string()),
+            );
+            return;
+        };
         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
         let reader_stream = match stream.try_clone() {
             Ok(s) => s,
@@ -486,6 +553,13 @@ impl Agent {
                 return;
             }
         };
+        // 请求分级鉴权：停止实时防护 / 关停代理要求对端可执行文件受信，
+        // 挡住同用户下的临时脚本；其他请求只要求同用户。
+        if let Err(err) = peer.authorize(request.class()) {
+            log(&format!("rejected IPC request: {err}"));
+            respond(&stream, &Response::Error(format!("unauthorized: {err}")));
+            return;
+        }
         if matches!(request, Request::Subscribe) {
             self.handle_subscribe(stream);
             return;
@@ -596,7 +670,40 @@ impl Agent {
             scanning: self.scan.as_ref().map(|scan| scan.current.clone()),
             update_running: self.update_rx.is_some(),
             db_version: self.db_version.clone(),
+            tamper: self.tamper.clone(),
         }
+    }
+
+    /// 周期性核对关键文件。只有「新出现/新变化」的篡改项才告警，避免每轮
+    /// 重复弹通知；已修复的项会从去重集合里移除，将来再次被改还能再报。
+    fn poll_integrity(&mut self) {
+        if self
+            .last_integrity_check
+            .is_some_and(|at| at.elapsed() < INTEGRITY_INTERVAL)
+        {
+            return;
+        }
+        self.last_integrity_check = Some(Instant::now());
+
+        let items = crate::selfprotect::verify_all();
+        let current: HashSet<String> = items.iter().map(TamperInfo::key).collect();
+        self.tamper_seen.retain(|key| current.contains(key));
+
+        let fresh: Vec<TamperInfo> = items
+            .iter()
+            .filter(|item| self.tamper_seen.insert(item.key()))
+            .cloned()
+            .collect();
+        self.tamper = items;
+
+        if fresh.is_empty() {
+            return;
+        }
+        for item in &fresh {
+            log(&format!("integrity: {}", item.describe()));
+        }
+        crate::notify::send("CLV3000 integrity warning", &fresh[0].describe(), true);
+        self.broadcast(AgentEvent::TamperDetected { items: fresh });
     }
 
     // ── 配置 ─────────────────────────────────────────────────────────
