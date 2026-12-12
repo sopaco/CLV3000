@@ -1,11 +1,11 @@
 ---
 type: project
 project: clv3000
-title: clv3000
+title: CLV3000
 source: .
 ---
 
-# clv3000
+# CLV3000
 
 
 
@@ -19,50 +19,59 @@ source: .
 
 ## Structure
 
-  - packaging/
-    - build-deb.sh
-  - Cargo.toml
-  - LICENSE
-  - Cargo.lock
-  - build.rs
-  - README.md
-  - AGENTS.md
-  - assets/
-    - snapshots/
-    - backgrounds/
-    - icons/
-    - introduce_clv3000.png
-  - CLAUDE.md
+  - snap/
+    - local/
+    - snapcraft.yaml
   - src/
-    - notify.rs
-    - autostart.rs
+    - supervisor.rs
+    - sysmon.rs
+    - wakeup.rs
+    - agent.rs
+    - realtime_view.rs
+    - freshclam.rs
+    - realtime.rs
     - auto_scan.rs
+    - cli.rs
+    - agent_client.rs
+    - quarantine.rs
+    - clamav_info.rs
+    - config.rs
+    - rtwatch.rs
+    - lib.rs
+    - selfprotect.rs
+    - theme.rs
+    - single_instance.rs
+    - realtime_service.rs
+    - ftsfix.c
+    - bin/
+    - localtime.rs
+    - autostart.rs
+    - icon_data.rs
+    - securenet.rs
+    - about_dialog.rs
+    - paths.rs
+    - folder_picker.rs
+    - main.rs
+    - system_setup.rs
+    - scan/
+    - widgets.rs
+    - notify.rs
     - icons.rs
     - app/
-    - folder_picker.rs
-    - bin/
-    - config.rs
-    - lib.rs
-    - realtime.rs
-    - icon_data.rs
-    - sysmon.rs
-    - paths.rs
-    - theme.rs
-    - realtime_service.rs
-    - clamav_info.rs
-    - wakeup.rs
-    - scan/
-    - agent_client.rs
-    - freshclam.rs
-    - ftsfix.c
-    - about_dialog.rs
-    - realtime_view.rs
-    - localtime.rs
-    - main.rs
-    - agent.rs
-    - securenet.rs
-    - quarantine.rs
-    - system_setup.rs
-    - widgets.rs
-    - cli.rs
-    - single_instance.rs
+  - overlay/
+  - README.md
+  - CLAUDE.md
+  - assets/
+    - introduce_clv3000.png
+    - backgrounds/
+    - icons/
+    - snapshots/
+  - AGENTS.md
+  - tests/
+    - ftsfix_shim.rs
+  - packaging/
+    - build-deb.sh
+  - LICENSE
+  - build.rs
+  - Cargo.toml
+  - Cargo.lock
