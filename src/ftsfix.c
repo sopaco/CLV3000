@@ -19,8 +19,26 @@
  *
  * 修法：进程内 interpose `fts64_children()`（Ubuntu/Debian 的 clamonacc 用
  * LFS 版 fts，`nm -D /usr/sbin/clamonacc` 可见 `fts64_children@GLIBC_2.23`），
- * 把"stat 显示是目录的 FTS_NSOK 孩子"恢复成 FTS_D。只改目录；普通文件保持
- * FTS_NSOK，调用方原本就只认 FTS_D，行为不变。
+ * 把"stat 显示是目录的 FTS_NSOK 孩子"临时改成 FTS_D，并在**下一次
+ * `fts64_read()` / `fts64_set()` / `fts64_close()` 之前把它们改回 FTS_NSOK**。
+ * 只改目录；普通文件保持 FTS_NSOK，调用方原本就只认 FTS_D，行为不变。
+ *
+ * 为什么必须"改回去"（这也是本文件曾经写错的地方）：
+ *   glibc 的 `fts_read()` 与 `fts_children()` 共用同一批 `FTSENT64` 结构，
+ *   `fts_info` 同时是 fts 自己的状态位。如果只把孩子的 `fts_info` 改成
+ *   `FTS_D` 而不还原，`fts_read()` 会认为该子树"已处理"，**直接跳过整段
+ *   内容**——连文件带子目录一起漏掉。实测（同一棵 a/b/c 目录树）：不还原时
+ *   `fts_read()` 在根的直接子目录之后立刻返回 FTS_DP，`a/b`、`a/b/c` 及两级
+ *   下的文件全部不出现在遍历里；这正是 clamonacc 日志里
+ *   `could not add element to hash table for <深层目录>` / `issue when adding
+ *   watch` / 整棵监听根 `EINVAL` 的来源。更糟的是跨线程改写 glibc 内部结构
+ *   属于未定义行为，本机 12-11 有两次 `_usr_sbin_clamonacc` SIGSEGV core dump。
+ *   还原之后 `fts_read()` 面对的就是未打垫片时的状态，遍历与上游完全一致。
+ *
+ *   另一个看似更直观的写法——把 `fts_children()` 的链表浅拷贝一份再改副本
+ *   ——同样不可行：`FTSENT64.fts_name` 是内联的 `char[1]`，浅拷贝会截断文件
+ *   名，且 `fts_path` / `fts_statp` 仍指向 glibc 的缓冲区，调用方一旦在
+ *   `fts_read()` 之后使用就悬空。改完还原不产生任何新结构，也就没有这类风险。
  *
  * 为什么不用别的绕法：
  *   - 把每个子目录都塞进 `--watch-list` 没用：include 循环看到路径已在哈希里
@@ -43,32 +61,200 @@
 #include <dlfcn.h>
 #include <fts.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include <sys/stat.h>
 
 typedef FTSENT64 *(*fts64_children_fn)(FTS64 *, int);
+typedef FTSENT64 *(*fts64_read_fn)(FTS64 *);
+typedef int (*fts64_set_fn)(FTS64 *, FTSENT64 *, int);
+typedef int (*fts64_close_fn)(FTS64 *);
 
 static fts64_children_fn real_fts64_children;
+static fts64_read_fn real_fts64_read;
+static fts64_set_fn real_fts64_set;
+static fts64_close_fn real_fts64_close;
 
-FTSENT64 *fts64_children(FTS64 *ftsp, int options)
+/* 每个 FTS 句柄一份"被我们临时改成 FTS_D 的项"的记录。clamonacc 的 DDD 只
+ * 用一个句柄，但按句柄记录可以保证多句柄交错时也不会把 A 的表还原到 B 上。
+ * `__thread`：fts 调用是线程局部的，不同线程的记录互不可见。 */
+struct promoted {
+    FTS64 *ftsp;
+    FTSENT64 **ents;
+    size_t len;
+    size_t cap;
+    struct promoted *next;
+};
+
+static __thread struct promoted *promoted_list;
+
+static struct promoted *promoted_get(FTS64 *ftsp, int create)
+{
+    for (struct promoted *p = promoted_list; p != NULL; p = p->next) {
+        if (p->ftsp == ftsp) {
+            return p;
+        }
+    }
+    if (!create) {
+        return NULL;
+    }
+    struct promoted *p = calloc(1, sizeof *p);
+    if (p == NULL) {
+        return NULL;
+    }
+    p->ftsp = ftsp;
+    p->next = promoted_list;
+    promoted_list = p;
+    return p;
+}
+
+static void promoted_release(struct promoted *p)
+{
+    if (p == NULL) {
+        return;
+    }
+    /* 摘链后再释放，避免下一次 get 命中已释放的节点。 */
+    struct promoted **pp = &promoted_list;
+    while (*pp != NULL) {
+        if (*pp == p) {
+            *pp = p->next;
+            break;
+        }
+        pp = &(*pp)->next;
+    }
+    free(p->ents);
+    free(p);
+}
+
+/* 把临时提升成 FTS_D 的项还原成 FTS_NSOK。必须在 glibc 自己再次使用这些
+ * 结构之前调用（即 fts64_read / fts64_children / fts64_close 的入口），否则
+ * fts 状态机就会按"已访问过的目录"处理，导致子树被整个跳过。 */
+static void promoted_restore(FTS64 *ftsp)
+{
+    struct promoted *p = promoted_get(ftsp, 0);
+    if (p == NULL) {
+        return;
+    }
+    for (size_t i = 0; i < p->len; i++) {
+        /* 只还原我们改过的项：记录里只存 FTS_NSOK -> FTS_D 的目录。 */
+        if (p->ents[i]->fts_info == FTS_D) {
+            p->ents[i]->fts_info = FTS_NSOK;
+        }
+    }
+    /* 还原后这些指针随时可能被 glibc 释放，不能再留着。 */
+    promoted_release(p);
+}
+
+static int promoted_add(struct promoted *p, FTSENT64 *entry)
+{
+    if (p->len == p->cap) {
+        size_t cap = (p->cap == 0) ? 16 : p->cap * 2;
+        FTSENT64 **ents = realloc(p->ents, cap * sizeof *ents);
+        if (ents == NULL) {
+            return -1;
+        }
+        p->ents = ents;
+        p->cap = cap;
+    }
+    p->ents[p->len++] = entry;
+    return 0;
+}
+
+static int load_children(void)
 {
     if (real_fts64_children == NULL) {
         real_fts64_children =
             (fts64_children_fn)dlsym(RTLD_NEXT, "fts64_children");
-        if (real_fts64_children == NULL) {
-            return NULL;
-        }
+    }
+    return real_fts64_children != NULL;
+}
+
+static int load_read(void)
+{
+    if (real_fts64_read == NULL) {
+        real_fts64_read = (fts64_read_fn)dlsym(RTLD_NEXT, "fts64_read");
+    }
+    return real_fts64_read != NULL;
+}
+
+static int load_set(void)
+{
+    if (real_fts64_set == NULL) {
+        real_fts64_set = (fts64_set_fn)dlsym(RTLD_NEXT, "fts64_set");
+    }
+    return real_fts64_set != NULL;
+}
+
+static int load_close(void)
+{
+    if (real_fts64_close == NULL) {
+        real_fts64_close = (fts64_close_fn)dlsym(RTLD_NEXT, "fts64_close");
+    }
+    return real_fts64_close != NULL;
+}
+
+FTSENT64 *fts64_children(FTS64 *ftsp, int options)
+{
+    if (!load_children()) {
+        return NULL;
     }
 
+    /* 连续两次 children 调用时，先还原上一批，glibc 才敢复用那些结构。 */
+    promoted_restore(ftsp);
+
     FTSENT64 *head = real_fts64_children(ftsp, options);
+    if (head == NULL) {
+        return NULL;
+    }
+
+    struct promoted *p = promoted_get(ftsp, 1);
+    if (p == NULL) {
+        /* 分配失败就退回上游行为（子树会漏），至少不会破坏 fts 状态。 */
+        return head;
+    }
 
     for (FTSENT64 *entry = head; entry != NULL; entry = entry->fts_link) {
         /* 只修正"有 stat 结果且确实是目录"的项；statp 为空说明调用方用了
          * FTS_NOSTAT，那种情况下不越过 fts 的约定去猜类型。 */
         if (entry->fts_info == FTS_NSOK && entry->fts_statp != NULL &&
             S_ISDIR(entry->fts_statp->st_mode)) {
+            if (promoted_add(p, entry) != 0) {
+                /* 记不下来就不改，宁可漏一个子树也不要留下无法还原的状态。 */
+                continue;
+            }
             entry->fts_info = FTS_D;
         }
     }
 
     return head;
+}
+
+FTSENT64 *fts64_read(FTS64 *ftsp)
+{
+    if (!load_read()) {
+        return NULL;
+    }
+    /* 关键：glibc 的 fts_read 会把 fts_info 当作自己的状态位。先还原，它看到
+     * 的就是未打垫片时的数据，遍历不会提前剪枝。 */
+    promoted_restore(ftsp);
+    return real_fts64_read(ftsp);
+}
+
+int fts64_set(FTS64 *ftsp, FTSENT64 *cur, int options)
+{
+    /* fts_set 会重排/复用孩子项（FTS_SKIP、FTS_AGAIN），先把状态还原再交给
+     * glibc。clamonacc 本身不调用它，这里只是不让垫片成为潜在的悬空指针源。 */
+    promoted_restore(ftsp);
+    if (!load_set()) {
+        return 1;
+    }
+    return real_fts64_set(ftsp, cur, options);
+}
+
+int fts64_close(FTS64 *ftsp)
+{
+    promoted_restore(ftsp);
+    if (!load_close()) {
+        return -1;
+    }
+    return real_fts64_close(ftsp);
 }
