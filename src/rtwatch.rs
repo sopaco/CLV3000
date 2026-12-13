@@ -29,6 +29,7 @@
 use crate::config;
 use crate::paths;
 use crate::scan::cache::{self, ScanCache};
+use crate::scan::clamd;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
@@ -37,7 +38,7 @@ use std::io::{Read, Write};
 use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
-use std::os::unix::net::UnixStream;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
@@ -53,8 +54,19 @@ const DEFAULT_BATCH_WINDOW_MS: u64 = 150;
 const DEFAULT_BATCH_SIZE: usize = 256;
 const DEFAULT_SCAN_TIMEOUT_SECS: u64 = 300;
 /// 执行拦截的等待上限。比批量扫描短得多：clamd 卡住时不能把用户每一次
-/// `execve` 都挂满 5 分钟（按 fail-open 记错误并放行）。
-const DEFAULT_EXEC_TIMEOUT_SECS: u64 = 30;
+/// `execve` 都挂满几分钟（按 fail-open 记错误并放行）。配合工作线程池，
+/// 单个慢扫描不会再堵住后面的事件读取。
+const DEFAULT_EXEC_TIMEOUT_SECS: u64 = 10;
+/// 执行拦截工作队列上限。超过后立即 fail-open 放行并记错误——让用户进程
+/// 先跑起来，比把它挂在队列里更安全（也避免整个系统启动被卡死）。
+const EXEC_QUEUE_CAPACITY: usize = 512;
+/// 执行拦截工作线程数上限。执行扫描是 I/O 等待为主（读文件 + clamd），
+/// 少量线程就能同时推进多个启动；再多只会一起挤 clamd。
+const EXEC_WORKERS_MAX: usize = 4;
+/// 执行身份缓存（`(dev, ino)` → 结论）的条目上限与 TTL。只在进程内有效，
+/// 病毒库更新（`refresh_cache_if_db_changed`）会整体清空。
+const IDENTITY_CACHE_CAP: usize = 4096;
+const IDENTITY_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
 /// 同一路径+病毒名在日志里的去重窗口（代理侧还有一层去重）。
 const DETECTION_DEDUPE: Duration = Duration::from_secs(5);
 const SKIP_DEDUPE: Duration = Duration::from_secs(600);
@@ -69,6 +81,11 @@ const DB_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 const EVENT_QUEUE_CAPACITY: usize = 8192;
 /// 新目录队列上限。目录风暴同样必须有界，溢出后由补偿扫描重新挂标记。
 const DIR_QUEUE_CAPACITY: usize = 4096;
+/// 两次补偿扫描之间的最短间隔。溢出往往成串发生（一次风暴会让队列反复满），
+/// 每次溢出都立刻全量重走监听根，等于用 IO 风暴"补偿"事件风暴，反而把
+/// 队列压得更满。第一次溢出立即补偿，之后同一分钟内再溢出只置位、等冷却期
+/// 结束再补一次——丢事件是极端路径，一分钟的收敛延迟可以接受。
+const COMPENSATION_MIN_INTERVAL: Duration = Duration::from_secs(60);
 
 /// 由 `realtime_service::install_script` 以 root 写入的 TOML 配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -239,6 +256,7 @@ pub fn run(cfg: WatchConfig) -> Result<(), String> {
     let log = LogSink::open(&cfg.log)?;
     let (batch_tx, batch_rx) = sync_channel(EVENT_QUEUE_CAPACITY);
     let (dir_tx, dir_rx) = sync_channel(DIR_QUEUE_CAPACITY);
+    let (exec_tx, exec_rx) = sync_channel::<ExecJob>(EXEC_QUEUE_CAPACITY);
     let initial_db_files = db_files_for(&cfg);
     let cache = match (&cfg.cache_path, initial_db_files.is_empty()) {
         (Some(path), false) => {
@@ -257,8 +275,13 @@ pub fn run(cfg: WatchConfig) -> Result<(), String> {
         log,
         cache: Mutex::new(cache),
         batch_tx,
+        exec_tx,
+        inflight: Mutex::new(HashMap::new()),
+        identities: Mutex::new(IdentityCache::default()),
+        respond_lock: Mutex::new(()),
         dropped_events: AtomicU64::new(0),
         compensation_pending: AtomicBool::new(false),
+        compensation_last: Mutex::new(None),
         last_overflow_log: Mutex::new(None),
         detections: Mutex::new(HashMap::new()),
         skips: Mutex::new(HashMap::new()),
@@ -342,6 +365,20 @@ pub fn run(cfg: WatchConfig) -> Result<(), String> {
             .spawn(move || mark_loop(shared, dir_rx))
             .map_err(|e| format!("could not start directory marker: {e}"))?;
     }
+    {
+        // 执行拦截的工作线程池：fanotify 读取线程只负责分发，单个慢扫描不会
+        // 再堵住后续事件（见 `Shared::dispatch_exec`）。
+        let workers = exec_worker_count();
+        let rx = Arc::new(Mutex::new(exec_rx));
+        for i in 0..workers {
+            let shared = shared.clone();
+            let rx = Arc::clone(&rx);
+            std::thread::Builder::new()
+                .name(format!("clv3000-rtwatch-exec-{i}"))
+                .spawn(move || exec_worker_loop(shared, rx))
+                .map_err(|e| format!("could not start exec scan worker: {e}"))?;
+        }
+    }
 
     shared.log.info(&format!(
         "real-time watcher started (pid {}, {} roots, {} name exclusions)",
@@ -362,10 +399,21 @@ struct Shared {
     log: LogSink,
     cache: Mutex<Option<ScanCache>>,
     batch_tx: SyncSender<PathBuf>,
+    /// 执行拦截的扫描队列：由工作线程池消费（见 [`Shared::dispatch_exec`]）。
+    exec_tx: SyncSender<ExecJob>,
+    /// 同一文件（完整身份相同）正在被扫描时，并发的 `execve` 等同一个结论，
+    /// 不重复哈希/重复请求 clamd。
+    inflight: Mutex<HashMap<cache::FileStamp, Arc<Inflight>>>,
+    /// 文件身份 → 执行结论。命中时一次 `fstat` 即可放行。
+    identities: Mutex<IdentityCache>,
+    /// fanotify 回复（16 字节 `write`）会从多个工作线程并发发出，串行化。
+    respond_lock: Mutex<()>,
     /// 队列满时丢弃的事件数（只增，补偿扫描启动时清零）。
     dropped_events: AtomicU64,
     /// 需要补偿扫描：有事件/目录因队列满被丢弃。由扫描线程在空闲时消费。
     compensation_pending: AtomicBool,
+    /// 上次补偿扫描开始的时刻，用于冷却期判定。
+    compensation_last: Mutex<Option<Instant>>,
     /// 溢出日志限流，避免风暴期间每丢一条就写一行。
     last_overflow_log: Mutex<Option<Instant>>,
     detections: Mutex<HashMap<String, Instant>>,
@@ -403,6 +451,95 @@ fn trust_from_result(result: String) -> Trust {
     }
 }
 
+/// 执行拦截的"文件身份"快路径：完整 [`FileStamp`] → 上次的结论。
+///
+/// 执行是唯一会阻断用户的路径，所以不能只信 `(size, mtime)`（用户态可伪造）。
+/// `FileStamp` 里的 `ctime` 由内核在 inode 变更时写入、用户态无法设置，写入 /
+/// 替换 / 改权限都会让它变化；`(dev, ino)` 则区分"同名文件被删掉重建"。
+/// 命中时一次 `fstat` 就能放行，不必重读并哈希整个可执行文件。
+///
+/// 只在进程内有效：病毒库更新会清空；TTL 兜底粗粒度时间戳文件系统（vfat 的
+/// `ctime` 分辨率通常 2 秒）上的极端情况。
+struct IdentityEntry {
+    stamp: cache::FileStamp,
+    trust: Trust,
+    hash: String,
+    at: Instant,
+}
+
+#[derive(Default)]
+struct IdentityCache {
+    map: HashMap<(u64, u64), IdentityEntry>,
+}
+
+impl IdentityCache {
+    fn get(&mut self, stamp: &cache::FileStamp) -> Option<(Trust, String)> {
+        let key = stamp.key();
+        let expired = self
+            .map
+            .get(&key)
+            .is_some_and(|e| e.at.elapsed() > IDENTITY_TTL);
+        if expired {
+            self.map.remove(&key);
+            return None;
+        }
+        let entry = self.map.get(&key)?;
+        if entry.stamp != *stamp {
+            return None;
+        }
+        Some((entry.trust.clone(), entry.hash.clone()))
+    }
+
+    fn put(&mut self, stamp: cache::FileStamp, trust: Trust, hash: &str) {
+        self.map.insert(
+            stamp.key(),
+            IdentityEntry {
+                stamp,
+                trust,
+                hash: hash.to_string(),
+                at: Instant::now(),
+            },
+        );
+        if self.map.len() > IDENTITY_CACHE_CAP {
+            let now = Instant::now();
+            self.map
+                .retain(|_, e| now.duration_since(e.at) <= IDENTITY_TTL);
+            if self.map.len() > IDENTITY_CACHE_CAP {
+                let mut order: Vec<((u64, u64), Instant)> =
+                    self.map.iter().map(|(k, e)| (*k, e.at)).collect();
+                order.sort_by_key(|(_, at)| *at);
+                for (key, _) in order
+                    .into_iter()
+                    .take(self.map.len().saturating_sub(IDENTITY_CACHE_CAP / 2))
+                {
+                    self.map.remove(&key);
+                }
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+}
+
+/// 同一个文件（完整身份相同）正在被扫描时的占位。并发的 `execve` 等待同一个
+/// 结论，而不是各自哈希 + 各发一次 clamd 请求。
+struct Inflight {
+    done: Mutex<Option<bool>>,
+    cv: std::sync::Condvar,
+}
+
+struct ExecJob {
+    fd: RawFd,
+    path: PathBuf,
+}
+
 impl Shared {
     fn max_file_size(&self) -> u64 {
         self.cfg.max_file_size
@@ -410,7 +547,7 @@ impl Shared {
 
     /// 查询信任缓存。返回 `(结论, 已知内容哈希)`；未命中时哈希可能是刚算出来的，
     /// 扫描完成后直接复用，避免再读一遍文件。
-    fn trust(&self, path: &Path, size: u64, mtime_ns: i128) -> (Trust, Option<String>) {
+    fn trust(&self, path: &Path, stamp: &cache::FileStamp) -> (Trust, Option<String>) {
         let key = path.to_string_lossy().to_string();
         let mut known = None;
         {
@@ -418,7 +555,7 @@ impl Shared {
             let Some(cache) = guard.as_mut() else {
                 return (Trust::Unknown, None);
             };
-            if let Some(hash) = cache.quick_hash(&key, size, mtime_ns) {
+            if let Some(hash) = cache.quick_hash(&key, stamp) {
                 if let Some(result) = cache.lookup(&hash) {
                     return (trust_from_result(result), Some(hash));
                 }
@@ -431,14 +568,14 @@ impl Shared {
             // 查缓存并宣布当前路径干净（否则替换后的文件会被直接放行）。
             let unchanged = std::fs::metadata(path)
                 .ok()
-                .is_some_and(|m| m.is_file() && m.len() == size && cache::mtime_ns(&m) == mtime_ns);
+                .is_some_and(|m| m.is_file() && cache::stamp_of(&m) == *stamp);
             if !unchanged {
                 return (Trust::Unknown, None);
             }
             if let Some(hash) = &known {
                 let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(cache) = guard.as_mut() {
-                    cache.remember_path_hash(&key, size, mtime_ns, hash);
+                    cache.remember_path_hash(&key, *stamp, hash);
                     if let Some(result) = cache.lookup(hash) {
                         return (trust_from_result(result), known);
                     }
@@ -448,10 +585,9 @@ impl Shared {
         (Trust::Unknown, known)
     }
 
-    /// 只按**内容哈希**查缓存。执行拦截用它，而不是 `trust` 的路径快查：
-    /// 路径快查只看 `(size, mtime)`，而这两项用户都能改（`touch -d` + 等长
-    /// 改写），可用来把"上次判定为 clean"套到新内容上。执行是唯一会阻断用户
-    /// 的路径，必须基于真实内容判定。
+    /// 只按**内容哈希**查缓存。执行拦截用它，而不是按路径的快查：路径快查
+    /// 依赖文件身份（`ctime` 已经挡掉大部分伪造，但仍受粗粒度时间戳限制），
+    /// 执行是唯一会阻断用户的路径，能用真实内容哈希时优先用它。
     fn lookup_hash(&self, hash: &str) -> Trust {
         let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         match guard.as_mut().and_then(|cache| cache.lookup(hash)) {
@@ -460,18 +596,71 @@ impl Shared {
         }
     }
 
-    fn record(&self, path: &Path, size: u64, mtime_ns: i128, hash: Option<&str>, result: &str) {
+    /// 按路径 + 文件身份取上次算出的内容哈希（不读文件）。
+    fn path_hash(&self, path: &Path, stamp: &cache::FileStamp) -> Option<String> {
+        let key = path.to_string_lossy().to_string();
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_mut()
+            .and_then(|cache| cache.quick_hash(&key, stamp))
+    }
+
+    fn record(&self, path: &Path, stamp: cache::FileStamp, hash: Option<&str>, result: &str) {
         let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let Some(cache) = guard.as_mut() else {
             return;
         };
         if let Some(hash) = hash {
             cache.insert(hash, result);
-            cache.remember_path_hash(&path.to_string_lossy(), size, mtime_ns, hash);
+            cache.remember_path_hash(&path.to_string_lossy(), stamp, hash);
         }
     }
 
-    /// 扫描完成后才落缓存：先确认文件的 `(size, mtime)` 与扫描前一致。
+    /// 执行拦截的身份快照查询 / 写入。都只占锁极短时间（纯哈希表操作），
+    /// 绝不在这里做 I/O。
+    fn identity_get(&self, stamp: &cache::FileStamp) -> Option<(Trust, String)> {
+        let mut guard = self.identities.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get(stamp)
+    }
+
+    fn identity_put(&self, stamp: cache::FileStamp, trust: Trust, hash: &str) {
+        let mut guard = self.identities.lock().unwrap_or_else(|e| e.into_inner());
+        guard.put(stamp, trust, hash);
+    }
+
+    /// 把权限事件交给工作线程池，立刻回到事件循环继续读内核队列。
+    ///
+    /// 旧实现直接在 `fanotify_loop` 里同步扫描：一个慢扫描（最长
+    /// `exec_timeout_secs`）期间**所有** fanotify 事件都不再被读取，其它被
+    /// 拦截的 `execve` 一起排队，队列满后还会触发整个监听根的补偿扫描。
+    /// 队列满或线程已退出时立即 fail-open 放行并记错误——不能让用户进程
+    /// 无限期挂着，也不能把"未扫描"静默当干净。
+    fn dispatch_exec(&self, fd: RawFd, path: PathBuf) {
+        match self.exec_tx.try_send(ExecJob { fd, path }) {
+            Ok(()) => {}
+            Err(TrySendError::Full(job)) => {
+                self.log.error(&format!(
+                    "exec scan queue full; allowed {} unscanned",
+                    job.path.display()
+                ));
+                // 放行不能等于不管：排进异步批量扫描，之后一定会被扫到。
+                self.enqueue_path(job.path);
+                respond(self, job.fd, libc::FAN_ALLOW);
+                close_fd(job.fd);
+            }
+            Err(TrySendError::Disconnected(job)) => {
+                self.log.error(&format!(
+                    "exec scan worker stopped; allowed {} unscanned",
+                    job.path.display()
+                ));
+                self.enqueue_path(job.path);
+                respond(self, job.fd, libc::FAN_ALLOW);
+                close_fd(job.fd);
+            }
+        }
+    }
+
+    /// 扫描完成后才落缓存：先确认文件的完整身份（含 `ctime`）与扫描前一致。
     ///
     /// 扫描与哈希之间存在时间窗口（批量扫描尤其明显）：文件如果在中间被替换，
     /// 把"旧内容的结论"记到"新内容的哈希"上，后续执行就会被错误放行。
@@ -480,22 +669,37 @@ impl Shared {
         let Ok(meta) = std::fs::metadata(&file.path) else {
             return;
         };
-        if !meta.is_file() || meta.len() != file.size || cache::mtime_ns(&meta) != file.mtime_ns {
+        if !meta.is_file() || cache::stamp_of(&meta) != file.stamp {
             return;
         }
-        self.record(
-            &file.path,
-            file.size,
-            file.mtime_ns,
-            file.hash.as_deref(),
-            result,
-        );
+        self.record(&file.path, file.stamp, file.hash.as_deref(), result);
     }
 
+    /// 落盘：文本在锁内准备、磁盘写入在锁外完成。这样 20 万条、几十 MB 的
+    /// 重写不会占着执行拦截要用的同一把锁（旧实现每 30 秒无条件重写一次）。
     fn save_cache(&self) {
-        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cache) = guard.as_mut() {
-            cache.save();
+        let persist = {
+            let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_mut().and_then(|cache| cache.prepare_save())
+        };
+        let Some(persist) = persist else {
+            return;
+        };
+        // 增量模式下这里只追加几条新记录；只有淘汰/压缩时才重写整份文件。
+        let written = persist.write();
+        {
+            let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cache) = guard.as_mut() {
+                if written {
+                    persist.commit(cache);
+                } else {
+                    persist.restore(cache);
+                }
+            }
+        }
+        if !written {
+            self.log
+                .error("could not persist the real-time trust cache; will retry");
         }
     }
 
@@ -518,6 +722,11 @@ impl Shared {
         if stale {
             *guard = Some(ScanCache::open_for_files(cache_path, &files));
             drop(guard);
+            // 身份快照同样绑定病毒库版本：新签名必须有机会重新判定这些文件。
+            self.identities
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
             self.log
                 .info("virus database changed; real-time trust cache reloaded");
         }
@@ -623,6 +832,9 @@ impl Shared {
         let payload = serde_json::json!({
             "path": path.to_string_lossy(),
             "reason": reason,
+            // 读取端据此丢弃很久以前的记录：日志是追加式的，代理每次重启
+            // 都从开头补读，没有时间戳就会把陈年警告当成当前问题。
+            "ts": now_secs(),
         });
         self.log.line(&format!("CLV3000-SKIP {payload}"));
     }
@@ -631,6 +843,7 @@ impl Shared {
         let payload = serde_json::json!({
             "path": path.to_string_lossy(),
             "reason": reason,
+            "ts": now_secs(),
         });
         self.log.line(&format!("CLV3000-ERROR {payload}"));
     }
@@ -1106,17 +1319,9 @@ fn handle_metadata(shared: &Arc<Shared>, meta: &libc::fanotify_event_metadata) {
     }
 
     if perm {
-        let allow = scan_for_exec(shared, fd, &path);
-        respond(
-            shared,
-            fd,
-            if allow {
-                libc::FAN_ALLOW
-            } else {
-                libc::FAN_DENY
-            },
-        );
-        close_fd(fd);
+        // 扫描与回复都交给工作线程池（事件 fd 的所有权也随之转移），
+        // 读取线程立刻回到内核队列，不再被单个慢扫描堵住。
+        shared.dispatch_exec(fd, path);
         return;
     }
 
@@ -1164,6 +1369,11 @@ fn close_fd(fd: RawFd) {
 /// **fanotify 实例 fd**；把两者搞混会让内核永远收不到回复，被拦截的进程
 /// 会一直挂住（本文件最早一版就踩过这个坑）。
 fn respond(shared: &Shared, event_fd: RawFd, response: u32) {
+    // 多个执行工作线程会并发回复；16 字节的 write 串行化，避免交错。
+    let _guard = shared
+        .respond_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let resp = libc::fanotify_response {
         fd: event_fd,
         response,
@@ -1201,19 +1411,51 @@ fn respond(shared: &Shared, event_fd: RawFd, response: u32) {
 
 // ───────────────────────────── 扫描：执行拦截 ─────────────────────────────
 
-/// 返回 `true` 表示允许执行。
+/// 执行拦截工作线程数：留一个核给前台，最多 `EXEC_WORKERS_MAX` 个。
+fn exec_worker_count() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get().saturating_sub(1).clamp(2, EXEC_WORKERS_MAX))
+        .unwrap_or(2)
+}
+
+fn exec_worker_loop(shared: Arc<Shared>, rx: Arc<Mutex<Receiver<ExecJob>>>) {
+    loop {
+        // 只在 `recv` 这一小段时间持锁：拿到事件后立刻释放，由当前线程完成
+        // 扫描/回复，其它 worker 可以继续取下一个事件。
+        let job = {
+            let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
+            guard.recv()
+        };
+        let Ok(job) = job else {
+            return;
+        };
+        let allow = scan_for_exec(&shared, job.fd, &job.path);
+        respond(
+            &shared,
+            job.fd,
+            if allow {
+                libc::FAN_ALLOW
+            } else {
+                libc::FAN_DENY
+            },
+        );
+        close_fd(job.fd);
+    }
+}
+
+/// 返回 `true` 表示允许执行。运行在工作线程里，不阻塞 fanotify 读取线程。
 fn scan_for_exec(shared: &Arc<Shared>, fd: RawFd, path: &Path) -> bool {
     // 用**事件 fd** 的 fstat，而不是按路径 stat：路径在事件与处理之间可能被
     // 替换/删除（TOCTOU），按路径看到的可能是另一个文件。实际交给 clamd 的
     // 也是这个 fd 的内容。
-    let Some((size, mtime)) = fd_stat(fd) else {
+    let Some(stamp) = fd_stamp(fd) else {
         shared.log_error(path, "could not stat before exec");
         return true;
     };
-    if size == 0 {
+    if stamp.size == 0 {
         return true;
     }
-    if size > shared.max_file_size() {
+    if stamp.size > shared.max_file_size() {
         shared.log_skip(
             path,
             &format!(
@@ -1224,13 +1466,29 @@ fn scan_for_exec(shared: &Arc<Shared>, fd: RawFd, path: &Path) -> bool {
         return true;
     }
 
-    // 先按内容哈希查缓存（读的是**事件 fd**，不是路径，避免路径被替换的
-    // TOCTOU）。命中 clean 就不再连 clamd：这是"重复执行同一个已扫过的程序"
-    // 的主要快路径。
-    if let Some(hash) = hash_fd(fd) {
-        match shared.lookup_hash(&hash) {
-            Trust::Clean => return true,
+    // 快路径 1：同一文件身份（含 ctime）已经有结论。命中时一次 fstat 即可放行，
+    // 不读文件、不连 clamd——重复执行同一个已扫过的程序走的就是这条路。
+    if let Some((trust, _hash)) = shared.identity_get(&stamp) {
+        return match trust {
+            Trust::Clean => true,
             Trust::Infected(virus) => {
+                shared.log_detection(path, &virus);
+                false
+            }
+            Trust::Unknown => true,
+        };
+    }
+
+    // 快路径 2：异步批量扫描阶段已经给这个路径算过哈希，且文件身份未变。
+    // 不读文件就能拿到已知内容哈希，走内容缓存做判定。
+    if let Some(hash) = shared.path_hash(path, &stamp) {
+        match shared.lookup_hash(&hash) {
+            Trust::Clean => {
+                shared.identity_put(stamp, Trust::Clean, &hash);
+                return true;
+            }
+            Trust::Infected(virus) => {
+                shared.identity_put(stamp, Trust::Infected(virus.clone()), &hash);
                 shared.log_detection(path, &virus);
                 return false;
             }
@@ -1242,32 +1500,104 @@ fn scan_for_exec(shared: &Arc<Shared>, fd: RawFd, path: &Path) -> bool {
         shared.log_error(path, "no clamd socket configured; exec allowed unscanned");
         return true;
     };
-    match scan_fd_instream(
-        socket,
-        fd,
-        Duration::from_secs(shared.cfg.exec_timeout_secs.max(1)),
-    ) {
-        // 哈希与交给 clamd 的字节来自同一次读取：记下的 `hash → result`
-        // 一定对应真实扫描过的内容（不受扫描期间替换影响）。
-        Ok((ScanResult::Clean, hash)) => {
-            shared.record(path, size, mtime, Some(&hash), "clean");
-            true
+    let timeout = Duration::from_secs(shared.cfg.exec_timeout_secs.max(1));
+
+    // 慢路径：只读一遍文件（INSTREAM 流式发送，同时算哈希），并让同身份并发
+    // 的 `execve` 等同一个结论。旧实现先整份 BLAKE3 再 INSTREAM，读两遍。
+    exec_with_dedupe(shared, stamp, path, || {
+        match scan_fd_instream(socket, fd, timeout) {
+            // 哈希与交给 clamd 的字节来自同一次读取：记下的 `hash → result`
+            // 一定对应真实扫描过的内容（不受扫描期间替换影响）。
+            Ok((ScanResult::Clean, hash)) => {
+                shared.record(path, stamp, Some(&hash), "clean");
+                shared.identity_put(stamp, Trust::Clean, &hash);
+                true
+            }
+            Ok((ScanResult::Infected(virus), hash)) => {
+                shared.record(path, stamp, Some(&hash), &virus);
+                shared.identity_put(stamp, Trust::Infected(virus.clone()), &hash);
+                shared.log_detection(path, &virus);
+                false
+            }
+            Err(err) => {
+                shared.log_error(path, &format!("exec scan failed: {err}; allowed"));
+                // 失败放行后仍要补扫：把路径交给异步批量扫描，不能就此当干净。
+                shared.enqueue_path(path.to_path_buf());
+                true
+            }
         }
-        Ok((ScanResult::Infected(virus), hash)) => {
-            shared.record(path, size, mtime, Some(&hash), &virus);
-            shared.log_detection(path, &virus);
-            false
-        }
-        Err(err) => {
-            shared.log_error(path, &format!("exec scan failed: {err}; allowed"));
-            true
-        }
-    }
+    })
 }
 
-/// 读事件 fd 的 `(大小, mtime 纳秒)`，只接受普通文件。用 `fstat` 而不是按路径
-/// `stat`：执行拦截必须判定**真正被打开的那个文件**。
-fn fd_stat(fd: RawFd) -> Option<(u64, i128)> {
+/// 同一文件身份只扫描一次：leader 真正扫描，其余并发执行等待它的结论。
+///
+/// 注意 `Inflight` 以**完整身份**为键：等待者自己的 fstat 必须与 leader 一致
+/// 才会加入，文件在期间被改写（ctime 变化）时各自重新扫描，不会共享错误结论。
+fn exec_with_dedupe<F>(shared: &Shared, stamp: cache::FileStamp, path: &Path, scan: F) -> bool
+where
+    F: FnOnce() -> bool,
+{
+    let (inflight, leader) = {
+        let mut map = shared.inflight.lock().unwrap_or_else(|e| e.into_inner());
+        match map.get(&stamp) {
+            Some(existing) => (Arc::clone(existing), false),
+            None => {
+                let fresh = Arc::new(Inflight {
+                    done: Mutex::new(None),
+                    cv: std::sync::Condvar::new(),
+                });
+                map.insert(stamp, Arc::clone(&fresh));
+                (fresh, true)
+            }
+        }
+    };
+
+    if !leader {
+        let timeout = Duration::from_secs(shared.cfg.exec_timeout_secs.max(1) + 1);
+        let started = Instant::now();
+        let mut done = inflight.done.lock().unwrap_or_else(|e| e.into_inner());
+        while done.is_none() {
+            let elapsed = started.elapsed();
+            if elapsed >= timeout {
+                // 等不到结论：fail-open 放行，但必须留痕，不能假装扫过。
+                // 排进异步扫描，保证这个文件最终仍会被扫一遍。
+                shared.log_error(
+                    path,
+                    "timed out waiting for a concurrent exec scan; allowed",
+                );
+                shared.enqueue_path(path.to_path_buf());
+                return true;
+            }
+            let (guard, _) = inflight
+                .cv
+                .wait_timeout(done, timeout - elapsed)
+                .unwrap_or_else(|e| e.into_inner());
+            done = guard;
+        }
+        return (*done).unwrap_or(true);
+    }
+
+    let allow = scan();
+
+    {
+        let mut done = inflight.done.lock().unwrap_or_else(|e| e.into_inner());
+        *done = Some(allow);
+    }
+    inflight.cv.notify_all();
+    {
+        // 只移除自己这一条：期间若同 inode 的新内容重新登记了新的 leader，
+        // 不能把别人的占位删掉。
+        let mut map = shared.inflight.lock().unwrap_or_else(|e| e.into_inner());
+        if map.get(&stamp).is_some_and(|f| Arc::ptr_eq(f, &inflight)) {
+            map.remove(&stamp);
+        }
+    }
+    allow
+}
+
+/// 读事件 fd 的文件身份（dev/ino/size/mtime/ctime），只接受普通文件。
+/// 用 `fstat` 而不是按路径 `stat`：执行拦截必须判定**真正被打开的那个文件**。
+fn fd_stamp(fd: RawFd) -> Option<cache::FileStamp> {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(fd, &mut st) } != 0 {
         return None;
@@ -1275,33 +1605,13 @@ fn fd_stat(fd: RawFd) -> Option<(u64, i128)> {
     if st.st_mode & libc::S_IFMT != libc::S_IFREG {
         return None;
     }
-    let mtime = (st.st_mtime as i128) * 1_000_000_000 + st.st_mtime_nsec as i128;
-    Some((st.st_size as u64, mtime))
-}
-
-/// 用 BLAKE3 计算执行事件 fd 的内容哈希。`pread` 不改变 fd 偏移，后面的
-/// INSTREAM 仍从文件头开始读。
-fn hash_fd(fd: RawFd) -> Option<String> {
-    let mut hasher = blake3::Hasher::new();
-    let mut buf = vec![0u8; 256 * 1024];
-    let mut offset = 0i64;
-    loop {
-        let n = unsafe { libc::pread(fd, buf.as_mut_ptr().cast(), buf.len(), offset) };
-        if n < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return None;
-        }
-        if n == 0 {
-            break;
-        }
-        let n = n as usize;
-        hasher.update(&buf[..n]);
-        offset += n as i64;
-    }
-    Some(hasher.finalize().to_hex().to_string())
+    Some(cache::FileStamp {
+        dev: st.st_dev as u64,
+        ino: st.st_ino as u64,
+        size: st.st_size as u64,
+        mtime_ns: (st.st_mtime as i128) * 1_000_000_000 + st.st_mtime_nsec as i128,
+        ctime_ns: (st.st_ctime as i128) * 1_000_000_000 + st.st_ctime_nsec as i128,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1315,73 +1625,40 @@ fn scan_fd_instream(
     fd: RawFd,
     timeout: Duration,
 ) -> Result<(ScanResult, String), String> {
-    let mut stream = UnixStream::connect(socket)
-        .map_err(|e| format!("could not connect to {}: {e}", socket.display()))?;
-    stream
-        .set_read_timeout(Some(timeout))
-        .map_err(|e| format!("could not set scan timeout: {e}"))?;
-    stream
-        .set_write_timeout(Some(timeout))
-        .map_err(|e| format!("could not set scan timeout: {e}"))?;
-    stream
-        .write_all(b"zINSTREAM\0")
-        .map_err(|e| format!("clamd INSTREAM write failed: {e}"))?;
-
-    let mut hasher = blake3::Hasher::new();
-    let mut buf = vec![0u8; 256 * 1024];
-    let mut offset = 0i64;
-    loop {
-        let n =
-            unsafe { libc::pread(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), offset) };
-        if n < 0 {
-            return Err(format!(
-                "could not read file for scan: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        if n == 0 {
-            break;
-        }
-        let n = n as usize;
-        hasher.update(&buf[..n]);
-        stream
-            .write_all(&(n as u32).to_be_bytes())
-            .and_then(|_| stream.write_all(&buf[..n]))
-            .map_err(|e| format!("clamd INSTREAM write failed: {e}"))?;
-        offset += n as i64;
-    }
-    stream
-        .write_all(&[0, 0, 0, 0])
-        .and_then(|_| stream.flush())
-        .map_err(|e| format!("clamd INSTREAM finalize failed: {e}"))?;
-
-    let mut response = Vec::new();
-    let mut byte = [0u8; 1];
-    while response.len() < 8192 {
-        let n = stream
-            .read(&mut byte)
-            .map_err(|e| format!("clamd INSTREAM read failed: {e}"))?;
-        if n == 0 || byte[0] == 0 {
-            break;
-        }
-        response.push(byte[0]);
-    }
-    let hash = hasher.finalize().to_hex().to_string();
-    parse_clamd_response(&String::from_utf8_lossy(&response)).map(|result| (result, hash))
+    let mut reader = PreadReader { fd, offset: 0 };
+    // 执行拦截没有"用户取消"的概念：超时由 `timeout` 负责。
+    static NO_CANCEL: AtomicBool = AtomicBool::new(false);
+    let (verdict, hash) = clamd::scan_reader(socket, &mut reader, timeout, &NO_CANCEL)?;
+    let result = match verdict {
+        clamd::StreamVerdict::Clean => ScanResult::Clean,
+        clamd::StreamVerdict::Infected(virus) => ScanResult::Infected(virus),
+    };
+    Ok((result, hash))
 }
 
-fn parse_clamd_response(text: &str) -> Result<ScanResult, String> {
-    let text = text.trim();
-    if text == "stream: OK" {
-        return Ok(ScanResult::Clean);
+/// 从固定偏移顺序读取一个 fd（`pread`），用于把执行事件的文件描述符喂给
+/// clamd 的 `INSTREAM`：不移动共享文件偏移，也不受其它读者影响。
+struct PreadReader {
+    fd: RawFd,
+    offset: i64,
+}
+
+impl Read for PreadReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = unsafe {
+            libc::pread(
+                self.fd,
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len(),
+                self.offset,
+            )
+        };
+        if n < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        self.offset += n as i64;
+        Ok(n as usize)
     }
-    if let Some(virus) = text
-        .strip_prefix("stream: ")
-        .and_then(|rest| rest.strip_suffix(" FOUND"))
-    {
-        return Ok(ScanResult::Infected(virus.to_string()));
-    }
-    Err(text.to_string())
 }
 
 // ───────────────────────────── 异步批量扫描 ─────────────────────────────
@@ -1454,13 +1731,33 @@ fn batch_loop(shared: Arc<Shared>, rx: Receiver<PathBuf>) {
                 }
                 // 有事件/目录因队列满被丢弃：在空闲时补一次扫描。这是"有界
                 // 队列"的代价，但也是唯一能保证丢弃不等于漏扫的办法。
-                if shared.compensation_pending.swap(false, Ordering::Relaxed) {
-                    let dropped = shared.dropped_events.swap(0, Ordering::Relaxed);
-                    shared.log.info(&format!(
-                        "compensating scan for {dropped} event(s) dropped from the real-time queue"
-                    ));
-                    compensate(&shared, &mut pending, &mut queued, &mut retry);
-                    last_flush = Instant::now();
+                //
+                // 冷却期内的溢出只保留 `compensation_pending`，不立刻再走一
+                // 遍监听根：风暴期间每个 1 秒空闲都全量遍历，会让补偿扫描
+                // 本身成为新的负载来源。等待期间的丢弃事件照常累计，冷却期
+                // 结束后一次扫掉。
+                if shared.compensation_pending.load(Ordering::Relaxed) {
+                    let now = Instant::now();
+                    let due = {
+                        let mut last = shared
+                            .compensation_last
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let due = compensation_due(*last, now, COMPENSATION_MIN_INTERVAL);
+                        if due {
+                            *last = Some(now);
+                        }
+                        due
+                    };
+                    if due {
+                        shared.compensation_pending.store(false, Ordering::Relaxed);
+                        let dropped = shared.dropped_events.swap(0, Ordering::Relaxed);
+                        shared.log.info(&format!(
+                            "compensating scan for {dropped} event(s) dropped from the real-time queue"
+                        ));
+                        compensate(&shared, &mut pending, &mut queued, &mut retry);
+                        last_flush = Instant::now();
+                    }
                 }
                 if last_save.elapsed() >= CACHE_SAVE_INTERVAL {
                     last_save = Instant::now();
@@ -1506,6 +1803,11 @@ fn batch_loop(shared: Arc<Shared>, rx: Receiver<PathBuf>) {
             }
         }
     }
+}
+
+/// 冷却期判定：首次溢出（`last == None`）立即补偿，之后必须间隔 `interval`。
+fn compensation_due(last: Option<Instant>, now: Instant, interval: Duration) -> bool {
+    last.is_none_or(|t| now.saturating_duration_since(t) >= interval)
 }
 
 /// 队列溢出后的补偿扫描：重新挂一遍目录标记（溢出期间新建的目录可能没被
@@ -1578,8 +1880,8 @@ fn prepare(shared: &Arc<Shared>, path: &Path) -> Option<PendingFile> {
         shared.log_error(path, "path contains a newline; not scanned");
         return None;
     }
-    let mtime = cache::mtime_ns(&meta);
-    let (trust, hash) = shared.trust(path, meta.len(), mtime);
+    let stamp = cache::stamp_of(&meta);
+    let (trust, hash) = shared.trust(path, &stamp);
     match trust {
         Trust::Clean => return None,
         Trust::Infected(virus) => {
@@ -1590,8 +1892,7 @@ fn prepare(shared: &Arc<Shared>, path: &Path) -> Option<PendingFile> {
     }
     Some(PendingFile {
         path: path.to_path_buf(),
-        size: meta.len(),
-        mtime_ns: mtime,
+        stamp,
         hash,
         risky: crate::scan::is_risky_file(path),
     })
@@ -1599,8 +1900,9 @@ fn prepare(shared: &Arc<Shared>, path: &Path) -> Option<PendingFile> {
 
 struct PendingFile {
     path: PathBuf,
-    size: u64,
-    mtime_ns: i128,
+    /// 预筛选时看到的文件身份（含 `ctime`）。扫描结束后只有身份没变才允许
+    /// 把结果写进缓存。
+    stamp: cache::FileStamp,
     hash: Option<String>,
     /// 可执行/脚本/压缩包/文档等"打开就可能中招"的类型。这类文件优先扫描、
     /// 用小批次尽快出结果；其余类型（媒体、数据集、构建中间产物）可以攒成
@@ -1897,30 +2199,65 @@ fn now_secs() -> u64 {
 mod tests {
     use super::*;
 
+    /// 测试用的占位文件身份。`PendingFile`/`ScanCandidate` 只在真实扫描路径上
+    /// 才需要它。
+    fn test_stamp() -> cache::FileStamp {
+        cache::FileStamp {
+            dev: 0,
+            ino: 0,
+            size: 0,
+            mtime_ns: 0,
+            ctime_ns: 0,
+        }
+    }
+
     /// 构造一个不依赖 fanotify/root 的 `Shared`：只给 `prepare`/日志用。
     fn test_shared() -> (Arc<Shared>, PathBuf) {
+        let (shared, dir, _batch_rx, _exec_rx) = test_shared_with(|_| {});
+        (shared, dir)
+    }
+
+    /// 与 [`test_shared`] 相同，但允许改配置并保留队列接收端，方便断言
+    /// "失败放行的路径是否交给了异步批量扫描"。
+    fn test_shared_with(
+        customize: impl FnOnce(&mut WatchConfig),
+    ) -> (Arc<Shared>, PathBuf, Receiver<PathBuf>, Receiver<ExecJob>) {
+        // 序号必须进目录名：测试是并行跑的，只用 pid + 秒级时间戳会让同一秒
+        // 内启动的多个测试共用目录、互相覆盖 `clamonacc.log`（曾导致日志断言
+        // 在整套测试里偶发失败）。
+        static SEQ: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "clv3000-rtwatch-unit-{}-{}",
+            "clv3000-rtwatch-unit-{}-{}-{}",
             std::process::id(),
-            now_secs()
+            now_secs(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let cfg = WatchConfig {
+        let mut cfg = WatchConfig {
             watch: vec![dir.clone()],
             log: dir.join("clamonacc.log"),
             cache_path: None,
             db_files: Vec::new(),
             ..WatchConfig::default()
         };
+        customize(&mut cfg);
+        let (batch_tx, batch_rx) = sync_channel(4);
+        let (exec_tx, exec_rx) = sync_channel(1);
         let shared = Arc::new(Shared {
             self_pid: std::process::id(),
             matcher: Matcher::new(&cfg),
             log: LogSink::open(&cfg.log).unwrap(),
             cfg,
             cache: Mutex::new(None),
-            batch_tx: sync_channel(1).0,
+            batch_tx,
+            exec_tx,
+            inflight: Mutex::new(HashMap::new()),
+            identities: Mutex::new(IdentityCache::default()),
+            respond_lock: Mutex::new(()),
             dropped_events: AtomicU64::new(0),
             compensation_pending: AtomicBool::new(false),
+            compensation_last: Mutex::new(None),
             last_overflow_log: Mutex::new(None),
             detections: Mutex::new(HashMap::new()),
             skips: Mutex::new(HashMap::new()),
@@ -1932,7 +2269,7 @@ mod tests {
             watched: Mutex::new(HashMap::new()),
             wd_dirs: Mutex::new(HashMap::new()),
         });
-        (shared, dir)
+        (shared, dir, batch_rx, exec_rx)
     }
 
     /// 批量扫描前的筛选：高风险类型要进小批次、空文件跳过、生成目录排除，
@@ -2002,16 +2339,6 @@ mod tests {
         assert_eq!(parse_clamdscan_line("/x: Access denied. ERROR"), None);
     }
 
-    #[test]
-    fn parses_clamd_instream_responses() {
-        assert_eq!(parse_clamd_response("stream: OK"), Ok(ScanResult::Clean));
-        assert_eq!(
-            parse_clamd_response("stream: Eicar-Test-Signature FOUND"),
-            Ok(ScanResult::Infected("Eicar-Test-Signature".to_string()))
-        );
-        assert!(parse_clamd_response("INSTREAM size limit exceeded. ERROR").is_err());
-    }
-
     /// 排队后被删除/隔离的文件在 clamdscan 的 stdout 里留下 `ERROR: Can't
     /// access file <path>`，stderr 为空且退出码 2。这些路径必须能被识别为
     /// "该文件的失败"，否则一个消失的文件会让整批进入重试队列。
@@ -2020,15 +2347,13 @@ mod tests {
         let files = vec![
             PendingFile {
                 path: PathBuf::from("/home/u/a.txt"),
-                size: 3,
-                mtime_ns: 0,
+                stamp: test_stamp(),
                 hash: None,
                 risky: false,
             },
             PendingFile {
                 path: PathBuf::from("/home/u/b dir/b.bin"),
-                size: 3,
-                mtime_ns: 0,
+                stamp: test_stamp(),
                 hash: None,
                 risky: true,
             },
@@ -2078,7 +2403,104 @@ mod tests {
     }
 
     #[test]
-    fn fd_stat_accepts_regular_files_only() {
+    fn identity_cache_rejects_changed_identity() {
+        let mut cache = IdentityCache::default();
+        let base = cache::FileStamp {
+            dev: 1,
+            ino: 2,
+            size: 3,
+            mtime_ns: 4,
+            ctime_ns: 5,
+        };
+        assert!(cache.get(&base).is_none(), "没记录过必须 miss");
+        cache.put(base, Trust::Clean, "deadbeef");
+        assert_eq!(cache.get(&base).map(|(trust, _)| trust), Some(Trust::Clean));
+        assert_eq!(cache.len(), 1);
+
+        // 内容被改写：size/mtime 可以保留，但 ctime 一定变化 → 不能复用结论。
+        let mut rewritten = base;
+        rewritten.ctime_ns = 6;
+        assert!(
+            cache.get(&rewritten).is_none(),
+            "ctime 变化必须让身份缓存失效"
+        );
+
+        // 病毒库更新会整体清空。
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+        assert!(cache.get(&base).is_none());
+    }
+
+    /// leader 路径：真正扫描一次，完成后必须清掉占位，后续执行可以重新判定。
+    #[test]
+    fn exec_dedupe_leader_scans_once_and_clears_entry() {
+        let (shared, dir) = test_shared();
+        let stamp = cache::FileStamp {
+            dev: 1,
+            ino: 2,
+            size: 3,
+            mtime_ns: 4,
+            ctime_ns: 5,
+        };
+        let scans = std::sync::atomic::AtomicUsize::new(0);
+        let allow = exec_with_dedupe(&shared, stamp, Path::new("/fake/bin"), || {
+            scans.fetch_add(1, Ordering::SeqCst);
+            true
+        });
+        assert!(allow);
+        assert_eq!(scans.load(Ordering::SeqCst), 1);
+        assert!(
+            shared
+                .inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&stamp)
+                .is_none(),
+            "leader 完成后必须清理占位"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 等待者路径：同一身份已经在扫时，后来者直接复用结论，绝不能再扫一遍
+    /// （否则一个启动风暴会对同一个二进制发起 N 次 clamd 请求）。
+    #[test]
+    fn exec_dedupe_waiter_reuses_leader_verdict() {
+        let (shared, dir) = test_shared();
+        let stamp = cache::FileStamp {
+            dev: 1,
+            ino: 2,
+            size: 3,
+            mtime_ns: 4,
+            ctime_ns: 5,
+        };
+        shared.inflight.lock().unwrap().insert(
+            stamp,
+            Arc::new(Inflight {
+                done: Mutex::new(Some(false)),
+                cv: std::sync::Condvar::new(),
+            }),
+        );
+        let scanned = std::sync::atomic::AtomicBool::new(false);
+        let allow = exec_with_dedupe(&shared, stamp, Path::new("/fake/bin"), || {
+            scanned.store(true, Ordering::SeqCst);
+            true
+        });
+        assert!(!allow, "必须复用 leader 的检出结论");
+        assert!(!scanned.load(Ordering::SeqCst), "等待者不得重复扫描");
+        assert_eq!(
+            shared
+                .inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            1,
+            "等待者不负责移除别人的占位"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fd_stamp_accepts_regular_files_only() {
         use std::os::fd::AsRawFd;
         let path = std::env::temp_dir().join(format!(
             "clv3000-fdstat-{}-{}.bin",
@@ -2087,18 +2509,144 @@ mod tests {
         ));
         std::fs::write(&path, b"hello").unwrap();
         let file = File::open(&path).unwrap();
-        assert_eq!(fd_stat(file.as_raw_fd()).map(|(size, _)| size), Some(5));
+        let stamp = fd_stamp(file.as_raw_fd()).expect("regular file has a stamp");
+        assert_eq!(stamp.size, 5);
+        assert!(stamp.ino != 0, "身份必须带上 inode");
+        assert!(stamp.ctime_ns != 0, "身份必须带上 ctime");
         drop(file);
         let _ = std::fs::remove_file(&path);
 
         // 管道不是普通文件：执行拦截不应把它当成可扫描对象。
         let mut fds = [0i32; 2];
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-        assert!(fd_stat(fds[0]).is_none());
+        assert!(fd_stamp(fds[0]).is_none());
         unsafe {
             libc::close(fds[0]);
             libc::close(fds[1]);
         }
+    }
+
+    /// 执行队列满：必须立刻放行、留痕，并把路径交给异步批量扫描。既不能让
+    /// 用户进程等着，也不能把"没扫"当成"干净"。
+    #[test]
+    fn dispatch_exec_full_queue_allows_and_enqueues_for_batch_scan() {
+        use std::os::fd::AsRawFd;
+        let (shared, dir, batch_rx, _exec_rx) = test_shared_with(|_| {});
+        let path = dir.join("burst.sh");
+        std::fs::write(&path, b"#!/bin/sh\n").unwrap();
+
+        // 容量为 1 且没有 worker 消费：占掉队头，下一次 dispatch 必然 Full。
+        let first = File::open(&path).unwrap();
+        shared
+            .exec_tx
+            .try_send(ExecJob {
+                fd: first.as_raw_fd(),
+                path: path.clone(),
+            })
+            .unwrap();
+        std::mem::forget(first); // fd 的生命周期已交给队列
+
+        let second = File::open(&path).unwrap();
+        shared.dispatch_exec(second.as_raw_fd(), path.clone());
+        std::mem::forget(second); // dispatch 内部已 close
+
+        let log = std::fs::read_to_string(&shared.cfg.log).unwrap();
+        assert!(log.contains("exec scan queue full"), "必须留痕: {log}");
+        assert!(
+            log.contains(&*path.to_string_lossy()),
+            "错误要带路径: {log}"
+        );
+        assert_eq!(
+            batch_rx.try_recv().ok(),
+            Some(path),
+            "fail-open 的文件必须排进异步扫描"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 执行队列断开（worker 线程已退出）：与队列满同样必须 fail-open + 补扫。
+    #[test]
+    fn dispatch_exec_disconnected_worker_allows_and_enqueues() {
+        use std::os::fd::AsRawFd;
+        let (shared, dir, batch_rx, exec_rx) = test_shared_with(|_| {});
+        drop(exec_rx);
+        let path = dir.join("orphan.sh");
+        std::fs::write(&path, b"#!/bin/sh\n").unwrap();
+
+        let file = File::open(&path).unwrap();
+        shared.dispatch_exec(file.as_raw_fd(), path.clone());
+        std::mem::forget(file); // dispatch 内部已 close
+
+        let log = std::fs::read_to_string(&shared.cfg.log).unwrap();
+        assert!(log.contains("exec scan worker stopped"), "必须留痕: {log}");
+        assert_eq!(
+            batch_rx.try_recv().ok(),
+            Some(path),
+            "worker 不在时也必须排进异步扫描"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 身份快路径：同一文件（含 ctime）已有结论时，不连 clamd 也能判定——
+    /// 这是重复执行同一个程序不再被同步拦一次的关键优化。
+    #[test]
+    fn scan_for_exec_uses_identity_cache_without_clamd() {
+        use std::os::fd::AsRawFd;
+        let (shared, dir, _batch_rx, _exec_rx) = test_shared_with(|cfg| cfg.clamd_socket = None);
+        let path = dir.join("repeat.bin");
+        std::fs::write(&path, b"payload").unwrap();
+        let file = File::open(&path).unwrap();
+        let fd = file.as_raw_fd();
+        let stamp = fd_stamp(fd).unwrap();
+
+        shared.identity_put(
+            stamp,
+            Trust::Infected("Eicar-Test-Signature".to_string()),
+            "h",
+        );
+        assert!(!scan_for_exec(&shared, fd, &path), "已判定恶意必须拦截");
+        let log = std::fs::read_to_string(&shared.cfg.log).unwrap();
+        assert!(
+            log.contains("Eicar-Test-Signature FOUND"),
+            "身份命中也要记录检出: {log}"
+        );
+        assert!(
+            !log.contains("no clamd socket"),
+            "身份命中不得再连 clamd: {log}"
+        );
+
+        // Clean 结论同理：命中直接放行，同样不能去连 clamd。
+        shared.identity_put(stamp, Trust::Clean, "h");
+        assert!(scan_for_exec(&shared, fd, &path));
+        let log = std::fs::read_to_string(&shared.cfg.log).unwrap();
+        assert!(
+            !log.contains("no clamd socket"),
+            "clean 命中不得再连 clamd: {log}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 落盘失败必须重新置脏并留痕：否则这批结论会随进程退出永久丢失，
+    /// 而内存里却显示"已保存"（旧实现就是这样静默丢缓存）。
+    #[test]
+    fn save_cache_write_failure_keeps_cache_dirty() {
+        let (shared, dir, _batch_rx, _exec_rx) = test_shared_with(|_| {});
+        // 父目录不存在 → tmp 文件创建失败 → `CachePersist::write` 返回 false。
+        let cache_path = dir.join("missing").join("rtcache.tsv");
+        let mut cache = ScanCache::open_for_files(&cache_path, &[]);
+        cache.insert("deadbeef", "clean");
+        assert!(cache.is_dirty());
+        *shared.cache.lock().unwrap() = Some(cache);
+
+        shared.save_cache();
+
+        assert!(
+            shared.cache.lock().unwrap().as_ref().unwrap().is_dirty(),
+            "写盘失败后必须重新置脏，等下一轮重试"
+        );
+        let log = std::fs::read_to_string(&shared.cfg.log).unwrap();
+        assert!(log.contains("could not persist"), "写盘失败必须留痕: {log}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2110,6 +2658,30 @@ mod tests {
             Some(unsafe { libc::getuid() })
         );
         assert_eq!(process_uid(4_000_000_000), None);
+    }
+
+    /// 补偿扫描的冷却期：第一次溢出立刻补偿，冷却期内的后续溢出只累计、
+    /// 不触发新的全量遍历；冷却期一过再来一次。
+    #[test]
+    fn compensation_is_throttled_to_one_scan_per_interval() {
+        let interval = Duration::from_secs(60);
+        let start = Instant::now();
+        assert!(
+            compensation_due(None, start, interval),
+            "第一次溢出必须立即补偿"
+        );
+        assert!(
+            !compensation_due(Some(start), start + Duration::from_secs(1), interval),
+            "冷却期内不能反复全量重扫"
+        );
+        assert!(
+            !compensation_due(Some(start), start + Duration::from_secs(59), interval),
+            "冷却期未满"
+        );
+        assert!(
+            compensation_due(Some(start), start + interval, interval),
+            "冷却期结束后必须再补一次"
+        );
     }
 
     #[test]
