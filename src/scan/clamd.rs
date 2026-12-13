@@ -14,8 +14,11 @@
 
 use crate::config::DatabaseProfile;
 use crate::paths;
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// 串行化「检查/拉起 clamd」：快速扫描与全盘扫描可以同时进行，如果两个线程
@@ -36,6 +39,8 @@ pub struct Backend {
     /// `clamdscan` 必须显式指定配置才能找到我们的私有 socket（`--config-file`
     /// 还必须是第一个参数）。
     pub conf: PathBuf,
+    /// Unix socket，供 [`scan_reader`] 直接走 `INSTREAM`（单次读取 + 边扫边算哈希）。
+    pub socket: PathBuf,
 }
 
 /// 当前可用的守护进程后端（不发任何命令，纯探测）。
@@ -43,7 +48,121 @@ pub fn backend() -> Option<Backend> {
     let socket = paths::app_clamd_socket();
     socket.exists().then(|| Backend {
         conf: paths::app_clamd_conf(),
+        socket,
     })
+}
+
+/// `INSTREAM` 的扫描结论。`Err` 表示**没有拿到明确结论**（连接/传输/协议错误），
+/// 调用方绝不能把它当成干净。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamVerdict {
+    Clean,
+    Infected(String),
+}
+
+/// 通过 clamd 的 `INSTREAM` 扫描一个可读流，同时计算 BLAKE3。
+///
+/// 只读一遍内容：送给 clamd 的字节和算出的哈希来自同一次读取，所以
+/// `hash → 结论` 一定对应真正被扫描的内容——没有"算完哈希、扫描前文件被替换"
+/// 的时间窗口（这正是 `clamdscan` 路径需要 `identity_unchanged` 兜底的原因）。
+///
+/// `cancel` 每读一个分片检查一次：用户点取消时立刻断开，不用等最大 100MB
+/// 传完。`timeout` 同时用于写（推流）和读（等结论）。
+pub fn scan_reader(
+    socket: &Path,
+    reader: &mut impl Read,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<(StreamVerdict, String), String> {
+    let mut stream = UnixStream::connect(socket)
+        .map_err(|e| format!("could not connect to {}: {e}", socket.display()))?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|e| format!("could not set scan timeout: {e}"))?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|e| format!("could not set scan timeout: {e}"))?;
+    stream
+        .write_all(b"zINSTREAM\0")
+        .map_err(|e| format!("clamd INSTREAM write failed: {e}"))?;
+
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("scan cancelled".to_string());
+        }
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("could not read file for scan: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        stream
+            .write_all(&(n as u32).to_be_bytes())
+            .and_then(|_| stream.write_all(&buf[..n]))
+            .map_err(|e| format!("clamd INSTREAM write failed: {e}"))?;
+    }
+    stream
+        .write_all(&[0, 0, 0, 0])
+        .and_then(|_| stream.flush())
+        .map_err(|e| format!("clamd INSTREAM finalize failed: {e}"))?;
+
+    // 响应是以 NUL 结尾的一行（有的版本只发换行）：读到任一终止符为止。
+    //
+    // clamd 在扫描完成前一个字节都不会回，因此用短超时轮询 + 绝对截止时间：
+    // 这样用户点取消不必等满整个 `timeout`（旧实现一次阻塞读最长要等 10 分钟）。
+    stream
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .map_err(|e| format!("could not set scan timeout: {e}"))?;
+    let deadline = Instant::now() + timeout;
+    let mut response = Vec::new();
+    let mut byte = [0u8; 1];
+    while response.len() < 8192 {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("scan cancelled".to_string());
+        }
+        match stream.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                if byte[0] == 0 || byte[0] == b'\n' {
+                    break;
+                }
+                response.push(byte[0]);
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                if Instant::now() >= deadline {
+                    return Err("timed out waiting for clamd".to_string());
+                }
+            }
+            Err(e) => return Err(format!("clamd INSTREAM read failed: {e}")),
+        }
+    }
+    let hash = hasher.finalize().to_hex().to_string();
+    parse_stream_response(&String::from_utf8_lossy(&response)).map(|v| (v, hash))
+}
+
+/// 解析 `INSTREAM` 响应。`stream: OK` 是干净，`stream: <name> FOUND` 是检出；
+/// 其余（`INSTREAM size limit exceeded. ERROR`、`UNKNOWN COMMAND`…）一律是
+/// 错误——不能把"没扫成"当成干净。
+fn parse_stream_response(text: &str) -> Result<StreamVerdict, String> {
+    let text = text.trim();
+    if text == "stream: OK" {
+        return Ok(StreamVerdict::Clean);
+    }
+    if let Some(virus) = text
+        .strip_prefix("stream: ")
+        .and_then(|rest| rest.strip_suffix(" FOUND"))
+    {
+        return Ok(StreamVerdict::Infected(virus.to_string()));
+    }
+    Err(text.to_string())
 }
 
 /// 守护进程是否已安装（clamd + clamdscan 都在）。
@@ -78,14 +197,8 @@ pub fn ensure_for_scan(profile: DatabaseProfile) -> Result<Backend, String> {
             profile.summary()
         ));
     }
-    let db = prepare_db_dir(&selection, profile)?;
-    let conf_text = generate_clamd_conf(
-        &db,
-        &paths::app_clamd_socket(),
-        &paths::app_clamd_pid(),
-        &paths::app_clamd_log(),
-        profile.bytecode(),
-    );
+    prepare_db_dir(&selection, profile)?;
+    let conf_text = expected_conf(profile);
 
     if let Some(b) = backend() {
         if ping(&b.conf) {
@@ -101,6 +214,7 @@ pub fn ensure_for_scan(profile: DatabaseProfile) -> Result<Backend, String> {
     start_user_daemon(&conf_text)?;
     let backend = Backend {
         conf: paths::app_clamd_conf(),
+        socket: paths::app_clamd_socket(),
     };
     if !ping(&backend.conf) {
         return Err(format!(
@@ -109,6 +223,36 @@ pub fn ensure_for_scan(profile: DatabaseProfile) -> Result<Backend, String> {
         ));
     }
     Ok(backend)
+}
+
+/// 当前档位下应有的 clamd 配置文本。`prepare_db_dir` 建的软链农场路径只由
+/// 档位决定，所以不用真的重建农场也能算出期望配置（见 [`running_backend`]）。
+fn expected_conf(profile: DatabaseProfile) -> String {
+    generate_clamd_conf(
+        &paths::app_clamd_db_dir().join(profile.key()),
+        &paths::app_clamd_socket(),
+        &paths::app_clamd_pid(),
+        &paths::app_clamd_log(),
+        profile.bytecode(),
+    )
+}
+
+/// 已有常驻实例、ping 通、且配置与当前档位一致时返回它。
+///
+/// 与 [`ensure_for_scan`] 的区别：**绝不启动或重启任何进程**。扫描器用它在
+/// 预筛之前判断「能不能边扫边算哈希」——全盘缓存命中时连 daemon 都不必碰，
+/// 不能为了"可能用到"先花几秒加载一次病毒库。
+pub fn running_backend(profile: DatabaseProfile) -> Option<Backend> {
+    if !paths::resolve_database(profile).available() {
+        return None;
+    }
+    let backend = backend()?;
+    if !ping(&backend.conf) {
+        return None;
+    }
+    std::fs::read_to_string(&backend.conf)
+        .is_ok_and(|conf| conf == expected_conf(profile))
+        .then_some(backend)
 }
 
 /// 给 clamd 准备一个「只含当前档位库文件」的目录。
@@ -239,6 +383,9 @@ fn start_user_daemon(conf_text: &str) -> Result<(), String> {
 ///   与**快速扫描**的语义一致。真正的 100M 策略阈值由 `engine` 预筛控制：预筛
 ///   不发给守护进程的文件根本不会到这里；而一旦发出来，这里就不能再偷偷截断
 ///   ——clamd 对超限文件同样会报 `OK`，那是最危险的静默缺口；
+/// - `StreamMaxLength` 必须与 `MaxFileSize` 一样大：clamd 默认只有 25M，
+///   快速扫描走 [`scan_reader`] 的 `INSTREAM` 时，超限会直接回
+///   `INSTREAM size limit exceeded`——文件没被扫却拿不到结论；
 /// - 不启用归档：归档是深度模式的语义，深度模式本身走独立 `clamscan`；
 ///   bytecode 由档位决定（启发式档必须打开，否则库里那批 `.cbc` 规则根本
 ///   不会被执行——用户选的就是启发式）；
@@ -266,6 +413,7 @@ pub fn generate_clamd_conf(
          MaxFileSize 1100M\n\
          MaxScanSize 200M\n\
          MaxScanTime 5000\n\
+         StreamMaxLength 1100M\n\
          ScanELF yes\n\
          ScanPE no\n\
          ScanArchive no\n\
@@ -329,6 +477,10 @@ mod tests {
             conf.contains("MaxFileSize 1100M"),
             "守护进程不能再用小上限悄悄跳过文件"
         );
+        assert!(
+            conf.contains("StreamMaxLength 1100M"),
+            "INSTREAM 不能比 MaxFileSize 小，否则快速扫描拿不到结论"
+        );
         assert!(conf.contains("Foreground false"));
         assert!(!conf.contains("User "), "用户级 clamd 不能写 User 指令");
         // 快速模式关掉的解析器，daemon 侧也必须关掉，否则语义漂移。
@@ -366,5 +518,114 @@ mod tests {
         for line in conf.lines() {
             assert!(!line.starts_with(' '), "指令行不应带前导空格: {line:?}");
         }
+    }
+
+    /// `INSTREAM` 响应解析：只有明确的 `stream: OK` 才算干净。其它任何东西
+    /// （大小超限、未知命令、空响应）都必须是错误——把"没扫成"当"干净"正是
+    /// 这个项目最不能犯的错。
+    #[test]
+    fn stream_response_requires_an_explicit_verdict() {
+        assert_eq!(
+            parse_stream_response("stream: OK"),
+            Ok(StreamVerdict::Clean)
+        );
+        assert_eq!(
+            parse_stream_response("stream: Eicar-Test-Signature FOUND"),
+            Ok(StreamVerdict::Infected("Eicar-Test-Signature".to_string()))
+        );
+        for bad in ["INSTREAM size limit exceeded. ERROR", "UNKNOWN COMMAND", ""] {
+            assert!(
+                parse_stream_response(bad).is_err(),
+                "没有明确结论时必须是错误: {bad:?}"
+            );
+        }
+    }
+
+    /// 启动一个只讲 `INSTREAM` 的假 clamd，把收到的字节回传给测试。
+    ///
+    /// 用真实 Unix socket 而不是 mock 掉协议层：分帧（4 字节大端长度 + 数据 +
+    /// 零长度结束）写错一个字节，真实 clamd 就会把文件当成被截断的内容去扫。
+    fn fake_clamd(response: &'static str) -> (PathBuf, std::thread::JoinHandle<Vec<u8>>) {
+        use std::io::{Read, Write};
+        use std::sync::atomic::AtomicUsize;
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "clv3000-fake-clamd-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("clamd.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut header = [0u8; 10];
+            stream.read_exact(&mut header).unwrap();
+            assert_eq!(&header, b"zINSTREAM\0");
+            let mut data = Vec::new();
+            loop {
+                let mut len = [0u8; 4];
+                stream.read_exact(&mut len).unwrap();
+                let n = u32::from_be_bytes(len) as usize;
+                if n == 0 {
+                    break;
+                }
+                let mut chunk = vec![0u8; n];
+                stream.read_exact(&mut chunk).unwrap();
+                data.extend_from_slice(&chunk);
+            }
+            stream.write_all(response.as_bytes()).unwrap();
+            stream.write_all(&[0]).unwrap();
+            data
+        });
+        (socket, handle)
+    }
+
+    /// 单次读取：哈希必须覆盖真正流给 clamd 的字节，且内容原样到达对端。
+    #[test]
+    fn scan_reader_streams_once_and_hashes_the_same_bytes() {
+        use std::sync::atomic::AtomicBool;
+        let payload = b"hello world\n".to_vec();
+        let (socket, server) = fake_clamd("stream: OK");
+        let no_cancel = AtomicBool::new(false);
+        let mut cursor = std::io::Cursor::new(payload.clone());
+        let (verdict, hash) =
+            scan_reader(&socket, &mut cursor, Duration::from_secs(5), &no_cancel).unwrap();
+        assert_eq!(verdict, StreamVerdict::Clean);
+        assert_eq!(hash, blake3::hash(&payload).to_hex().to_string());
+        assert_eq!(
+            server.join().unwrap(),
+            payload,
+            "送给 clamd 的必须是文件内容"
+        );
+        let _ = std::fs::remove_dir_all(socket.parent().unwrap());
+    }
+
+    /// 检出要原样带回病毒名；clamd 的"没有结论"回复必须变成错误。
+    #[test]
+    fn scan_reader_reports_infection_and_rejects_vague_errors() {
+        use std::sync::atomic::AtomicBool;
+        let no_cancel = AtomicBool::new(false);
+
+        let (socket, server) = fake_clamd("stream: Eicar-Test-Signature FOUND");
+        let mut cursor = std::io::Cursor::new(b"x".to_vec());
+        let (verdict, _) =
+            scan_reader(&socket, &mut cursor, Duration::from_secs(5), &no_cancel).unwrap();
+        assert_eq!(
+            verdict,
+            StreamVerdict::Infected("Eicar-Test-Signature".to_string())
+        );
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(socket.parent().unwrap());
+
+        let (socket, server) = fake_clamd("INSTREAM size limit exceeded. ERROR");
+        let mut cursor = std::io::Cursor::new(b"x".to_vec());
+        assert!(
+            scan_reader(&socket, &mut cursor, Duration::from_secs(5), &no_cancel).is_err(),
+            "clamd 没给出明确结论时绝不能当成干净"
+        );
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(socket.parent().unwrap());
     }
 }

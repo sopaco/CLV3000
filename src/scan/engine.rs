@@ -60,14 +60,13 @@ mod real {
         Clamd { conf: PathBuf },
     }
 
-    /// 需要 clamscan 扫描的文件：内容哈希 + 预筛时看到的身份 `(size, mtime)`。
+    /// 需要 clamscan 扫描的文件：内容哈希 + 预筛时看到的文件身份（含 `ctime`）。
     /// 扫描结束后只有身份没变才允许把结果写进内容缓存（防止扫的是 A、缓存
     /// 结论却记到随后被替换成的 B 的哈希上）。
     #[derive(Debug, Clone)]
     struct ScanCandidate {
         hash: String,
-        size: u64,
-        mtime_ns: i128,
+        stamp: cache::FileStamp,
     }
 
     /// 预筛结束后、在当前（已由调用者放到后台的）线程上同步执行的 clamscan 批次。
@@ -86,6 +85,10 @@ mod real {
 
     /// 大于这个体积的文件不进缓存（避免无谓地哈希大文件）；它们仍会被 ClamAV 正常扫描。
     const CACHE_SKIP_SIZE: u64 = 64 * 1024 * 1024;
+
+    /// 单个文件走 `INSTREAM` 的总时限。快速模式下超过这个时间还没结论，说明
+    /// 守护进程卡住了；按"没扫成"上报，让用户看到缺口而不是当成干净。
+    const INSTREAM_TIMEOUT_SECS: u64 = 120;
 
     /// clamscan `--max-filesize` 的阈值（字节），必须与 `apply_scan_flags` 里传的
     /// 参数一致。超过阈值的文件 ClamAV 会**跳过并输出 `OK`**（即"假定干净"），
@@ -165,6 +168,29 @@ mod real {
         // 缓存不可用不会阻断扫描：open 内部失败会退化为空缓存，insert 失败也会静默忽略。
         let mut cache = cache::ScanCache::open_for_files(&cache_path, &selection.files);
 
+        // 选定本批的执行后端。深度模式的解析开关（归档/文档/bytecode）是
+        // daemon 侧配置，clamdscan 无法逐次覆盖；为保住深度模式的语义，深扫
+        // 一律走独立 clamscan。普通扫描能用常驻 clamd 就用，省下几秒加载时间。
+        //
+        // 这里只**探测**已经在运行、且配置跟当前档位一致的守护进程（不启动
+        // 任何东西）：有它才让预筛跳过哈希、扫描阶段走 `INSTREAM` 边扫边算
+        // （单次读取，见 `run_instream_batch`）。全盘缓存命中时连几秒的病毒库
+        // 加载都不该付。真的需要扫但守护进程没起来，预筛已经算过哈希，等下
+        // 再拉起（见下方 `ensure_for_scan`），重复读只发生在这一次冷启动批次。
+        let existing = if use_daemon && !deep_mode {
+            clamd::running_backend(profile)
+        } else {
+            None
+        };
+        let mut backend = match &existing {
+            Some(backend) => ClamBackend::Clamd {
+                conf: backend.conf.clone(),
+            },
+            None => ClamBackend::Standalone,
+        };
+        let mut clamd_socket = existing.map(|backend| backend.socket);
+        let stream_hashes = clamd_socket.is_some();
+
         // 预筛：缓存/签名可即时判定的立刻发 `FileScanned`，需 clamscan 的记入
         // 待扫列表——对用户呈现为统一的「逐文件检测」进度。多核机器上并行跑
         // （见 `prescan`），单核或列表很小时自动退化为顺序执行。`prescan` 内部
@@ -172,7 +198,7 @@ mod real {
         // 传 `&mut cache` 只是给它"跑完之后把新学到的记录写回来"，不会被多线程
         // 并发访问。
         let (to_scan, hash_by_path, prescanned) =
-            prescan(&paths, &tx, &cancel, &mut cache, deep_mode);
+            prescan(&paths, &tx, &cancel, &mut cache, deep_mode, stream_hashes);
         scanned += prescanned;
 
         let pending = to_scan.len();
@@ -188,33 +214,30 @@ mod real {
             return;
         }
 
-        // 选定本批的执行后端。深度模式的解析开关（归档/文档/bytecode）是
-        // daemon 侧配置，clamdscan 无法逐次覆盖；为保住深度模式的语义，深扫
-        // 一律走独立 clamscan。普通扫描能用常驻 clamd 就用，省下几秒加载时间。
-        let backend = if use_daemon && !deep_mode {
-            match clamd::ensure_for_scan(profile) {
-                Ok(backend) => ClamBackend::Clamd { conf: backend.conf },
-                // 守护进程起不来不阻断扫描：退回独立引擎，只是慢。
-                Err(_) => ClamBackend::Standalone,
-            }
-        } else {
-            ClamBackend::Standalone
-        };
+        // 有文件要扫、且预筛阶段没拿到可用 daemon：现在才值得拉起/校准它。
+        // 起不来不阻断扫描，退回独立 clamscan（预筛算出的哈希仍可用于缓存）。
+        if clamd_socket.is_none()
+            && use_daemon
+            && !deep_mode
+            && let Ok(daemon) = clamd::ensure_for_scan(profile)
+        {
+            clamd_socket = Some(daemon.socket.clone());
+            backend = ClamBackend::Clamd { conf: daemon.conf };
+        }
 
-        let (final_scanned, final_cache, _stderr) = run_clamscan_batch(
-            ClamscanWork {
-                to_scan,
-                hash_by_path,
-                cache,
-                scanned,
-                deep_mode,
-                bytecode: profile.bytecode(),
-            },
-            backend,
-            &tx,
-            &cancel,
-            &selection,
-        );
+        let work = ClamscanWork {
+            to_scan,
+            hash_by_path,
+            cache,
+            scanned,
+            deep_mode,
+            bytecode: profile.bytecode(),
+        };
+        let (final_scanned, final_cache, _stderr) = match &clamd_socket {
+            // 流式后端：单次读取 + 边扫边算哈希，扫描结论与缓存键来自同一份字节。
+            Some(socket) => run_instream_batch(work, socket, &tx, &cancel),
+            None => run_clamscan_batch(work, backend, &tx, &cancel, &selection),
+        };
         finish_scan(start, final_scanned, &cancel, &tx, final_cache);
     }
 
@@ -276,18 +299,19 @@ mod real {
         /// 路径级快速哈希：`quick_hash` miss、真的读了文件算出哈希之后要记住。
         PathHash {
             path: String,
-            size: u64,
-            mtime_ns: i128,
+            stamp: cache::FileStamp,
             hash: String,
         },
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prescan_one(
         p: &Path,
         snapshot: &cache::CacheSnapshot,
         tx: &Sender<ScanEvent>,
         writes: &mut Vec<CacheWrite>,
         max_filesize: u64,
+        defer_hash: bool,
     ) -> PrescanOutcome {
         let path_str = p.display().to_string();
         let _ = tx.send(ScanEvent::ScanningFile {
@@ -326,15 +350,21 @@ mod real {
         if meta.len() > CACHE_SKIP_SIZE {
             return PrescanOutcome::NeedsScan { candidate: None };
         }
-        let size = meta.len();
-        let mtime_ns = cache::mtime_ns(&meta);
+        let stamp = cache::stamp_of(&meta);
 
-        // 快速路径：路径 + (size, mtime) 跟快照里记录的一致就直接拿旧哈希，
-        // 省掉重新读整个文件算 blake3；miss 了才真的读文件，并把新哈希记到
-        // 本地 `writes`（不直接写共享状态）。
+        // 快速路径：路径 + 文件身份（含 ctime）跟快照里记录的一致就直接拿旧
+        // 哈希，省掉重新读整个文件算 blake3；miss 了才真的读文件，并把新哈希
+        // 记到本地 `writes`（不直接写共享状态）。
+        //
+        // 走 clamd 的 `INSTREAM` 时**不在这里读**：扫描阶段会把内容流给守护
+        // 进程，顺便算哈希（一次读取）。旧实现先整份 blake3 再把路径交给
+        // clamdscan，同一份内容读两遍——全盘首扫等于把 IO 翻倍。
         let mut freshly_hashed = false;
-        let hash = match snapshot.quick_hash(&path_str, size, mtime_ns) {
+        let hash = match snapshot.quick_hash(&path_str, &stamp) {
             Some(h) => Some(h),
+            None if defer_hash => {
+                return PrescanOutcome::NeedsScan { candidate: None };
+            }
             None => {
                 freshly_hashed = true;
                 cache::file_hash(p)
@@ -351,7 +381,7 @@ mod real {
         let unchanged = !freshly_hashed
             || std::fs::metadata(p)
                 .ok()
-                .is_some_and(|m| m.is_file() && m.len() == size && cache::mtime_ns(&m) == mtime_ns);
+                .is_some_and(|m| m.is_file() && cache::stamp_of(&m) == stamp);
         if !unchanged {
             return PrescanOutcome::NeedsScan { candidate: None };
         }
@@ -363,8 +393,7 @@ mod real {
         {
             writes.push(CacheWrite::PathHash {
                 path: path_str.clone(),
-                size,
-                mtime_ns,
+                stamp,
                 hash: hash.clone(),
             });
         }
@@ -380,11 +409,7 @@ mod real {
         }
 
         PrescanOutcome::NeedsScan {
-            candidate: Some(ScanCandidate {
-                hash,
-                size,
-                mtime_ns,
-            }),
+            candidate: Some(ScanCandidate { hash, stamp }),
         }
     }
 
@@ -410,6 +435,7 @@ mod real {
         tx: &Sender<ScanEvent>,
         cancel: &CancelFlag,
         max_filesize: u64,
+        defer_hash: bool,
     ) -> PrescanChunkRaw {
         let mut to_scan = Vec::new();
         let mut hash_by_path = HashMap::new();
@@ -419,7 +445,7 @@ mod real {
             if cancel.load(Ordering::SeqCst) {
                 break;
             }
-            match prescan_one(p, snapshot, tx, &mut writes, max_filesize) {
+            match prescan_one(p, snapshot, tx, &mut writes, max_filesize, defer_hash) {
                 PrescanOutcome::Resolved => scanned += 1,
                 // 消失的文件既没扫也不构成缺口：不计入 scanned。
                 PrescanOutcome::Vanished => {}
@@ -472,13 +498,14 @@ mod real {
         cancel: &CancelFlag,
         cache: &mut cache::ScanCache,
         deep_mode: bool,
+        defer_hash: bool,
     ) -> PrescanChunkResult {
         let snapshot = cache.snapshot();
         let worker_count = prescan_worker_count(paths.len());
         let max_filesize = max_filesize(deep_mode);
 
         let (to_scan, hash_by_path, scanned, writes) = if worker_count <= 1 {
-            prescan_chunk(paths, &snapshot, tx, cancel, max_filesize)
+            prescan_chunk(paths, &snapshot, tx, cancel, max_filesize, defer_hash)
         } else {
             let chunk_size = paths.len().div_ceil(worker_count).max(1);
             let results: Mutex<Vec<PrescanChunkRaw>> = Mutex::new(Vec::with_capacity(worker_count));
@@ -490,7 +517,8 @@ mod real {
                     let results = &results;
                     let snapshot = &snapshot;
                     scope.spawn(move || {
-                        let local = prescan_chunk(chunk, snapshot, &tx, cancel, max_filesize);
+                        let local =
+                            prescan_chunk(chunk, snapshot, &tx, cancel, max_filesize, defer_hash);
                         // 这里是并行阶段唯一的一次上锁——每个 worker 只在整块
                         // 分片处理完之后才锁一次 `results` 把结果推进去，跟
                         // "每个文件锁几次"完全是两个数量级的竞争强度，不会重现
@@ -516,13 +544,8 @@ mod real {
         // 单线程把所有 worker（或顺序路径自己）攢下的新记录写回真正的 `cache`。
         for w in writes {
             match w {
-                CacheWrite::PathHash {
-                    path,
-                    size,
-                    mtime_ns,
-                    hash,
-                } => {
-                    cache.remember_path_hash(&path, size, mtime_ns, &hash);
+                CacheWrite::PathHash { path, stamp, hash } => {
+                    cache.remember_path_hash(&path, stamp, &hash);
                 }
             }
         }
@@ -579,9 +602,9 @@ mod real {
     /// 内容为 A 的文件（可能是真恶意样本）都会命中这条 clean 记录。宁可不缓存，
     /// 也不能把结果安到错误的内容上。
     fn identity_unchanged(path: &str, candidate: &ScanCandidate) -> bool {
-        std::fs::metadata(path).ok().is_some_and(|m| {
-            m.is_file() && m.len() == candidate.size && cache::mtime_ns(&m) == candidate.mtime_ns
-        })
+        std::fs::metadata(path)
+            .ok()
+            .is_some_and(|m| m.is_file() && cache::stamp_of(&m) == candidate.stamp)
     }
 
     /// 执行一批文件扫描。独立 `clamscan` 每次 spawn 都要重新加载病毒库（约数秒）；
@@ -736,8 +759,107 @@ mod real {
         (scanned, cache, stderr)
     }
 
-    /// 先发 `Finished` 让 UI 立刻进入 Done，再在后台线程落盘基因缓存（避免 compact
-    /// 重写 .tsv 阻塞扫描线程、拖慢 Done 页出现）。
+    /// 用 clamd 的 `INSTREAM` 扫描一批文件：**单次读取**，内容一边发给守护
+    /// 进程一边算 BLAKE3。
+    ///
+    /// 旧流程是"预筛读一遍算哈希 → 把路径交给 clamdscan、守护进程再读一遍"，
+    /// 全盘首扫（缓存全 miss）会把每个文件的 IO 翻倍。这里把两次读合成一次，
+    /// 而且哈希与扫描结论来自同一份字节：不存在"算完哈希、扫描前被替换"的
+    /// 窗口，`identity_unchanged` 那套兜底也不需要了。
+    ///
+    /// 单个文件没拿到明确结论（连接断开、超时、`INSTREAM size limit exceeded`）
+    /// 一律上报为 `Inaccessible`：绝不能把"没扫成"记成干净。
+    fn run_instream_batch(
+        work: ClamscanWork,
+        socket: &Path,
+        tx: &Sender<ScanEvent>,
+        cancel: &CancelFlag,
+    ) -> ClamscanOutcome {
+        let ClamscanWork {
+            to_scan,
+            mut cache,
+            mut scanned,
+            ..
+        } = work;
+        let _ = tx.send(ScanEvent::EngineLoading {
+            remaining: to_scan.len(),
+        });
+        let timeout = std::time::Duration::from_secs(INSTREAM_TIMEOUT_SECS);
+        let mut error_reported = false;
+
+        for path in to_scan {
+            if cancel.load(Ordering::SeqCst) {
+                break;
+            }
+            let path_str = path.display().to_string();
+            let mut file = match std::fs::File::open(&path) {
+                Ok(file) => file,
+                Err(_) => {
+                    scanned += 1;
+                    let _ = tx.send(ScanEvent::FileScanned {
+                        path: path_str,
+                        infected: None,
+                        incomplete: Some(IncompleteReason::Inaccessible),
+                    });
+                    continue;
+                }
+            };
+            // 扫描前后各取一次身份：只有两次一致才把"路径 → 哈希"写进索引；
+            // 扫描中途被改写时内容哈希仍然有效（它描述的就是流给 clamd 的
+            // 那些字节），但路径映射会指向错误内容，宁可不记。
+            let before = file.metadata().ok().map(|m| cache::stamp_of(&m));
+            match clamd::scan_reader(socket, &mut file, timeout, cancel) {
+                Ok((verdict, hash)) => {
+                    let result = match &verdict {
+                        clamd::StreamVerdict::Clean => "clean",
+                        clamd::StreamVerdict::Infected(virus) => virus.as_str(),
+                    };
+                    cache.insert(&hash, result);
+                    let after = file.metadata().ok().map(|m| cache::stamp_of(&m));
+                    if before.is_some()
+                        && before == after
+                        && !path_str.starts_with("/proc/")
+                        && let Some(stamp) = after
+                    {
+                        cache.remember_path_hash(&path_str, stamp, &hash);
+                    }
+                    scanned += 1;
+                    let infected = match verdict {
+                        clamd::StreamVerdict::Clean => None,
+                        clamd::StreamVerdict::Infected(virus) => Some(virus),
+                    };
+                    let _ = tx.send(ScanEvent::FileScanned {
+                        path: path_str,
+                        infected,
+                        incomplete: None,
+                    });
+                }
+                // 用户取消不是错误：直接结束，剩下的文件不再扫。
+                Err(_) if cancel.load(Ordering::SeqCst) => break,
+                Err(err) => {
+                    // 只在第一条上发引擎错误（守护进程挂掉时每个文件都会失败，
+                    // 刷屏只会把真正有用的信息淹掉）；每个文件仍然各自记一条
+                    // `Inaccessible`，它们在完成页上是可见的"未扫描"清单。
+                    if !error_reported {
+                        let _ = tx.send(ScanEvent::Error(format!(
+                            "Scan engine error on {path_str}: {err}"
+                        )));
+                        error_reported = true;
+                    }
+                    scanned += 1;
+                    let _ = tx.send(ScanEvent::FileScanned {
+                        path: path_str,
+                        infected: None,
+                        incomplete: Some(IncompleteReason::Inaccessible),
+                    });
+                }
+            }
+        }
+        (scanned, cache, None)
+    }
+
+    /// 先发 `Finished` 让 UI 立刻进入 Done，再在后台线程落盘基因缓存（避免重写
+    /// 几十 MB 的 .tsv 阻塞扫描线程、拖慢 Done 页出现）。
     fn finish_scan(
         start: Instant,
         scanned: usize,
@@ -903,8 +1025,7 @@ mod real {
             let meta = std::fs::metadata(&file).unwrap();
             let candidate = ScanCandidate {
                 hash: "deadbeef".to_string(),
-                size: meta.len(),
-                mtime_ns: cache::mtime_ns(&meta),
+                stamp: cache::stamp_of(&meta),
             };
             assert!(identity_unchanged(file.to_str().unwrap(), &candidate));
 
@@ -943,12 +1064,12 @@ mod real {
 
             let mut cache_a = cache::ScanCache::open_for_files(&dir.join("cache_a.tsv"), &[]);
             let (to_scan_par, hash_par, scanned_par) =
-                prescan(&paths, &tx, &cancel, &mut cache_a, false);
+                prescan(&paths, &tx, &cancel, &mut cache_a, false, false);
 
             let cache_b = cache::ScanCache::open_for_files(&dir.join("cache_b.tsv"), &[]);
             let snapshot_b = cache_b.snapshot();
             let (to_scan_seq, hash_seq, scanned_seq, _writes) =
-                prescan_chunk(&paths, &snapshot_b, &tx, &cancel, MAX_FILESIZE_FAST);
+                prescan_chunk(&paths, &snapshot_b, &tx, &cancel, MAX_FILESIZE_FAST, false);
 
             // 冷缓存 + 未签名的临时文件：两条路径都应该把全部文件判定为
             // "需要 clamscan"，没有文件被就地判定。
@@ -1006,7 +1127,7 @@ mod real {
             {
                 let mut cache = cache::ScanCache::open_for_files(&cache_path, &[]);
                 let (to_scan, hash_by_path, scanned) =
-                    prescan(&paths, &tx, &cancel, &mut cache, false);
+                    prescan(&paths, &tx, &cancel, &mut cache, false, false);
                 assert_eq!(to_scan.len(), N);
                 assert_eq!(scanned, 0);
                 for p in &to_scan {
@@ -1021,7 +1142,7 @@ mod real {
             {
                 let mut cache = cache::ScanCache::open_for_files(&cache_path, &[]);
                 let (to_scan, _hash_by_path, scanned) =
-                    prescan(&paths, &tx, &cancel, &mut cache, false);
+                    prescan(&paths, &tx, &cancel, &mut cache, false, false);
                 assert_eq!(
                     to_scan.len(),
                     0,
@@ -1071,7 +1192,7 @@ mod real {
             let (tx, rx) = std::sync::mpsc::channel();
             let mut writes = Vec::new();
             // 阈值设成 4 字节，让 12 字节的文件必然"超限"，不必真的造一个 100MB 文件。
-            let outcome = prescan_one(&p, &snapshot, &tx, &mut writes, 4);
+            let outcome = prescan_one(&p, &snapshot, &tx, &mut writes, 4, false);
             assert!(matches!(outcome, PrescanOutcome::Resolved));
 
             let mut saw_incomplete = false;
@@ -1106,7 +1227,7 @@ mod real {
             let mut writes = Vec::new();
 
             std::fs::remove_file(&p).unwrap();
-            let outcome = prescan_one(&p, &snapshot, &tx, &mut writes, MAX_FILESIZE_FAST);
+            let outcome = prescan_one(&p, &snapshot, &tx, &mut writes, MAX_FILESIZE_FAST, false);
             assert!(matches!(outcome, PrescanOutcome::Vanished));
 
             while let Ok(event) = rx.try_recv() {
@@ -1179,6 +1300,135 @@ mod real {
 
             assert!(args.iter().any(|a| a == "--bytecode=yes"));
             assert!(!args.iter().any(|a| a == "--bytecode=no"));
+        }
+
+        /// 真机端到端验证 `INSTREAM` 快速扫描路径（默认 `#[ignore]`）。
+        ///
+        /// 需要本机装有 `clamd` + 病毒库：
+        ///
+        /// ```text
+        /// XDG_CONFIG_HOME=/tmp/clv-e2e cargo test instream_against_real_clamd -- --ignored --nocapture
+        /// ```
+        ///
+        /// 用 `XDG_CONFIG_HOME` 隔离私有 clamd 的 socket/配置/扫描缓存，避免污染
+        /// 开发者真实的 `~/.config/CLV3000`。
+        #[test]
+        #[ignore = "needs clamd + virus database; run manually (see doc comment)"]
+        fn instream_against_real_clamd() {
+            use crate::scan::ScanEvent;
+            let dir =
+                std::env::temp_dir().join(format!("clv3000-instream-e2e-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let clean = dir.join("clean.bin");
+            std::fs::write(&clean, b"hello, this file is harmless\n").unwrap();
+            let empty = dir.join("empty.bin");
+            std::fs::write(&empty, b"").unwrap();
+            let eicar = dir.join("eicar.bin");
+            std::fs::write(
+                &eicar,
+                b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*",
+            )
+            .unwrap();
+
+            let profile = DatabaseProfile::Daily;
+            assert!(
+                paths::resolve_database(profile).available(),
+                "需要先装好病毒库（freshclam）"
+            );
+            let (tx, rx) = std::sync::mpsc::channel();
+            let paths = vec![clean.clone(), empty.clone(), eicar.clone()];
+            super::run(
+                PathSource::InMemory(paths),
+                tx,
+                crate::scan::new_cancel_flag(),
+                false,
+                true,
+                profile,
+            );
+
+            let mut infected = Vec::new();
+            let mut incomplete = Vec::new();
+            let mut errors = Vec::new();
+            for event in rx.iter() {
+                match event {
+                    ScanEvent::FileScanned {
+                        path,
+                        infected: Some(name),
+                        ..
+                    } => infected.push((path, name)),
+                    ScanEvent::FileScanned {
+                        path,
+                        incomplete: Some(_),
+                        ..
+                    } => incomplete.push(path),
+                    ScanEvent::Error(e) => errors.push(e),
+                    ScanEvent::Finished { .. } => break,
+                    _ => {}
+                }
+            }
+            assert!(
+                infected
+                    .iter()
+                    .any(|(p, name)| p.ends_with("eicar.bin") && name.contains("Eicar")),
+                "EICAR 必须被检出: {infected:?}"
+            );
+            assert!(
+                !infected.iter().any(|(p, _)| p.ends_with("clean.bin")),
+                "干净文件不能报毒"
+            );
+            assert!(incomplete.is_empty(), "不该有未扫描文件: {incomplete:?}");
+            assert!(errors.is_empty(), "不该有引擎错误: {errors:?}");
+
+            // 第二轮：路径索引/内容缓存应当全部命中，不再把任何文件交给 clamd
+            // （没有 `EngineLoading` 就说明 `pending == 0`，一次文件读取都没发生）。
+            // 缓存落盘在 `finish_scan` 的后台线程里（不能拖慢 Done 页出现），
+            // 这里先等它写完。增量落盘写的是 `scan_cache.delta`（主文件只在
+            // 压缩时重写），两个都认。
+            let cache_file = paths::app_data_dir().join("scan_cache.tsv");
+            let delta = cache::delta_file(&cache_file);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !cache_file.exists() && !delta.exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            assert!(
+                cache_file.exists() || delta.exists(),
+                "扫描缓存必须落盘: {cache_file:?}"
+            );
+            let (tx2, rx2) = std::sync::mpsc::channel();
+            super::run(
+                PathSource::InMemory(vec![clean.clone(), empty.clone(), eicar.clone()]),
+                tx2,
+                crate::scan::new_cancel_flag(),
+                false,
+                true,
+                profile,
+            );
+            let mut second_events = Vec::new();
+            for event in rx2.iter() {
+                let finished = matches!(event, ScanEvent::Finished { .. });
+                second_events.push(event);
+                if finished {
+                    break;
+                }
+            }
+            assert!(
+                !second_events
+                    .iter()
+                    .any(|e| matches!(e, ScanEvent::EngineLoading { .. })),
+                "缓存全命中时不该再打开扫描引擎: {second_events:?}"
+            );
+            assert!(
+                second_events.iter().any(|e| matches!(
+                    e,
+                    ScanEvent::FileScanned { path, infected: Some(_), .. } if path.ends_with("eicar.bin")
+                )),
+                "缓存命中也要报出已知检出: {second_events:?}"
+            );
+            // 私有 clamd 会常驻（这正是它快的原因），测试结束要收掉，别给
+            // 开发机留下一个独立 XDG 下的守护进程。
+            let _ = crate::scan::clamd::stop_user_daemon();
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }
