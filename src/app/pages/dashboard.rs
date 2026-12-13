@@ -196,8 +196,16 @@ fn realtime_strip(ui: &mut egui::Ui, app: &mut App) {
 
     // 默认配置 `enabled = true` 但没授权过：首页直接给 "Enable now"，不要让
     // 用户自己钻进设置页找授权按钮。
-    let needs_authorization =
-        enabled && !app.core.config.realtime.authorized && !matches!(status, Status::NotInstalled);
+    //
+    // 已经在跑（systemd 在应用外拉起、或配置里的 `authorized` 被清掉/改坏）时
+    // 不要再给授权入口：一边显示 Active 一边问"要授权吗"自相矛盾，点下去只是
+    // 又请求一次启动。`preflight_status` 对这种情况也明确要求"如实显示正在保护"。
+    let needs_authorization = enabled
+        && !app.core.config.realtime.authorized
+        && !matches!(
+            status,
+            Status::NotInstalled | Status::Running { .. } | Status::Starting
+        );
     let mut goto_settings = false;
     let mut enable_now = false;
     egui::Frame::default()
@@ -1239,6 +1247,55 @@ mod tests {
             virus_name: "Eicar-Test-Signature".to_string(),
         }];
         assert_eq!(hero_label(outstanding), "System Status: At Risk");
+    }
+
+    /// 实时防护已经在跑时，首页不能再问一次"要授权吗"。
+    ///
+    /// 真实场景：systemd 服务在 CLV3000 之外被拉起（或配置里的 `authorized`
+    /// 被清掉/改坏），`preflight_status` 如实返回 `Running`。旧实现在这里
+    /// 同时渲染 "Active — files are scanned as they are opened" 和 "Enable now"，
+    /// 自相矛盾；点 "Enable now" 只是又一次请求启动。
+    #[test]
+    fn dashboard_running_realtime_does_not_ask_for_authorization() {
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(900.0, 700.0))
+            .with_max_steps(10)
+            .build_ui_state(
+                |ui, app| {
+                    let app = app.get_or_insert_with(|| {
+                        let mut app = App::new(ui.ctx(), None);
+                        app.core.config = crate::config::AppConfig::default();
+                        assert!(
+                            !app.core.config.realtime.authorized,
+                            "本用例的前提是配置里尚未授权"
+                        );
+                        app.core.virus_db.force_setup_probe(
+                            crate::system_setup::Detection::fixture(true, true, true),
+                        );
+                        app.core.virus_db.db_version = Some("ClamAV 1.4.4/28088".to_string());
+                        app.core
+                            .realtime
+                            .apply_snapshot(crate::agent::RealtimeSnapshot {
+                                status: crate::realtime::Status::Running { pid: 4242 },
+                                ..Default::default()
+                            });
+                        app
+                    });
+                    let ctx = ui.ctx().clone();
+                    dashboard_page(ui, &ctx, app);
+                },
+                None,
+            );
+        harness.run();
+
+        assert!(
+            harness.query_by_label("Enable now").is_none(),
+            "实时防护正在运行时不应再出现授权入口（Enable now）"
+        );
+        assert!(
+            harness.query_by_label("Configure").is_some(),
+            "运行中应给 Configure 入口，而不是授权入口"
+        );
     }
 
     /// 区块间距必须与"有没有可选状态条"无关。

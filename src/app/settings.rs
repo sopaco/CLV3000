@@ -1387,7 +1387,15 @@ fn realtime_tab(ui: &mut egui::Ui, app: &mut App) {
             let authorized = app.core.config.realtime.authorized;
             // 默认 `enabled = true` 但还没授权过：给出一个明确的「启用」动作，
             // 而不是只显示一句"等待授权"让用户自己猜怎么授权。
-            if installed && enabled && !authorized {
+            //
+            // 服务已经在跑（systemd 在应用外拉起、或配置里的 `authorized` 丢了）
+            // 时不要再要一次授权：上面状态行已经写着 Active，这里再出现
+            // "Enable protection" 就是自相矛盾的。
+            let already_running = matches!(
+                status,
+                crate::realtime::Status::Running { .. } | crate::realtime::Status::Starting
+            );
+            if installed && enabled && !authorized && !already_running {
                 ui.add_space(8.0);
                 if widgets::pill_button_tone(ui, "Enable protection", true, PillTone::Primary) {
                     app.core.config.realtime.authorized = true;
@@ -1807,6 +1815,50 @@ mod tests {
                 .query_by_label("Real-time scan errors (2):")
                 .is_some(),
             "多条错误要显示总数，而不是只显示最近一条"
+        );
+    }
+
+    /// 服务已经在跑时，设置页不能再显示 "Enable protection"：状态行写着
+    /// Active，下面再要一次授权自相矛盾。真实场景是 systemd 在 CLV3000 之外
+    /// 拉起服务、或配置里的 `authorized` 被清掉/改坏。
+    #[test]
+    fn realtime_tab_hides_enable_button_while_running() {
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(900.0, 900.0))
+            .with_max_steps(10)
+            .build_ui_state(
+                |ui, app: &mut Option<App>| {
+                    let app = app.get_or_insert_with(|| {
+                        let mut app = App::new(ui.ctx(), None);
+                        app.core.config = crate::config::AppConfig::default();
+                        assert!(
+                            !app.core.config.realtime.authorized,
+                            "本用例的前提是配置里尚未授权"
+                        );
+                        app.core
+                            .realtime
+                            .apply_snapshot(crate::agent::RealtimeSnapshot {
+                                status: crate::realtime::Status::Running { pid: 4242 },
+                                ..Default::default()
+                            });
+                        app
+                    });
+                    realtime_tab(ui, app);
+                },
+                None,
+            );
+        crate::theme::apply(&harness.ctx);
+        harness.run();
+
+        assert!(
+            harness
+                .query_by_label("Active — watching for threats")
+                .is_some(),
+            "运行中必须如实显示 Active"
+        );
+        assert!(
+            harness.query_by_label("Enable protection").is_none(),
+            "已经在运行时不应再要一次授权（Enable protection）"
         );
     }
 

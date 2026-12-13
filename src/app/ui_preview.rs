@@ -84,6 +84,30 @@ fn reset_config(app: &mut App) {
     app.core.config = AppConfig::default();
     app.core.config.last_quick_scan = None;
     app.core.config.last_full_scan = None;
+    // 预览默认是一台"配置完成、实时防护已授权"的机器：authorized=false 会让
+    // 首页状态条在 Active 旁边再给一个 "Enable now"，那是另一种自相矛盾。
+    app.core.config.realtime.authorized = true;
+}
+
+/// 固定 ClamAV 组件探测结果（`daemon` = 是否装了 clamav-daemon）。不随本机
+/// 实际装了哪些包漂移，否则依赖提示条/自检清单的截图不可复现。
+fn probe_components(app: &mut App, daemon: bool) {
+    app.core
+        .virus_db
+        .force_setup_probe(crate::system_setup::Detection::fixture(true, true, daemon));
+}
+
+/// 固定实时防护快照。真实快照由代理/本机 systemd 服务提供（`preflight_status`
+/// 会读真实二进制与 service 状态），预览里必须显式注入，否则提交到仓库的截图
+/// 会随开发机"有没有在跑实时防护"变化——而且会和上面固定的组件探测结果打架
+/// （组件说没装守护进程、状态却说 Active）。
+fn set_realtime(app: &mut App, status: crate::realtime::Status) {
+    app.core
+        .realtime
+        .apply_snapshot(crate::agent::RealtimeSnapshot {
+            status,
+            ..Default::default()
+        });
 }
 
 fn past_timestamp(hour: u16, minute: u16) -> Timestamp {
@@ -130,16 +154,19 @@ fn render_ui_preview() {
     // 弹窗锚定均在前几帧收敛）即可。
     let settle = |harness: &mut Harness<'_, Option<App>>| harness.run_steps(8);
 
-    // ── 公共底座：确定性配置 + 非零资源条（否则 CPU/内存条恒为空）。
+    // ── 公共底座：确定性配置 + "配置完成、正在保护"的健康机器 + 非零资源条
+    // （否则 CPU/内存条恒为空）。
     // db_version 预置 Some：仪表盘信息卡会懒加载版本号，真实路径是 clamscan -V
     // 子进程——AGENTS.md 禁止 harness 起子进程，预置跳过（见 dashboard_page）。
     with_app(&mut harness, |app| {
         reset_config(app);
-        // 组件探测固定成"扫描器/更新器已装、clamav-daemon 未装"：预览图不随
-        // 本机实际装了哪些 ClamAV 包变化（依赖条/自检清单才有稳定回归基线）。
-        app.core
-            .virus_db
-            .force_setup_probe(crate::system_setup::Detection::fixture(true, true, false));
+        // 组件探测固定成"扫描器/更新器/clamav-daemon 都已装"：截图不随本机实际
+        // 装了什么漂移。缺守护进程的形态留给 00（新装机器）覆盖依赖提示条。
+        probe_components(app, true);
+        // 实时防护固定成"已授权、服务在跑"，与上面的组件探测保持一致。真实
+        // 快照来自本机（agent/systemd），不注入的话截图会随开发机状态变化，
+        // 还会和组件条打架（详见 set_realtime 注释）。
+        set_realtime(app, crate::realtime::Status::Running { pid: 4242 });
         // 预置**生产形态**的版本串：`clamscan -V` 解析出来是
         // `28167 (Sat Oct 28 09:32:57 2026)`（clamav_info::parse_database_from_clamscan_v），
         // 不是 clamscan 的原始输出行——之前预置原始行，预览里量到的截断效果
@@ -156,13 +183,23 @@ fn render_ui_preview() {
     });
     settle(&mut harness);
 
-    // 0. 仪表盘 · 首次使用（没有任何扫描记录）——空状态是引导，不是"你什么都没做"
+    // 0. 仪表盘 · 首次使用（没有任何扫描记录）——空状态是引导，不是"你什么都没做"。
+    //    这一张同时是"新装机器"：只装了扫描器/更新器，还没有 ClamAV 守护进程，
+    //    用来覆盖依赖提示条 + 实时防护"Not available"的一致形态。
+    with_app(&mut harness, |app| {
+        probe_components(app, false);
+        set_realtime(app, crate::realtime::Status::NotInstalled);
+    });
+    settle(&mut harness);
     let img = save(&mut harness, "00-dashboard-first-run");
     analysis::ascii_preview("00-dashboard-first-run", &img);
     analysis::probe_chrome(&img);
 
-    // 1. 仪表盘 · 安全态（预置两条扫描记录，信息卡有内容可展示）
+    // 1. 仪表盘 · 安全态（预置两条扫描记录，信息卡有内容可展示）。
+    //    从这一张起切回完全健康的机器：组件齐全 + 实时防护已授权并在运行。
     with_app(&mut harness, |app| {
+        probe_components(app, true);
+        set_realtime(app, crate::realtime::Status::Running { pid: 4242 });
         app.core.config.last_quick_scan = Some(ScanRecord {
             time: past_timestamp(9, 12),
             threats_found: 0,
