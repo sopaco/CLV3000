@@ -10,6 +10,8 @@ pub(crate) enum SettingsTab {
     Ignored,
     General,
     Realtime,
+    /// 应用 / 引擎 / 系统信息与项目链接（只读，放在最后）。
+    About,
 }
 
 /// 设置页里四个路径列表：扫描包含/排除、实时监控监听/排除。

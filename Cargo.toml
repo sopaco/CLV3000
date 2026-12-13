@@ -9,8 +9,9 @@ default-run = "clv3000"
 blake3 = "1"   # 文件基因缓存：内容哈希，纯 Rust、跨平台、比 SHA-256 快很多
 directories = "6.0.0"
 # Linux 上 eframe 必须显式启用 x11 + wayland 两个后端：`default-features = false`
-# 会把它们一起关掉，窗口根本创建不出来。
-eframe = { version = "0.36.1", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+# 会把它们一起关掉，窗口根本创建不出来。`links` 让 `egui::Hyperlink` /
+# `Context::open_url` 真正交给系统浏览器打开——没有它点击链接只会静默无响应。
+eframe = { version = "0.36.1", default-features = false, features = ["glow", "default_fonts", "links", "x11", "wayland"] }
 egui = "0.36.1"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 # `localtime.rs` 需要 `libc::localtime_r` 才能拿到本地时间（详见该文件注释）。

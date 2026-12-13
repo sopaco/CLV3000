@@ -105,6 +105,9 @@ fn render_ui_preview() {
         // 不是 clamscan 的原始输出行——之前预置原始行，预览里量到的截断效果
         // 跟真实运行不一致。编号刻意选 5 位（28167），用来验证千分位显示。
         app.core.virus_db.db_version = Some("28167 (Sat Oct 28 09:32:57 2026)".to_string());
+        // About tab 的引擎版本来自同一次代理刷新；预置成确定值，预览不随
+        // 本机 ClamAV 安装情况变化（也避免向代理发 IPC）。
+        app.core.virus_db.engine_version = Some("1.4.4".to_string());
         app.last_sample = ResourceSample {
             cpu_percent: 23.0,
             mem_used_bytes: 10_314_886_144,
@@ -531,6 +534,14 @@ fn render_ui_preview() {
     settle(&mut harness);
     let img = save(&mut harness, "12b-settings-realtime");
     analysis::ascii_preview("12b-settings-realtime", &img);
+
+    // 12c. 设置页 · About（品牌卡 + ClamAV 版本 + 系统规格 + 项目链接）
+    with_app(&mut harness, |app| {
+        app.core.settings.tab = SettingsTab::About;
+    });
+    settle(&mut harness);
+    let img = save(&mut harness, "12c-settings-about");
+    analysis::ascii_preview("12c-settings-about", &img);
 
     // 13. Toast 浮层（右下角）
     with_app(&mut harness, |app| {

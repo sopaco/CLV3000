@@ -1,51 +1,38 @@
-//! 查询内置 ClamAV 引擎与病毒库版本信息（供「关于」对话框展示）。
+//! 查询内置 ClamAV 引擎与病毒库版本信息（供设置页 About tab / 「关于」视图展示）。
 
 use crate::paths;
 use std::process::Command;
 
 #[derive(Debug, Clone)]
 pub struct ClamAvInfo {
-    /// 仅「关于」视图使用；Linux 版关于视图只在测试构建里存在，因此生产构建不保留该字段。
-    #[cfg(test)]
+    /// `clamscan -V` 输出的引擎版本（例如 `1.4.4`）；引擎缺失时是一句可读的说明。
     pub engine: String,
-    #[cfg(test)]
+    /// 病毒库版本 +（可选的）构建日期，例如 `28170 (Sat Oct 25 09:32:57 2026)`。
     pub database: String,
 }
 
 impl ClamAvInfo {
-    /// 采集引擎 + 病毒库信息。仅「关于」视图使用，而 Linux 版关于视图只在测试构建里存在。
-    #[cfg(test)]
+    /// 采集引擎 + 病毒库信息（同一次 `clamscan -V` 调用，不重复起子进程）。
+    ///
+    /// 由代理的版本刷新线程调用：GUI 进程不直接执行 ClamAV 命令（进程边界见
+    /// `lib.rs`），设置页只消费代理推回来的结果。
     pub fn gather() -> Self {
-        Self {
-            engine: query_engine_version(),
-            database: query_database_version(),
+        let engine_available = paths::clamscan_available();
+        match run_clamscan_version_flag() {
+            Ok(text) => Self {
+                engine: parse_engine_from_clamscan_v(&text).unwrap_or_else(|| first_line(&text)),
+                database: parse_database_from_clamscan_v(&text)
+                    .unwrap_or_else(summarize_database_files),
+            },
+            Err(e) => Self {
+                engine: if engine_available {
+                    format!("Unavailable ({e})")
+                } else {
+                    "Not found (ClamAV engine missing)".to_string()
+                },
+                database: summarize_database_files(),
+            },
         }
-    }
-
-    /// 只查病毒库版本（更新完成后刷新界面用，避免再跑一遍引擎查询）。
-    pub fn database_version() -> String {
-        query_database_version()
-    }
-}
-
-#[cfg(test)]
-fn query_engine_version() -> String {
-    if !paths::clamscan_available() {
-        return "Not found (ClamAV engine missing)".to_string();
-    }
-    match run_clamscan_version_flag() {
-        Ok(text) => parse_engine_from_clamscan_v(&text).unwrap_or_else(|| first_line(&text)),
-        Err(e) => format!("Unavailable ({e})"),
-    }
-}
-
-fn query_database_version() -> String {
-    if !paths::clamscan_available() {
-        return summarize_database_files();
-    }
-    match run_clamscan_version_flag() {
-        Ok(text) => parse_database_from_clamscan_v(&text).unwrap_or_else(summarize_database_files),
-        Err(_) => summarize_database_files(),
     }
 }
 
@@ -73,7 +60,6 @@ fn run_clamscan_version_flag() -> Result<String, String> {
     }
 }
 
-#[cfg(test)]
 fn parse_engine_from_clamscan_v(line: &str) -> Option<String> {
     let head = line.split('/').next()?.trim();
     head.strip_prefix("ClamAV")
@@ -94,7 +80,6 @@ fn parse_database_from_clamscan_v(line: &str) -> Option<String> {
     }
 }
 
-#[cfg(test)]
 fn first_line(text: &str) -> String {
     text.lines().next().unwrap_or(text).trim().to_string()
 }

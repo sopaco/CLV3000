@@ -172,6 +172,9 @@ impl AppCore {
                     if let Some(version) = status.db_version {
                         self.virus_db.set_db_version(version);
                     }
+                    if let Some(version) = status.engine_version {
+                        self.virus_db.set_engine_version(version);
+                    }
                     self.virus_db.set_update_running(status.update_running);
                     // GUI 可能在代理扫描进行中才打开：先显示"正在扫描"，
                     // 后续进度事件会继续推进界面。没有这一步，窗口刚打开
@@ -225,6 +228,9 @@ impl AppCore {
                 }
                 AgentEvent::DbVersion(version) => {
                     self.virus_db.set_db_version(version);
+                }
+                AgentEvent::EngineVersion(version) => {
+                    self.virus_db.set_engine_version(version);
                 }
                 AgentEvent::ScanPaused { paused } => {
                     // 代理确认的暂停状态：两个页面里正在跑的那个同步过来，

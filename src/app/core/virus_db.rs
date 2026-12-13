@@ -41,6 +41,8 @@ pub(crate) struct VirusDbState {
     /// 页面内容高度缓存（垂直居中用，见 `widgets::vertically_centered`）。
     pub(crate) content_height: f32,
     pub(crate) db_version: Option<String>,
+    /// ClamAV 引擎版本；与 `db_version` 同一次代理刷新推回。
+    pub(crate) engine_version: Option<String>,
     /// 已经向代理发过版本查询、还没收到回复：避免每帧重复发 IPC。
     version_requested: bool,
     engine_probe: Option<EngineProbe>,
@@ -66,6 +68,7 @@ impl VirusDbState {
             updating: false,
             content_height: 0.0,
             db_version: None,
+            engine_version: None,
             version_requested: false,
             engine_probe: None,
             self_check_done: false,
@@ -127,6 +130,7 @@ impl VirusDbState {
         self.service_active_probe = None;
         self.engine_probe = None;
         self.db_version = None;
+        self.engine_version = None;
         self.version_requested = false;
         self.refresh_db_version(ctx.clone());
     }
@@ -232,6 +236,7 @@ impl VirusDbState {
                             self.invalidate_setup_probe();
                             self.engine_probe = None;
                             self.db_version = None;
+                            self.engine_version = None;
                             self.version_requested = false;
                             self.refresh_db_version(ctx.clone());
                             outcome = Some(InstallEvent::Succeeded);
@@ -291,6 +296,15 @@ impl VirusDbState {
         if self.db_version.as_deref() != Some(version.as_str()) {
             self.db_version = Some(version);
         }
+        self.version_requested = false;
+    }
+
+    /// 代理推送引擎版本后调用。
+    pub(crate) fn set_engine_version(&mut self, version: String) {
+        if self.engine_version.as_deref() != Some(version.as_str()) {
+            self.engine_version = Some(version);
+        }
+        // 引擎与病毒库同一次刷新推回；没有收到 DbVersion 时这里也要解锁重试。
         self.version_requested = false;
     }
 

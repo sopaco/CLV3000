@@ -810,26 +810,37 @@ fn is_generated_excluded_impl(
 
 /// 从 `dir` 向上最多看 6 层，找规则里的标记文件。项目根通常就在匹配目录的
 /// 上一两层；限制层数避免在 `/` 下做大范围 stat。
+///
+/// 每层只 `read_dir` **一次**：`markers` 里可能有好几个 `*.csproj` 这类通配
+/// 项，逐项各读一遍目录在事件热路径上是 4 倍的无谓开销（`~/bin`、`~/.local/bin`
+/// 恰好是默认监听根，`bin` 规则就挂在这里）。
 fn has_project_marker(dir: &std::path::Path, markers: &[&str]) -> bool {
     let mut current = Some(dir);
     for _ in 0..6 {
         let Some(candidate) = current else {
             break;
         };
-        for marker in markers {
-            if marker_glob_match(candidate, marker) {
-                return true;
-            }
+        if dir_has_marker(candidate, markers) {
+            return true;
         }
         current = candidate.parent();
     }
     false
 }
 
-/// 标记文件既可以是普通文件名，也可以带 `*`（如 `*.csproj`）。
-fn marker_glob_match(dir: &std::path::Path, marker: &str) -> bool {
-    if !marker.contains('*') && !marker.contains('?') {
-        return dir.join(marker).exists();
+/// 单层目录的标记判定：非通配项直接 `stat`（便宜，且常见情况在 `read_dir`
+/// 之前就能命中），通配项共用同一次 `read_dir`。
+fn dir_has_marker(dir: &std::path::Path, markers: &[&str]) -> bool {
+    let mut globs = Vec::new();
+    for marker in markers {
+        if marker.contains(['*', '?']) {
+            globs.push(*marker);
+        } else if dir.join(marker).exists() {
+            return true;
+        }
+    }
+    if globs.is_empty() {
+        return false;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return false;
@@ -838,7 +849,7 @@ fn marker_glob_match(dir: &std::path::Path, marker: &str) -> bool {
         entry
             .file_name()
             .to_str()
-            .is_some_and(|name| glob_match(marker, name))
+            .is_some_and(|name| globs.iter().any(|glob| glob_match(glob, name)))
     })
 }
 
@@ -854,6 +865,15 @@ fn name_matches(pattern: &str, name: &str) -> bool {
 /// 极简通配匹配：只支持 `*`（任意长度）和 `?`（任意单字符），不跨 `/`。
 /// 目录名里不会有 `/`，所以不需要路径分隔符语义。
 fn glob_match(pattern: &str, text: &str) -> bool {
+    // 绝大多数规则/标记是 `*.csproj`、`*.egg-info` 这种"单星号 + 固定后缀"：
+    // `ends_with` 不需要为 pattern/text 各分配一个 `Vec<char>`。这个函数在
+    // `read_dir` 的逐条目循环里被调用，分配开销会被目录条目数放大。
+    // 语义与下面的实现一致（`*` 允许匹配空串，与 `ends_with` 相同）。
+    if let Some(suffix) = pattern.strip_prefix('*')
+        && !suffix.contains(['*', '?'])
+    {
+        return text.ends_with(suffix);
+    }
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
     let (mut pi, mut ti) = (0usize, 0usize);
@@ -1704,6 +1724,46 @@ last_quick_scan = { time = { year = 2026, month = 1, day = 1, hour = 0, minute =
     }
 
     /// `build` / `bin` / `obj` 这类普通名字只有旁边存在项目标记时才排除。
+    /// 通配型项目标记（`bin` 规则用 `*.csproj`）：同一层只读一次目录，
+    /// 且没有标记的普通 `bin/` 不能被误排除（它可能是用户自己的工具目录，
+    /// 也是默认监听根 `~/bin`、`~/.local/bin`）。
+    #[test]
+    fn glob_project_marker_gates_ambiguous_dirs() {
+        let root = std::env::temp_dir().join(format!(
+            "clv3000-exclude-glob-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let project = root.join("csapp");
+        let project_bin = project.join("bin");
+        let plain_bin = root.join("plain").join("bin");
+        std::fs::create_dir_all(&project_bin).unwrap();
+        std::fs::create_dir_all(&plain_bin).unwrap();
+        std::fs::write(project.join("App.csproj"), "").unwrap();
+        let names = default_realtime_exclude_names();
+
+        assert!(
+            is_generated_excluded_path(&project_bin.join("Debug/App.dll"), &names),
+            "*.csproj 旁边的 bin/ 是构建产物，应被排除"
+        );
+        assert!(
+            !is_generated_excluded_path(&plain_bin.join("tool"), &names),
+            "没有项目标记的 bin/ 不能误排除"
+        );
+
+        // 通配匹配的等价语义（`*` 允许匹配空前缀）。
+        assert!(glob_match("*.csproj", "App.csproj"));
+        assert!(glob_match("*.csproj", ".csproj"));
+        assert!(!glob_match("*.csproj", "App.csprojx"));
+        assert!(glob_match("*", "anything"));
+        assert!(glob_match("App.?sproj", "App.csproj"));
+        assert!(!glob_match("App.?sproj", "App.cxsproj"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn ambiguous_dir_needs_project_marker() {
         let root = std::env::temp_dir().join(format!(

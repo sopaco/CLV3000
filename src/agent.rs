@@ -131,6 +131,10 @@ pub struct AgentStatus {
     pub scanning: Option<ScanRunning>,
     pub update_running: bool,
     pub db_version: Option<String>,
+    /// ClamAV 引擎版本（例如 `1.4.4`）。老版本代理没有该字段，反序列化时保持
+    /// `None`，GUI 会再发一次版本刷新请求。
+    #[serde(default)]
+    pub engine_version: Option<String>,
     /// 关键文件被外部改动的记录。GUI 连接时通过 `Hello` 拿到当前集合。
     #[serde(default)]
     pub tamper: Vec<TamperInfo>,
@@ -210,6 +214,8 @@ pub enum AgentEvent {
         result: Result<UpdateOutcome, String>,
     },
     DbVersion(String),
+    /// ClamAV 引擎版本（设置页 About 展示）。
+    EngineVersion(String),
     /// 扫描暂停状态变化（用户点 Pause/Resume）。
     ScanPaused {
         paused: bool,
@@ -452,8 +458,9 @@ struct Agent {
     update_rx: Option<Receiver<Result<UpdateOutcome, String>>>,
     /// 这次更新是否由自动调度发起（决定成功/失败是否发桌面通知）。
     update_auto: bool,
-    version_rx: Option<Receiver<String>>,
+    version_rx: Option<Receiver<ClamAvInfo>>,
     db_version: Option<String>,
+    engine_version: Option<String>,
     auto_scan: AutoScanState,
     last_auto_update: Option<Instant>,
     /// 自动更新启动失败后的下一次重试时刻；`None` 表示没有待重试。
@@ -495,6 +502,7 @@ impl Agent {
             update_auto: false,
             version_rx: None,
             db_version: None,
+            engine_version: None,
             auto_scan: AutoScanState::new(),
             last_auto_update: None,
             auto_update_retry_at: None,
@@ -718,6 +726,7 @@ impl Agent {
             scanning: self.scan.as_ref().map(|scan| scan.current.clone()),
             update_running: self.update_rx.is_some(),
             db_version: self.db_version.clone(),
+            engine_version: self.engine_version.clone(),
             tamper: self.tamper.clone(),
         }
     }
@@ -1311,7 +1320,9 @@ impl Agent {
         let (tx, rx) = channel();
         self.version_rx = Some(rx);
         std::thread::spawn(move || {
-            let _ = tx.send(ClamAvInfo::database_version());
+            // 一次 `clamscan -V` 同时拿到引擎与病毒库版本；GUI 的 About 页
+            // 两个都要显示。
+            let _ = tx.send(ClamAvInfo::gather());
         });
     }
 
@@ -1320,12 +1331,14 @@ impl Agent {
             return;
         };
         match rx.try_recv() {
-            Ok(version) => {
+            Ok(info) => {
                 self.version_rx = None;
-                if self.db_version.as_deref() != Some(version.as_str()) {
-                    self.db_version = Some(version.clone());
-                    self.broadcast(AgentEvent::DbVersion(version));
-                }
+                // 每次都广播（即使值没变）：GUI 用它清掉「已请求、等回复」标记，
+                // 否则一次返回相同版本的刷新会让 GUI 永远不再重试。
+                self.db_version = Some(info.database.clone());
+                self.engine_version = Some(info.engine.clone());
+                self.broadcast(AgentEvent::DbVersion(info.database));
+                self.broadcast(AgentEvent::EngineVersion(info.engine));
             }
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => self.version_rx = None,

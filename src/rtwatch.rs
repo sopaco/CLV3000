@@ -15,9 +15,10 @@
 //! 1. **执行同步拦截**：`FAN_OPEN_EXEC_PERM` 事件在放行前同步扫描（fd 直接
 //!    `INSTREAM` 给 clamd），检出即 `FAN_DENY`。这是唯一会阻塞用户操作的地方，
 //!    而且只阻塞"执行"这一条路径。
-//! 2. **打开/写入异步扫描**：`FAN_OPEN` / `FAN_CLOSE_WRITE` / `FAN_MOVED_TO`
-//!    只记录路径，由后台线程攒批后用 `clamdscan --multiscan` 扫，不阻塞任何
-//!    `open()`/`write()`/`close()`。
+//! 2. **打开/写入异步扫描**：`FAN_OPEN` / `FAN_CLOSE_WRITE` 只记录路径，由后台
+//!    线程攒批后通过 clamd `INSTREAM` 扫——每个文件只读一遍，边推流边算
+//!    BLAKE3，不阻塞任何 `open()`/`write()`/`close()`；没有配置 clamd socket
+//!    时才退回 `clamdscan --multiscan`（那条路拿不到内容哈希，需要先读一遍）。
 //! 3. **信任缓存**：复用 `scan::cache` 的 BLAKE3 内容缓存（带病毒库版本失效），
 //!    同一个文件/同一份内容只真正扫一次。
 //! 4. **目录名排除**：`target/`、`node_modules/`、`.git/` 等按名字在任意层级
@@ -76,6 +77,9 @@ const CACHE_SAVE_INTERVAL: Duration = Duration::from_secs(30);
 /// 病毒库指纹检查间隔：freshclam 更新后必须让旧缓存失效。10 秒足够短——每次
 /// 只 stat 几个 `.cld`/`.cvd`，比一次漏扫的代价低得多。
 const DB_CHECK_INTERVAL: Duration = Duration::from_secs(10);
+/// 重试队列的检查节拍。到期粒度是 5 秒，1 秒足够；节流的意义是把"每来一个
+/// 事件就扫一遍 retry 表"的开销摊薄，同时保证重试不被事件流量饿死。
+const RETRY_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// 事件队列上限（条）。无界队列在 `npm install`/解压这类文件风暴里会吃掉
 /// 所有内存；有界 + 丢弃计数 + 补偿扫描是这里唯一可接受的取舍。
 const EVENT_QUEUE_CAPACITY: usize = 8192;
@@ -547,7 +551,12 @@ impl Shared {
 
     /// 查询信任缓存。返回 `(结论, 已知内容哈希)`；未命中时哈希可能是刚算出来的，
     /// 扫描完成后直接复用，避免再读一遍文件。
-    fn trust(&self, path: &Path, stamp: &cache::FileStamp) -> (Trust, Option<String>) {
+    fn trust(
+        &self,
+        path: &Path,
+        stamp: &cache::FileStamp,
+        defer_hash: bool,
+    ) -> (Trust, Option<String>) {
         let key = path.to_string_lossy().to_string();
         let mut known = None;
         {
@@ -563,6 +572,12 @@ impl Shared {
             }
         }
         if known.is_none() {
+            // 走 clamd `INSTREAM` 时**不在这里读**：扫描阶段打开一次文件、边推流
+            // 边算哈希（与执行拦截同一条路径），同一份内容不会读两遍。旧实现先
+            // 整份 BLAKE3 再把路径交给 clamdscan，批量扫描的 IO 直接翻倍。
+            if defer_hash {
+                return (Trust::Unknown, None);
+            }
             known = cache::file_hash(path);
             // 读文件期间内容可能已经被替换：新哈希描述的是旧内容，不能拿它
             // 查缓存并宣布当前路径干净（否则替换后的文件会被直接放行）。
@@ -675,6 +690,29 @@ impl Shared {
         self.record(&file.path, file.stamp, file.hash.as_deref(), result);
     }
 
+    /// 记录一次「扫描本身产出的内容哈希」（`INSTREAM` 路径）。
+    ///
+    /// 哈希与送给 clamd 的字节来自同一次读取，所以 `hash → 结论` 永远成立：
+    /// 文件在扫描期间被替换也不影响这条内容级记录。路径索引（路径 + 身份 →
+    /// 哈希）只在身份没变时才写，否则等于把旧内容的哈希挂到新文件上。
+    fn record_scanned(
+        &self,
+        path: &Path,
+        stamp: cache::FileStamp,
+        hash: &str,
+        unchanged: bool,
+        result: &str,
+    ) {
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(cache) = guard.as_mut() else {
+            return;
+        };
+        cache.insert(hash, result);
+        if unchanged {
+            cache.remember_path_hash(&path.to_string_lossy(), stamp, hash);
+        }
+    }
+
     /// 落盘：文本在锁内准备、磁盘写入在锁外完成。这样 20 万条、几十 MB 的
     /// 重写不会占着执行拦截要用的同一把锁（旧实现每 30 秒无条件重写一次）。
     fn save_cache(&self) {
@@ -770,6 +808,13 @@ impl Shared {
 
     fn should_skip_path(&self, path: &Path) -> bool {
         self.matcher.is_excluded(path)
+    }
+
+    /// 事件读取线程上的排除判定：只查路径前缀（磁盘上的名字规则交给
+    /// [`Shared::should_skip_path`] 在批量线程里做，见
+    /// [`Matcher::is_under_excluded_path`] 的说明）。
+    fn should_skip_event_path(&self, path: &Path) -> bool {
+        self.matcher.is_under_excluded_path(path)
     }
 
     /// 目录版：目录自身命中名字规则时整棵跳过。
@@ -898,6 +943,20 @@ impl Matcher {
     fn is_excluded_dir(&self, path: &Path) -> bool {
         self.paths.iter().any(|excluded| path.starts_with(excluded))
             || config::is_generated_excluded_path(path, &self.names)
+    }
+
+    /// 事件读取线程专用的排除判定：**只**看路径前缀。
+    ///
+    /// 目录名规则（`node_modules`/`target`/`bin`…）在 `add_tree` 挂标记时已经
+    /// 整棵剪掉，被排除的目录收不到任何事件；需要逐文件复判的只有"标记文件在
+    /// 目录挂上之后才出现"这一小段竞态，交给批量线程的 `prepare` 判即可。
+    ///
+    /// 不能在读取线程上做名字规则：`bin`/`build` 这类"需项目标记才排除"的
+    /// 规则要向上逐层 `read_dir`，单次实测约 30 µs，而 `~/bin`、`~/.local/bin`
+    /// 正是默认监听根——读取线程是唯一在 drain fanotify 队列的线程，写风暴时
+    /// 这些开销会把 `FAN_OPEN_EXEC_PERM` 的响应一起推后。
+    fn is_under_excluded_path(&self, path: &Path) -> bool {
+        self.paths.iter().any(|excluded| path.starts_with(excluded))
     }
 }
 
@@ -1310,7 +1369,7 @@ fn handle_metadata(shared: &Arc<Shared>, meta: &libc::fanotify_event_metadata) {
         }
     };
 
-    if shared.ignore_pid(meta.pid) || shared.should_skip_path(&path) {
+    if shared.ignore_pid(meta.pid) || shared.should_skip_event_path(&path) {
         if perm {
             respond(shared, fd, libc::FAN_ALLOW);
         }
@@ -1693,15 +1752,94 @@ fn batch_loop(shared: Arc<Shared>, rx: Receiver<PathBuf>) {
     let mut last_flush = Instant::now();
     let mut last_save = Instant::now();
     let mut last_db_check = Instant::now();
+    let mut last_retry_check = Instant::now();
     let mut retry: Vec<Retry> = Vec::new();
 
     loop {
+        let now = Instant::now();
         // 病毒库检查必须与事件流量无关：持续写入（解压/构建）时
         // `recv_timeout` 永远走不到 Timeout 分支，旧的"只在空闲时检查"会让
         // 新签名在整段繁忙期间都不生效。每轮都检查一次（10 秒节流）。
-        if last_db_check.elapsed() >= DB_CHECK_INTERVAL {
-            last_db_check = Instant::now();
+        if now.saturating_duration_since(last_db_check) >= DB_CHECK_INTERVAL {
+            last_db_check = now;
             shared.refresh_cache_if_db_changed();
+        }
+        // 落盘/重试/补偿同样不能挂在 Timeout 分支上：持续事件流会让它永远不
+        // 触发（缓存不落盘、重试不到期、丢事件不补偿）。与上面的病毒库检查
+        // 对齐，改成循环顶部的定时判断。
+        if now.saturating_duration_since(last_save) >= CACHE_SAVE_INTERVAL {
+            last_save = now;
+            shared.save_cache();
+        }
+        // 批量窗口到点就扫。事件持续到达时 `recv_timeout` 不会超时，只靠
+        // `pending.len() >= max_batch` 会让 150 ms 的窗口在高频小事件下失效
+        // （表现为"攒够 256 个才扫一次"）。
+        if !pending.is_empty() && now.saturating_duration_since(last_flush) >= window {
+            flush(&shared, &mut pending, &mut queued, &mut retry);
+            // 从**扫描结束**开始算下一个窗口：否则一次慢批量会让随后的每个
+            // 事件都立刻触发一次单文件扫描。
+            last_flush = Instant::now();
+        }
+        // 有事件/目录因队列满被丢弃：补一次扫描。这是"有界队列"的代价，也是
+        // 唯一能保证丢弃不等于漏扫的办法。
+        //
+        // 只在没有待扫文件时做：补偿会重走所有监听根，风暴期间每个空闲周期都
+        // 全量遍历，会让补偿本身成为新的负载来源。冷却期内的溢出只保留
+        // `compensation_pending`，冷却结束后一次扫掉（丢弃数照常累计）。
+        if pending.is_empty() && shared.compensation_pending.load(Ordering::Relaxed) {
+            let due = {
+                let mut last = shared
+                    .compensation_last
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let due = compensation_due(*last, now, COMPENSATION_MIN_INTERVAL);
+                if due {
+                    *last = Some(now);
+                }
+                due
+            };
+            if due {
+                shared.compensation_pending.store(false, Ordering::Relaxed);
+                let dropped = shared.dropped_events.swap(0, Ordering::Relaxed);
+                shared.log.info(&format!(
+                    "compensating scan for {dropped} event(s) dropped from the real-time queue"
+                ));
+                compensate(&shared, &mut pending, &mut queued, &mut retry);
+                last_flush = Instant::now();
+            }
+        }
+        // 失败的批量扫描 5 秒后再试一次；超过 3 次的路径放弃（文件已删除/
+        // 无权限时重试不会成功，只会刷日志）。1 秒检查一次即可，避免每来一个
+        // 事件都扫一遍重试表。
+        if now.saturating_duration_since(last_retry_check) >= RETRY_CHECK_INTERVAL {
+            last_retry_check = now;
+            let mut due = Vec::new();
+            let mut dropped = Vec::new();
+            retry.retain_mut(|entry| {
+                if entry.at > now {
+                    return true;
+                }
+                if entry.attempts >= MAX_RETRIES {
+                    dropped.push(entry.path.clone());
+                    return false;
+                }
+                entry.attempts += 1;
+                entry.at = now + Duration::from_secs(5);
+                due.push(entry.path.clone());
+                true
+            });
+            for path in dropped {
+                // 放弃重试必须留痕：这些文件始终没有被扫描，不能当作干净。
+                shared.log_error(
+                    &path,
+                    "scan failed repeatedly (deleted or unreadable); not scanned",
+                );
+            }
+            for path in due {
+                if queued.insert(path.clone()) {
+                    pending.push(path);
+                }
+            }
         }
         // 没有待扫文件时没必要每 20ms 醒一次：定时任务（缓存落盘、病毒库
         // 指纹）按秒级即可，1 秒的空转唤醒对功耗/CPU 都更友好。
@@ -1728,70 +1866,6 @@ fn batch_loop(shared: Arc<Shared>, rx: Receiver<PathBuf>) {
                 if !pending.is_empty() {
                     flush(&shared, &mut pending, &mut queued, &mut retry);
                     last_flush = Instant::now();
-                }
-                // 有事件/目录因队列满被丢弃：在空闲时补一次扫描。这是"有界
-                // 队列"的代价，但也是唯一能保证丢弃不等于漏扫的办法。
-                //
-                // 冷却期内的溢出只保留 `compensation_pending`，不立刻再走一
-                // 遍监听根：风暴期间每个 1 秒空闲都全量遍历，会让补偿扫描
-                // 本身成为新的负载来源。等待期间的丢弃事件照常累计，冷却期
-                // 结束后一次扫掉。
-                if shared.compensation_pending.load(Ordering::Relaxed) {
-                    let now = Instant::now();
-                    let due = {
-                        let mut last = shared
-                            .compensation_last
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        let due = compensation_due(*last, now, COMPENSATION_MIN_INTERVAL);
-                        if due {
-                            *last = Some(now);
-                        }
-                        due
-                    };
-                    if due {
-                        shared.compensation_pending.store(false, Ordering::Relaxed);
-                        let dropped = shared.dropped_events.swap(0, Ordering::Relaxed);
-                        shared.log.info(&format!(
-                            "compensating scan for {dropped} event(s) dropped from the real-time queue"
-                        ));
-                        compensate(&shared, &mut pending, &mut queued, &mut retry);
-                        last_flush = Instant::now();
-                    }
-                }
-                if last_save.elapsed() >= CACHE_SAVE_INTERVAL {
-                    last_save = Instant::now();
-                    shared.save_cache();
-                }
-                // 失败的批量扫描 5 秒后再试一次；超过 3 次的路径放弃（文件
-                // 已删除/无权限时重试不会成功，只会刷日志）。
-                let now = Instant::now();
-                let mut due = Vec::new();
-                let mut dropped = Vec::new();
-                retry.retain_mut(|entry| {
-                    if entry.at > now {
-                        return true;
-                    }
-                    if entry.attempts >= MAX_RETRIES {
-                        dropped.push(entry.path.clone());
-                        return false;
-                    }
-                    entry.attempts += 1;
-                    entry.at = now + Duration::from_secs(5);
-                    due.push(entry.path.clone());
-                    true
-                });
-                for path in dropped {
-                    // 放弃重试必须留痕：这些文件始终没有被扫描，不能当作干净。
-                    shared.log_error(
-                        &path,
-                        "scan failed repeatedly (deleted or unreadable); not scanned",
-                    );
-                }
-                for path in due {
-                    if queued.insert(path.clone()) {
-                        pending.push(path);
-                    }
                 }
             }
             Err(RecvTimeoutError::Disconnected) => {
@@ -1853,7 +1927,11 @@ fn compensate(
 }
 
 /// 把路径变成"值得扫描的文件"：过滤目录/空文件/超大文件/排除项/缓存命中。
-fn prepare(shared: &Arc<Shared>, path: &Path) -> Option<PendingFile> {
+///
+/// `defer_hash`：走 clamd `INSTREAM` 时置 true——未命中缓存的路径不在这一步
+/// 算哈希，交给扫描阶段"边扫边算"（单次读取）；只有退回 `clamdscan` 批量路径
+/// 时才在这里先算出内容哈希（那条路拿不到哈希）。
+fn prepare(shared: &Arc<Shared>, path: &Path, defer_hash: bool) -> Option<PendingFile> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() {
         return None;
@@ -1881,7 +1959,7 @@ fn prepare(shared: &Arc<Shared>, path: &Path) -> Option<PendingFile> {
         return None;
     }
     let stamp = cache::stamp_of(&meta);
-    let (trust, hash) = shared.trust(path, &stamp);
+    let (trust, hash) = shared.trust(path, &stamp, defer_hash);
     match trust {
         Trust::Clean => return None,
         Trust::Infected(virus) => {
@@ -1918,17 +1996,128 @@ fn flush(
 ) {
     let paths = std::mem::take(pending);
     queued.clear();
+    if paths.is_empty() {
+        return;
+    }
+
+    // 有 clamd socket 时走 `INSTREAM`：打开一次文件、边推流边算 BLAKE3（与执行
+    // 拦截同一条路径）。只有配置里没有 socket 时才退回 `clamdscan --multiscan`
+    // ——那条路拿不到内容哈希，只能在预筛阶段先整份读一遍。
+    let instream_socket = shared
+        .cfg
+        .clamd_socket
+        .clone()
+        .filter(|socket| clamd::reachable(socket));
+    let defer_hash = instream_socket.is_some();
+
     let mut files = Vec::new();
     for path in paths {
-        if let Some(file) = prepare(shared, &path) {
+        if let Some(file) = prepare(shared, &path, defer_hash) {
             files.push(file);
         }
     }
-    // 文件类型分层：高风险类型小批量、尽快出结论；其余类型大批量摊薄往返。
+    if files.is_empty() {
+        return;
+    }
+    // 文件类型分层：高风险类型先扫、尽快出结论；其余可以攒成更大批次摊薄往返。
     let batch = shared.cfg.batch_size.max(1);
     let (risky, benign): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| f.risky);
-    flush_group(shared, &risky, batch, retry);
-    flush_group(shared, &benign, batch.saturating_mul(4), retry);
+    match instream_socket {
+        // INSTREAM 每文件一次往返，分层只决定先后顺序（脚本/可执行先出结论）。
+        Some(socket) => {
+            let ordered: Vec<_> = risky.into_iter().chain(benign).collect();
+            flush_instream(shared, &socket, &ordered, retry);
+        }
+        None => {
+            flush_group(shared, &risky, batch, retry);
+            flush_group(shared, &benign, batch.saturating_mul(4), retry);
+        }
+    }
+}
+
+/// `INSTREAM` 批量扫描：逐个文件打开一次，边推给 clamd 边算 BLAKE3。
+///
+/// 与 [`scan_chunk`]（`clamdscan --multiscan --file-list`）相比：
+/// - **只读一遍**：`clamdscan` 路径必须先整份哈希、再让 clamd 读一遍；
+/// - 不 spawn 进程、不落临时文件，也不受 `clamav` 用户穿越 `/home/<user>`
+///   的权限限制（文件由我们以 root 打开后推流）。
+///
+/// 代价是每文件一次 socket 往返（几十 µs 量级），相对真正扫描时间可以忽略。
+fn flush_instream(
+    shared: &Arc<Shared>,
+    socket: &Path,
+    files: &[PendingFile],
+    retry: &mut Vec<Retry>,
+) {
+    // 批量扫描没有"用户取消"的概念。
+    static NO_CANCEL: AtomicBool = AtomicBool::new(false);
+    let timeout = Duration::from_secs(shared.cfg.scan_timeout_secs.max(5));
+    let mut error_logged = false;
+
+    for file in files {
+        let mut handle = match File::open(&file.path) {
+            Ok(handle) => handle,
+            // 排队后被删除/隔离：没有东西可扫，也不该进重试队列——重试三次后
+            // 会留下一条"未扫描"的假告警（`scan_error_paths` 就是为这个存在的）。
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                retry.retain(|r| r.path != file.path);
+                continue;
+            }
+            Err(_) => {
+                schedule_retry(retry, &file.path);
+                continue;
+            }
+        };
+        // 以**打开后**的身份为准：`prepare` 到真正扫描之间文件可能已经变了。
+        let Some(before) = handle
+            .metadata()
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| cache::stamp_of(&m))
+        else {
+            retry.retain(|r| r.path != file.path);
+            continue;
+        };
+        if before.size == 0 || before.size > shared.max_file_size() {
+            // 期间被清空/撑大：不扫、也不落缓存，等下一次事件重新判。
+            retry.retain(|r| r.path != file.path);
+            continue;
+        }
+
+        match clamd::scan_reader(socket, &mut handle, timeout, &NO_CANCEL) {
+            Ok((verdict, hash)) => {
+                let unchanged = handle
+                    .metadata()
+                    .ok()
+                    .is_some_and(|m| m.is_file() && cache::stamp_of(&m) == before);
+                retry.retain(|r| r.path != file.path);
+                match verdict {
+                    clamd::StreamVerdict::Clean => {
+                        shared.record_scanned(&file.path, before, &hash, unchanged, "clean");
+                    }
+                    clamd::StreamVerdict::Infected(virus) => {
+                        shared.record_scanned(&file.path, before, &hash, unchanged, &virus);
+                        shared.log_detection(&file.path, &virus);
+                    }
+                }
+            }
+            Err(err) => {
+                // clamd 挂掉会让整批立刻失败：只记第一条，逐条刷屏只会把有用
+                // 信息淹掉（与 `run_instream_batch` 的处理一致）。
+                if !error_logged {
+                    shared.log_error(
+                        Path::new("<batch>"),
+                        &format!(
+                            "INSTREAM scan failed ({err}); will retry {} file(s)",
+                            files.len()
+                        ),
+                    );
+                    error_logged = true;
+                }
+                schedule_retry(retry, &file.path);
+            }
+        }
+    }
 }
 
 fn flush_group(
@@ -2279,23 +2468,29 @@ mod tests {
 
         let script = dir.join("tool.sh");
         std::fs::write(&script, b"#!/bin/sh\necho hi\n").unwrap();
-        let risky = prepare(&shared, &script).expect("script must be scanned");
+        let risky = prepare(&shared, &script, false).expect("script must be scanned");
         assert!(risky.risky, "脚本属于高风险类型");
 
         let text = dir.join("notes.txt");
         std::fs::write(&text, b"just text\n").unwrap();
-        let benign = prepare(&shared, &text).expect("text must be scanned");
+        let benign = prepare(&shared, &text, false).expect("text must be scanned");
         assert!(!benign.risky);
 
         let empty = dir.join("empty.bin");
         std::fs::write(&empty, b"").unwrap();
-        assert!(prepare(&shared, &empty).is_none(), "空文件没有扫描价值");
+        assert!(
+            prepare(&shared, &empty, false).is_none(),
+            "空文件没有扫描价值"
+        );
 
         let generated = dir.join("node_modules");
         std::fs::create_dir_all(&generated).unwrap();
         let dep = generated.join("pkg.js");
         std::fs::write(&dep, b"module.exports = 1;\n").unwrap();
-        assert!(prepare(&shared, &dep).is_none(), "生成目录按名字排除");
+        assert!(
+            prepare(&shared, &dep, false).is_none(),
+            "生成目录按名字排除"
+        );
 
         // 稀疏文件：大小超过上限，不能当作干净静默吞掉。
         let big = dir.join("huge.iso");
@@ -2303,13 +2498,195 @@ mod tests {
             .unwrap()
             .set_len(shared.max_file_size() + 1)
             .unwrap();
-        assert!(prepare(&shared, &big).is_none());
+        assert!(prepare(&shared, &big, false).is_none());
         let log = std::fs::read_to_string(&shared.cfg.log).unwrap();
         assert!(
             log.contains("CLV3000-SKIP") && log.contains("huge.iso"),
             "超限文件必须记 SKIP 供 UI 展示: {log}"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 事件读取线程的排除判定只看路径前缀：名字规则（要 `read_dir` 找项目
+    /// 标记）必须留在批量线程，否则 `~/bin`、`~/.local/bin` 这类默认监听根
+    /// 会把唯一在 drain fanotify 队列的线程拖慢。
+    #[test]
+    fn event_path_check_only_matches_path_prefixes() {
+        let (shared, dir, _batch_rx, _exec_rx) = test_shared_with(|cfg| {
+            cfg.exclude_paths = vec![PathBuf::from("/home/u/.cache")];
+        });
+        assert!(shared.should_skip_event_path(Path::new("/home/u/.cache/x.bin")));
+        assert!(
+            !shared.should_skip_event_path(Path::new("/home/u/proj/node_modules/x.js")),
+            "名字规则不能在事件读取线程上判"
+        );
+        // 批量线程（`prepare`）仍然按名字排除，安全语义不变。
+        assert!(shared.should_skip_path(Path::new("/home/u/proj/node_modules/x.js")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `INSTREAM` 记录：哈希与送给 clamd 的字节同源，所以内容级结论永远写入；
+    /// 路径索引只在文件身份没变时才写（否则等于把旧内容的哈希挂到新文件上）。
+    #[test]
+    fn record_scanned_keeps_content_verdict_even_if_identity_changed() {
+        let (shared, dir) = test_shared();
+        let cache_path = dir.join("rtcache.tsv");
+        *shared.cache.lock().unwrap() = Some(ScanCache::open_for_files(&cache_path, &[]));
+
+        let path = dir.join("payload.bin");
+        std::fs::write(&path, b"hello").unwrap();
+        let stamp = cache::stamp_of(&std::fs::metadata(&path).unwrap());
+
+        shared.record_scanned(&path, stamp, "hash-a", false, "clean");
+
+        let mut guard = shared.cache.lock().unwrap();
+        let cache = guard.as_mut().unwrap();
+        assert_eq!(cache.lookup("hash-a").as_deref(), Some("clean"));
+        assert!(
+            cache.quick_hash(&path.to_string_lossy(), &stamp).is_none(),
+            "身份变了就不能写路径索引"
+        );
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 最小 INSTREAM 服务端：读完客户端推流后回一个以 NUL 结尾的应答。
+    fn fake_instream_server(socket: &Path, reply: &'static str) -> std::thread::JoinHandle<()> {
+        let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            // 读到 `zINSTREAM\0` 的结束标记（4 个零字节）为止。测试载荷里没有
+            // 连续零字节，这个近似足够。
+            let mut tail: Vec<u8> = Vec::new();
+            loop {
+                let mut byte = [0u8; 1];
+                if stream.read(&mut byte).unwrap_or(0) == 0 {
+                    break;
+                }
+                tail.push(byte[0]);
+                if tail.len() >= 4 && tail[tail.len() - 4..] == [0, 0, 0, 0] {
+                    break;
+                }
+            }
+            stream.write_all(reply.as_bytes()).unwrap();
+            stream.write_all(&[0]).unwrap();
+        })
+    }
+
+    /// 批量扫描走 INSTREAM：一次读取同时产出「clamd 结论」和「内容哈希」，
+    /// 落缓存后同一路径再 `prepare` 直接命中、不再扫描（双读修复的核心保证）。
+    #[test]
+    fn flush_instream_records_hash_and_path_index_in_one_read() {
+        let (shared, dir) = test_shared();
+        let cache_path = dir.join("rtcache.tsv");
+        *shared.cache.lock().unwrap() = Some(ScanCache::open_for_files(&cache_path, &[]));
+
+        let socket = dir.join("clamd.sock");
+        let server = fake_instream_server(&socket, "stream: OK");
+
+        let path = dir.join("payload.bin");
+        std::fs::write(&path, b"hello").unwrap();
+        let stamp = cache::stamp_of(&std::fs::metadata(&path).unwrap());
+        let mut retry = Vec::new();
+        flush_instream(
+            &shared,
+            &socket,
+            &[PendingFile {
+                path: path.clone(),
+                stamp,
+                hash: None,
+                risky: false,
+            }],
+            &mut retry,
+        );
+        server.join().unwrap();
+
+        assert!(retry.is_empty(), "成功扫描不该进重试队列");
+        let hash = cache::file_hash(&path).expect("hash");
+        {
+            let mut guard = shared.cache.lock().unwrap();
+            let cache = guard.as_mut().unwrap();
+            assert_eq!(cache.lookup(&hash).as_deref(), Some("clean"));
+            assert_eq!(
+                cache.quick_hash(&path.to_string_lossy(), &stamp).as_deref(),
+                Some(hash.as_str()),
+                "身份没变就必须写路径索引，否则下次还要重算哈希"
+            );
+        }
+        // 缓存命中后 `prepare` 不再产出待扫文件：内容没有被读第二遍。
+        assert!(prepare(&shared, &path, true).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `flush` 的后端选择：socket 可达时必须走 INSTREAM（否则会退回
+    /// `clamdscan` 的"先哈希再读"双读路径）。
+    #[test]
+    fn flush_uses_instream_when_socket_is_reachable() {
+        let dir = std::env::temp_dir().join(format!(
+            "clv3000-rtwatch-flush-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("clamd.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        // 1 次可达性探测 + 2 次 INSTREAM。探测连接不发命令就关闭，写应答会
+        // 得到 EPIPE——忽略即可。
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut tail: Vec<u8> = Vec::new();
+                loop {
+                    let mut byte = [0u8; 1];
+                    match stream.read(&mut byte) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                    tail.push(byte[0]);
+                    if tail.len() >= 4 && tail[tail.len() - 4..] == [0, 0, 0, 0] {
+                        break;
+                    }
+                }
+                let _ = stream.write_all(b"stream: OK\0");
+            }
+        });
+
+        let (shared, dir, _batch_rx, _exec_rx) = {
+            let socket = socket.clone();
+            test_shared_with(move |cfg| cfg.clamd_socket = Some(socket))
+        };
+        let cache_path = dir.join("rtcache.tsv");
+        *shared.cache.lock().unwrap() = Some(ScanCache::open_for_files(&cache_path, &[]));
+
+        let mut paths = Vec::new();
+        for (name, body) in [("one.bin", &b"one"[..]), ("two.bin", &b"two"[..])] {
+            let path = dir.join(name);
+            std::fs::write(&path, body).unwrap();
+            paths.push(path);
+        }
+        let mut pending = paths.clone();
+        let mut queued: HashSet<PathBuf> = paths.iter().cloned().collect();
+        let mut retry = Vec::new();
+        flush(&shared, &mut pending, &mut queued, &mut retry);
+        server.join().unwrap();
+
+        assert!(pending.is_empty());
+        assert!(retry.is_empty(), "INSTREAM 成功不该进重试队列");
+        let mut guard = shared.cache.lock().unwrap();
+        let cache = guard.as_mut().unwrap();
+        for path in &paths {
+            let hash = cache::file_hash(path).expect("hash");
+            assert_eq!(
+                cache.lookup(&hash).as_deref(),
+                Some("clean"),
+                "{}",
+                path.display()
+            );
+        }
+        drop(guard);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

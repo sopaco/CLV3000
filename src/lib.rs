@@ -33,6 +33,7 @@ pub mod selfprotect;
 pub mod single_instance;
 pub mod supervisor;
 pub mod sysmon;
+pub mod system_info;
 pub mod system_setup;
 pub mod theme;
 pub mod wakeup;
@@ -40,7 +41,8 @@ pub mod widgets;
 
 pub mod app;
 
-// 「关于」视图当前没有可达入口（托盘菜单已被移除），只为 UI 回归测试保留，
-// 避免把一段无法触达的界面编进发布二进制。
+// 应用/系统信息现在由设置页的 About tab 承担；这个独占窗口的「关于」视图
+// 没有可达入口（托盘菜单已被移除），只为 UI 回归测试保留，避免把一段无法
+// 触达的界面编进发布二进制。
 #[cfg(test)]
 pub mod about_dialog;

@@ -1,8 +1,8 @@
-//! 设置页：四个 tab——General（应用级开关）、Real-time（实时监控）、
-//! Quarantine（隔离区）和 Ignored（忽略列表）。前两个是日常会调的开关，排在最前；
-//! 隔离区/忽略列表是出事后才去翻的管理型内容，放在最后，且各自单独一页——
-//! 两类条目字段和动作都不一样，挤在同一页只能左右分栏，宽窗口下按钮被压到
-//! 独立一行，留白很难看。
+//! 设置页：五个 tab——General（应用级开关）、Real-time（实时监控）、
+//! Quarantine（隔离区）、Ignored（忽略列表）和 About（版本 / 系统规格 / 链接）。
+//! 前两个是日常会调的开关，排在最前；隔离区/忽略列表是出事后才去翻的管理型内容，
+//! About 是只读信息页，放最后，且各自单独一页——两类条目字段和动作都不一样，
+//! 挤在同一页只能左右分栏，宽窗口下按钮被压到独立一行，留白很难看。
 //! 跟仪表盘/扫描页那种"内容居中"的视觉语言不同：这里是列表/开关为主的工具型
 //! 页面，走常规的顶部对齐布局（标题 → tab 栏 → 内容），不套 `vertically_centered`。
 
@@ -28,13 +28,15 @@ pub(super) fn settings_page(ui: &mut egui::Ui, app: &mut App) {
         ui,
         icons::gear,
         "Settings",
-        "Preferences, real-time protection, quarantine and ignore lists",
+        "Preferences, real-time protection, quarantine and app info",
         |_| {},
     );
     ui.add_space(14.0);
 
     let tab = app.core.settings.tab;
-    ui.horizontal(|ui| {
+    // 窄窗口（最小 440px）下五个 tab 一行放不下：wrapped 让 About 换到第二行，
+    // 而不是被右缘裁掉、变成点不到的死 tab。
+    ui.horizontal_wrapped(|ui| {
         ui.add_space(widgets::PAGE_INSET);
         // 应用级开关与实时监控是用户最常调整的两项，排在最前；隔离区/忽略
         // 列表属于"出事后才去翻"的管理型内容，放最后。
@@ -53,6 +55,10 @@ pub(super) fn settings_page(ui: &mut egui::Ui, app: &mut App) {
         if widgets::tab_button(ui, "Ignored", tab == SettingsTab::Ignored) {
             app.core.settings.tab = SettingsTab::Ignored;
         }
+        ui.add_space(4.0);
+        if widgets::tab_button(ui, "About", tab == SettingsTab::About) {
+            app.core.settings.tab = SettingsTab::About;
+        }
     });
     ui.add_space(20.0);
 
@@ -66,6 +72,7 @@ pub(super) fn settings_page(ui: &mut egui::Ui, app: &mut App) {
                     SettingsTab::Realtime => realtime_tab(ui, app),
                     SettingsTab::Quarantine => quarantine_tab(ui, app),
                     SettingsTab::Ignored => ignored_tab(ui, app),
+                    SettingsTab::About => about_tab(ui, app),
                 }
             });
         });
@@ -292,6 +299,245 @@ fn ignored_row(ui: &mut egui::Ui, entry: &IgnoredEntry) -> bool {
     clicked
 }
 
+/// 「About」tab：应用版本、ClamAV 版本、系统规格与项目链接。只读，没有可保存
+/// 的开关，所以整页由三张信息卡组成（品牌卡 → 引擎/系统规格 → 链接）。
+///
+/// 引擎/病毒库版本不在这里直接跑 `clamscan`：GUI 进程不执行 ClamAV 命令
+/// （进程边界见 `lib.rs`）。这里只向代理要一次刷新，值由代理事件流推回来；
+/// 还没收到时显示 "Checking…"，而不是谎报一个版本号。
+fn about_tab(ui: &mut egui::Ui, app: &mut App) {
+    let virus_db = &mut app.core.virus_db;
+    if virus_db.engine_version.is_none() || virus_db.db_version.is_none() {
+        virus_db.refresh_db_version(ui.ctx().clone());
+    }
+    let engine = virus_db
+        .engine_version
+        .clone()
+        .unwrap_or_else(|| "Checking…".to_string());
+    let database = virus_db
+        .db_version
+        .clone()
+        .unwrap_or_else(|| "Checking…".to_string());
+
+    about_content(ui, &engine, &database, crate::system_info::cached());
+}
+
+/// About 页的纯渲染主体：所有取值由调用方传入，kittest 可以喂固定版本号驱动，
+/// 不需要起 clamscan 子进程、也不依赖本机装没装 ClamAV。
+fn about_content(
+    ui: &mut egui::Ui,
+    engine: &str,
+    database: &str,
+    system: &crate::system_info::SystemInfo,
+) {
+    // 这一页都是只读信息：文本不做可选中处理，否则悬停到版本号/系统规格上
+    // 会变成文本编辑的 I-beam 光标，和"可点击的链接行"的指向手光标混在一起。
+    ui.style_mut().interaction.selectable_labels = false;
+
+    about_hero(ui);
+
+    settings_section(ui, "ClamAV", |ui| {
+        info_row(ui, "Engine version", engine);
+        ui.add_space(12.0);
+        row_divider(ui);
+        ui.add_space(12.0);
+        info_row(ui, "Virus database", database);
+    });
+
+    settings_section(ui, "System", |ui| {
+        info_row(ui, "Operating system", &system.os);
+        ui.add_space(12.0);
+        row_divider(ui);
+        ui.add_space(12.0);
+        info_row(ui, "Processor", &system.cpu);
+        ui.add_space(12.0);
+        row_divider(ui);
+        ui.add_space(12.0);
+        info_row(ui, "Memory", &system.memory_summary());
+        ui.add_space(12.0);
+        row_divider(ui);
+        ui.add_space(12.0);
+        info_row(ui, "Storage", &system.storage_summary());
+    });
+
+    settings_section(ui, "Links", |ui| {
+        link_row(
+            ui,
+            icons::globe,
+            "GitHub",
+            "Source code, releases and issue tracker",
+            GITHUB_URL,
+        );
+        ui.add_space(12.0);
+        row_divider(ui);
+        ui.add_space(12.0);
+        link_row(
+            ui,
+            icons::globe,
+            "Website",
+            "Downloads and project information",
+            WEBSITE_URL,
+        );
+    });
+}
+
+const GITHUB_URL: &str = "https://github.com/sopaco/CLV3000";
+const WEBSITE_URL: &str = "https://clv3000.netlify.app/";
+
+/// 品牌卡：logo + 名称 + 版本 + 一句定位。信息卡都用同一套圆角/描边，
+/// 这张卡只是内边距更松、logo 更大，作为页面的视觉锚点。
+///
+/// 整张卡是「打开官网」的入口：点击 logo / 名称 / 任何空白处都直接跳转官网，
+/// 不用用户去下面 Links 区再找一次。鼠标、键盘（聚焦后 Enter/Space）都支持。
+fn about_hero(ui: &mut egui::Ui) {
+    const LOGO_PT: f32 = 72.0;
+
+    let logo = crate::icon_data::app_icon_texture(ui.ctx(), LOGO_PT);
+    let frame = egui::Frame::default()
+        .fill(colors::BG_CARD)
+        .stroke(Stroke::new(1.0, colors::BORDER))
+        .corner_radius(crate::theme::radius::MD)
+        .inner_margin(egui::Margin::same(20))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::Image::new((logo.id(), logo.size_vec2()))
+                        .fit_to_exact_size(Vec2::splat(LOGO_PT))
+                        .corner_radius(crate::theme::radius::LG),
+                );
+                ui.add_space(18.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    widgets::bold_label(ui, "CLV3000", 22.0, colors::TEXT_PRIMARY);
+                    ui.label(
+                        egui::RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION")))
+                            .color(colors::TEXT_SECONDARY)
+                            .size(12.5),
+                    );
+                    ui.add_space(3.0);
+                    ui.label(
+                        egui::RichText::new("Fast, reliable virus protection for even older PCs.")
+                            .color(colors::TEXT_MUTED)
+                            .small(),
+                    );
+                });
+            });
+        });
+
+    let response = ui
+        .interact(
+            frame.response.rect,
+            ui.id().with("about_hero_open_website"),
+            egui::Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Link,
+            true,
+            "Open official website in browser",
+        )
+    });
+    if response.clicked() {
+        ui.ctx().open_url(egui::OpenUrl::new_tab(WEBSITE_URL));
+    }
+    ui.add_space(18.0);
+}
+
+/// 标签列宽度：够放 "Operating system"（最长的标签），又不会把取值挤到
+/// 卡片右半边的窄条里。
+const ABOUT_LABEL_W: f32 = 150.0;
+
+/// 一条「标签 → 取值」。取值可能多行（Storage 每个挂载点一行），用
+/// `horizontal_top` + 固定宽标签列保证标签与取值首行顶对齐；取值按可用宽度
+/// 自动换行（长 CPU 型号在窄窗口下不会溢出卡片）。
+fn info_row(ui: &mut egui::Ui, label: &str, value: &str) {
+    ui.horizontal_top(|ui| {
+        ui.vertical(|ui| {
+            ui.set_width(ABOUT_LABEL_W);
+            ui.label(
+                egui::RichText::new(label)
+                    .color(colors::TEXT_SECONDARY)
+                    .size(12.5),
+            );
+        });
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for line in value.lines() {
+                ui.label(
+                    egui::RichText::new(line)
+                        .color(colors::TEXT_PRIMARY)
+                        .size(13.0),
+                );
+            }
+        });
+    });
+}
+
+/// 链接行：图标砖 + 名称/说明 + 可点击的完整 URL。**整行**都是点击目标
+/// （图标、标题、说明、URL 任点一处都会打开），比"只有 12px 高的 URL 文字能点"
+/// 好按得多；悬停时只切换指向手光标，不再叠描边。
+fn link_row(
+    ui: &mut egui::Ui,
+    icon: fn(&egui::Painter, egui::Rect, Stroke),
+    title: &str,
+    subtitle: &str,
+    url: &str,
+) {
+    let row = ui.horizontal(|ui| {
+        let (response, painter) = ui.allocate_painter(Vec2::splat(32.0), egui::Sense::hover());
+        painter.rect_filled(
+            response.rect,
+            crate::theme::radius::SM,
+            colors::ACCENT_BLUE_BG,
+        );
+        (icon)(
+            &painter,
+            response.rect.shrink(8.0),
+            Stroke::new(1.6, colors::ACCENT_BLUE),
+        );
+        ui.add_space(10.0);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            widgets::bold_label(ui, title, 13.0, colors::TEXT_PRIMARY);
+            ui.label(
+                egui::RichText::new(subtitle)
+                    .color(colors::TEXT_MUTED)
+                    .small(),
+            );
+            ui.label(
+                egui::RichText::new(url)
+                    .color(colors::ACCENT_BLUE)
+                    .size(12.5)
+                    .underline(),
+            );
+        });
+    });
+
+    // 点击区域铺满整行（水平布局只占内容宽，右侧留白点不到）。
+    let row_rect = egui::Rect::from_min_max(
+        row.response.rect.min,
+        egui::pos2(ui.max_rect().right(), row.response.rect.max.y),
+    );
+    let response = ui
+        .interact(
+            row_rect,
+            ui.id().with(("about_link", title)),
+            egui::Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Link,
+            true,
+            format!("Open {title} in browser"),
+        )
+    });
+    if response.clicked() {
+        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+    }
+}
 /// 「General」tab：应用级开关的统一分组——一张卡片，里面是一行一行的设置项，
 /// General tab 的四个分组：启动与后台 / 检测 / 扫描引擎 / 扫描位置。
 fn general_tab(ui: &mut egui::Ui, app: &mut App) {
@@ -1370,7 +1616,7 @@ mod tests {
     //! egui_kittest 驱动**真实**组件的 UI 测试（见 AGENTS.md「UI 代码验证流程」）。
 
     use super::{
-        RowAction, database_profile_row, day_label, ignored_row, next_run_label,
+        RowAction, about_content, database_profile_row, day_label, ignored_row, next_run_label,
         quarantine_confirm_modal, quarantine_row, realtime_status_row, realtime_tab,
         scan_action_row, schedule_editor, settings_page,
     };
@@ -2131,6 +2377,169 @@ mod tests {
             harness.get_all_by_label("Today").count(),
             1,
             "同一天的条目必须共用一个小标题"
+        );
+    }
+
+    /// About tab 必须把需求里点名的信息都渲染出来：应用版本、ClamAV 引擎/病毒库
+    /// 版本、系统规格、两个项目链接。喂固定值驱动纯渲染函数，不碰真实 clamscan。
+    ///
+    /// 注意 `bold_label`（品牌名/链接标题）是自绘文本、不进 accesskit 树，
+    /// 所以这里断言标准 `Label`，品牌文字靠肉眼/预览图覆盖。
+    #[test]
+    fn about_tab_shows_versions_system_specs_and_links() {
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(900.0, 1200.0))
+            .with_max_steps(10)
+            .build_ui_state(
+                |ui, _: &mut ()| {
+                    let system = crate::system_info::SystemInfo::gather();
+                    about_content(ui, "1.4.4", "28167 (Sat Oct 28 09:32:57 2026)", &system);
+                },
+                (),
+            );
+        crate::theme::apply(&harness.ctx);
+        harness.run();
+
+        let version = format!("Version {}", env!("CARGO_PKG_VERSION"));
+        for label in [
+            version.as_str(),
+            "Engine version",
+            "1.4.4",
+            "Virus database",
+            "28167 (Sat Oct 28 09:32:57 2026)",
+            "Operating system",
+            "Processor",
+            "Memory",
+            "Storage",
+            "https://github.com/sopaco/CLV3000",
+            "https://clv3000.netlify.app/",
+        ] {
+            assert!(
+                harness.query_by_label(label).is_some(),
+                "About 页缺少 {label:?}"
+            );
+        }
+    }
+
+    /// 品牌卡整块、Links 两行整行都必须可点，并各自打开正确地址。
+    ///
+    /// 只断言 egui 产出的 `OpenUrl` 命令，不真的拉起浏览器——测试机没有桌面
+    /// 会话也不会弹窗，同时能精确验证"点哪块打开哪个 URL"。
+    #[test]
+    fn about_hero_and_link_rows_open_urls() {
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(900.0, 1200.0))
+            .with_max_steps(10)
+            .build_ui_state(
+                |ui, _: &mut ()| {
+                    let system = crate::system_info::SystemInfo::gather();
+                    about_content(ui, "1.4.4", "28167", &system);
+                },
+                (),
+            );
+        crate::theme::apply(&harness.ctx);
+        harness.run();
+
+        let click_and_collect = |harness: &mut Harness<'_, ()>, label: &str| -> Vec<String> {
+            harness.get_by_label(label).click();
+            harness.step();
+            harness
+                .output()
+                .platform_output
+                .commands
+                .iter()
+                .filter_map(|command| match command {
+                    egui::OutputCommand::OpenUrl(open) => Some(open.url.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        assert_eq!(
+            click_and_collect(&mut harness, "Open official website in browser"),
+            vec![super::WEBSITE_URL.to_string()],
+            "点品牌卡必须打开官网"
+        );
+        assert_eq!(
+            click_and_collect(&mut harness, "Open GitHub in browser"),
+            vec![super::GITHUB_URL.to_string()],
+            "GitHub 链接必须打开仓库地址"
+        );
+        assert_eq!(
+            click_and_collect(&mut harness, "Open Website in browser"),
+            vec![super::WEBSITE_URL.to_string()],
+            "Website 链接必须打开官网"
+        );
+    }
+
+    /// About 页是只读信息页：普通文字悬停不能出现文本编辑的 I-beam 光标；
+    /// 可点的品牌卡/链接行悬停则必须是手型光标。
+    #[test]
+    fn about_page_text_has_no_text_cursor_and_links_use_pointer() {
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(900.0, 1200.0))
+            .with_max_steps(10)
+            .build_ui_state(
+                |ui, _: &mut ()| {
+                    let system = crate::system_info::SystemInfo::gather();
+                    about_content(ui, "1.4.4", "28167", &system);
+                },
+                (),
+            );
+        crate::theme::apply(&harness.ctx);
+        harness.run();
+
+        harness.get_by_label("1.4.4").hover();
+        harness.run();
+        assert_ne!(
+            harness.output().platform_output.cursor_icon,
+            egui::CursorIcon::Text,
+            "只读版本号悬停不能出现文本编辑光标"
+        );
+
+        harness.get_by_label("Open GitHub in browser").hover();
+        harness.run();
+        assert_eq!(
+            harness.output().platform_output.cursor_icon,
+            egui::CursorIcon::PointingHand,
+            "GitHub 链接行悬停应显示手型光标"
+        );
+    }
+
+    /// 设置页 tab 栏必须能点到 About，并且真的渲染了 About 内容——不是只加了
+    /// 一个枚举变体却忘了接分支。
+    #[test]
+    fn settings_page_has_reachable_about_tab() {
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(900.0, 900.0))
+            .with_max_steps(10)
+            .build_ui_state(
+                |ui, app: &mut Option<App>| {
+                    let app = app.get_or_insert_with(|| {
+                        let mut app = App::new(ui.ctx(), None);
+                        app.core.config = crate::config::AppConfig::default();
+                        // 预置版本串：About 页打开时不会向代理发 IPC。
+                        app.core.virus_db.engine_version = Some("1.4.4".to_string());
+                        app.core.virus_db.db_version = Some("28167".to_string());
+                        app
+                    });
+                    settings_page(ui, app);
+                },
+                None,
+            );
+        crate::theme::apply(&harness.ctx);
+        harness.run();
+
+        harness.get_by_label("About").click();
+        harness.run();
+
+        let app = harness.state().as_ref().expect("App 已创建");
+        assert_eq!(app.core.settings.tab, SettingsTab::About);
+        assert!(
+            harness
+                .query_by_label("https://github.com/sopaco/CLV3000")
+                .is_some(),
+            "About tab 打开后必须显示 GitHub 链接"
         );
     }
 }
