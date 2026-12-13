@@ -43,6 +43,13 @@ pub struct Backend {
     pub socket: PathBuf,
 }
 
+/// socket 现在是否真的能连上。`backend` 只看文件是否存在——守护进程崩溃后
+/// socket 文件会残留，若不做这一次探测，整批扫描都会以"每个文件都
+/// Inaccessible"收场。
+pub fn reachable(socket: &Path) -> bool {
+    UnixStream::connect(socket).is_ok()
+}
+
 /// 当前可用的守护进程后端（不发任何命令，纯探测）。
 pub fn backend() -> Option<Backend> {
     let socket = paths::app_clamd_socket();

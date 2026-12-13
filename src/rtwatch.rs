@@ -2225,8 +2225,7 @@ mod tests {
         // 序号必须进目录名：测试是并行跑的，只用 pid + 秒级时间戳会让同一秒
         // 内启动的多个测试共用目录、互相覆盖 `clamonacc.log`（曾导致日志断言
         // 在整套测试里偶发失败）。
-        static SEQ: std::sync::atomic::AtomicUsize =
-            std::sync::atomic::AtomicUsize::new(0);
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
             "clv3000-rtwatch-unit-{}-{}-{}",
             std::process::id(),

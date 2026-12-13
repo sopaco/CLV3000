@@ -214,15 +214,26 @@ mod real {
             return;
         }
 
-        // 有文件要扫、且预筛阶段没拿到可用 daemon：现在才值得拉起/校准它。
-        // 起不来不阻断扫描，退回独立 clamscan（预筛算出的哈希仍可用于缓存）。
-        if clamd_socket.is_none()
-            && use_daemon
+        // 有文件要扫、但预筛阶段没有可用的 daemon（或者探测之后它退出了）：
+        // 现在才值得拉起/校准它。socket 文件可能是崩溃残留，所以连一次再决定，
+        // 不然整批会以"每个文件都 Inaccessible"收场。
+        if use_daemon
             && !deep_mode
-            && let Ok(daemon) = clamd::ensure_for_scan(profile)
+            && clamd_socket
+                .as_ref()
+                .is_none_or(|socket| !clamd::reachable(socket))
         {
-            clamd_socket = Some(daemon.socket.clone());
-            backend = ClamBackend::Clamd { conf: daemon.conf };
+            match clamd::ensure_for_scan(profile) {
+                Ok(daemon) => {
+                    clamd_socket = Some(daemon.socket.clone());
+                    backend = ClamBackend::Clamd { conf: daemon.conf };
+                }
+                // 起不来不阻断扫描：退回独立 clamscan（预筛算出的哈希仍可用）。
+                Err(_) => {
+                    clamd_socket = None;
+                    backend = ClamBackend::Standalone;
+                }
+            }
         }
 
         let work = ClamscanWork {
