@@ -1,0 +1,187 @@
+# Real-Time Watcher Domain
+
+**Module path:** `src/rtwatch.rs`
+**Generated:** 2026-12-13
+
+---
+
+## Overview
+
+This module is the real-time protection engine. It runs as root under systemd and answers
+one question continuously: *is the code about to run safe?* It uses fanotify to intercept
+execution, scans the binary synchronously through clamd when it is not already trusted, and
+denies only on a positive verdict. Ordinary opens and writes are handled separately, in
+batches, so normal file traffic is never blocked.
+
+The module exists because `clamonacc` cannot do this job. It offers permission events on
+open, which means blocking every read, and it has no execute-only gate, no efficient
+multiscan batching, and no name-based exclusion. CLV3000 builds its own engine so that the
+only blocking operation is execution, the only denied operation is a confirmed infection,
+and the common case is answered from a content-addressed trust cache.
+
+The engine is configured entirely by `/etc/clv3000/rtwatch.toml`, a root-owned file written
+by the installer. The unprivileged GUI cannot change what the watcher does except by asking
+the agent to reinstall the file through an authorized operation.
+
+---
+
+## Core Features
+
+1. **Exec gate** — `FAN_OPEN_EXEC_PERM` events are scanned synchronously on the event file
+   descriptor, and `FAN_DENY` is written only for a positive verdict.
+2. **Asynchronous batch scanning** — `FAN_OPEN` and `FAN_CLOSE_WRITE` events are queued and
+   scanned with `clamdscan --multiscan` in windows.
+3. **Trust cache** — `Trust::{Clean, Infected, Unknown}` avoids re-scanning known files and
+   is keyed by content hash and database revision.
+4. **Directory discovery** — fanotify permission events require non-FID mode, so new
+   directories are discovered by inotify and marked by a separate thread.
+5. **Bounded queues with compensation** — the event queue is capped; overflow triggers a
+   compensating re-walk instead of silent loss.
+6. **Mount refresh** — new mounts are detected periodically and marked without a restart.
+
+---
+
+## Key Components
+
+The module is four loops over a shared, mostly immutable configuration. The table names each
+loop and the data structure it protects.
+
+| Component / Type | File path | Core responsibility |
+|---|---|---|
+| `WatchConfig` | `src/rtwatch.rs` | Root-owned contract: roots, exclusions, sizes, timeouts, cache paths |
+| `Paths` | `src/rtwatch.rs` | Fixed system paths: config, log, cache, agent binary |
+| `Shared` | `src/rtwatch.rs` | Immutable config plus the trust cache and event queue handles |
+| `Trust` | `src/rtwatch.rs` | Clean / infected / unknown cache verdict |
+| `run` | `src/rtwatch.rs` | Entry: parse config, init fanotify, mark roots, start loops |
+| `fanotify_loop` | `src/rtwatch.rs` | Reads kernel events, dispatches permission vs async |
+| `scan_for_exec` | `src/rtwatch.rs` | Synchronous exec scan via clamd `INSTREAM` |
+| `batch_loop` | `src/rtwatch.rs` | Batches async paths and runs `clamdscan --multiscan` |
+| `dir_loop` / `mark_loop` | `src/rtwatch.rs` | inotify directory discovery and fanotify marking |
+| `watch_mask` / `init_fanotify` | `src/rtwatch.rs` | Event mask and fanotify group initialization |
+
+The split between `fanotify_loop` and `batch_loop` is the performance boundary. Everything
+that must be answered immediately stays in the first; everything that can wait is handed to
+the second.
+
+---
+
+## Internal Data Flow
+
+The flow has two lanes. The permission lane is synchronous and may block a process; the
+notification lane is asynchronous and never does.
+
+```mermaid
+flowchart TD
+    A["fanotify_init<br/>FAN_CLASS_PRE_CONTENT"] --> B["mark roots<br/>watch_mask"]
+    B --> C["fanotify_loop"]
+    C --> D{"mask has<br/>OPEN_EXEC_PERM?"}
+    D -->|yes| E["scan_for_exec<br/>fstat event fd"]
+    E --> F{"cache?"}
+    F -->|clean| G["FAN_ALLOW"]
+    F -->|infected| H["FAN_DENY"]
+    F -->|unknown| I["clamd INSTREAM"]
+    I -->|OK| J["cache + FAN_ALLOW"]
+    I -->|FOUND| K["cache + FAN_DENY"]
+    I -->|timeout| L["FAN_ALLOW + error"]
+    D -->|no| M["enqueue_path<br/>bounded queue"]
+    M --> N["batch_loop window/size"]
+    N --> O["prepare filters"]
+    O --> P["clamdscan --multiscan"]
+    P --> Q["log + cache"]
+    M -->|overflow| R["compensating rescan"]
+    R --> B
+```
+
+**Key steps.**
+
+1. `run` parses `rtwatch.toml`, initializes fanotify with `FAN_CLASS_PRE_CONTENT`, and marks
+   every configured root.
+2. `fanotify_loop` reads events and checks the mask. Permission events go to
+   `scan_for_exec`; everything else is enqueued.
+3. `scan_for_exec` fstats the event fd, rejects oversized files as skips, consults the trust
+   cache, and otherwise streams the fd to clamd.
+4. `batch_loop` accumulates paths until the window or size threshold, filters directories,
+   empty files, oversize files, exclusions and cache hits, then scans the rest.
+5. Failed batch paths are retried a few times and then logged as not scanned, so they appear
+   in the skipped count rather than disappearing.
+
+---
+
+## Key Interfaces and Extension Points
+
+The watcher's interface is its configuration file and its log. It has no IPC server and no
+runtime API; it is a systemd service that reads one TOML file and writes one log.
+
+- **`/etc/clv3000/rtwatch.toml`**: the complete behavioral contract. Changing watch roots,
+  exclusions, batch size, timeouts or the cache location is a config change, not a code
+  change.
+- **Detection log**: newline-oriented records consumed by the agent's log tailer. This is the
+  only channel by which a detection reaches the GUI.
+- **Trust cache**: a TSV file under `/var/lib/clv3000` shared conceptually with the on-demand
+  cache format, letting scans and real-time checks agree on what "clean" means.
+
+---
+
+## Interactions with Other Modules
+
+| Module | Direction | Interface / protocol | Notes |
+|---|---|---|---|
+| Real-time service | depended on by | `src/realtime_service.rs` unit, `rtwatch.toml` | Unit runs this binary in `--rtwatch` mode |
+| Scan engine | shares | `src/scan/cache.rs` (`ScanCache`) | Same content-hash cache type |
+| Config & paths | depends on | `src/config.rs` exclusion rules, `src/paths.rs` | Generated-tree filtering |
+| Agent & IPC | depended on by | `src/agent.rs` log tailing | Agent converts log lines into events |
+| ClamAV integration | depends on | `clamd` socket, `clamdscan` | Requires a running system clamd |
+
+The watcher does not talk to the GUI, and the GUI cannot talk to the watcher. That separation
+is what keeps the root surface small.
+
+---
+
+## Cross-Module Collaboration Scenarios
+
+**In the Execution Gate workflow**, the watcher is the entire actor until the verdict. It
+receives the permission event, scans, and answers the kernel. The only collaboration is with
+clamd (for `INSTREAM`) and with the trust cache. After a denial, it writes a log line that
+the agent will later turn into a quarantine action and a toast.
+
+**In the Asynchronous Analysis workflow**, the watcher collaborates with the cache and with
+`clamdscan`. It filters out paths that the cache already knows, batches the rest, and writes
+new verdicts back. A file that the batch loop cleared becomes immediately executable without
+a synchronous gate scan, because the trust cache is shared.
+
+**In the Enable Real-Time workflow**, the watcher is not running yet. The agent and
+`realtime_service` render its configuration and unit; the watcher starts afterward under
+systemd. Its first action is to mark the configured roots and log an error if none can be
+marked, so a broken install shows as `failed` rather than healthy.
+
+---
+
+## Performance Considerations
+
+The engine is built around the assumption that blocking is expensive and scanning is not.
+Only execution is synchronous. The exec timeout defaults to 30 seconds and fails open, so a
+busy clamd cannot freeze the desktop. Open and write traffic is batched at 150 ms or 256
+paths, whichever comes first, which reduces per-file overhead by an order of magnitude
+compared with one scan per event.
+
+The event queue is bounded at 8192 entries. When it overflows, the watcher sets a
+compensation flag and re-walks; it does not grow memory and it does not pretend the missed
+events were scanned. The trust cache is keyed by content hash so copies and hard links hit
+it, and by database revision so new signatures invalidate old clean verdicts. Directory
+marking uses inotify to discover new trees rather than polling the filesystem.
+
+---
+
+## Implementation Highlights
+
+- **Event-fd scanning.** Reading from the fanotify event descriptor instead of reopening the
+  path removes the TOCTOU window between the kernel's check and the scan.
+- **Non-FID constraint handled explicitly.** `FAN_OPEN_EXEC_PERM` needs non-FID events, while
+  directory events need FID. The module splits the two mechanisms rather than pretending one
+  mask can do both.
+- **Graceful kernel degradation.** Kernels older than 5.0 do not know
+  `FAN_OPEN_EXEC_PERM`; the mask is reduced to async-only and the degradation is logged.
+- **Fail-open with a record.** A scan timeout allows execution but writes an error, so the
+  event is auditable and the skipped count is honest.
+- **Compensating rescan.** Queue overflow is treated as a correctness problem, not an
+  acceptable drop; the watcher re-walks to recover.

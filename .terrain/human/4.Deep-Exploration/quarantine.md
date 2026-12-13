@@ -1,118 +1,161 @@
-# 隔离区管理领域（quarantine）
+# Quarantine Domain
 
-**模块路径**：`src/quarantine.rs`
-**生成日期**：2026-12-11
-
----
-
-## 概述
-
-隔离区是「把可疑文件关进笼子，但不杀掉」。检出之后，用户往往还没准备好做「删除」这种不可逆决定：可能是误报，可能是业务文件被感染但内容还有价值，也可能只是想先留着证据。隔离区把文件从原位置搬到应用私有目录，保留原始字节，同时记录它从哪来、因为什么被关进来；用户事后可以还原，也可以彻底删除。
-
-这是项目里第一次真正对**用户文件**做写操作（早期版本的「隔离」按钮只是占位 toast），因此代码的基调是「每一步失败都要优雅」。文件正被进程占用、跨盘搬移、原目录已经不存在、原路径上又出现了新文件——这些都不是异常，而是隔离区每天都会遇到的正常业务分支。它们全部返回 `Result<String>`，由 UI 弹 toast，绝不让应用 panic（release 构建开了 `panic="abort"`，一次 panic 就是整个进程消失）。
-
-隔离区本身不决定「什么时候隔离」。那是代理的策略层：手动扫描按 `ScanOptions::threat_action` 自动隔离/删除/只报告；实时防护按自己的策略隔离；开机/定时扫描默认只报告。隔离模块只负责「给定一个路径和一个病毒名，安全地把它搬进去，并返回一条可持久化的记录」。
+**Module path:** `src/quarantine.rs`, plus `QuarantineEntry` in `src/config.rs`
+**Generated:** 2026-12-13
 
 ---
 
-## 核心功能点
+## Overview
 
-1. **唯一且不可误跑的存储名**——`quarantine_file`（`src/quarantine.rs`）用 `blake3(原路径 + 当前纳秒)[..16] + ".quarantined"` 生成文件名。带时间戳是为了同一路径反复被隔离（威胁复发）时不互相覆盖；去掉原扩展名是为了防止用户在隔离目录里手滑双击，把恶意程序重新跑起来。
+This module is where a detected file goes when the user (or the configured policy) chooses
+"quarantine" instead of "delete". It moves the file out of its original location into a
+private directory, records where it came from, and makes it restorable. It is the first part
+of the application that genuinely writes to user files, so every step is written to fail
+gracefully rather than panic.
 
-2. **搬移降级**——`move_file` 先试 `fs::rename`（同盘近乎零成本且原子），失败（最常见是跨盘：恶意文件在独立数据分区，隔离区在 `~/.config/CLV3000/quarantine`）再退化为 `copy + remove_file`。
+A quarantined file is not simply renamed. It is moved to `paths::quarantine_dir()` under a
+name derived from `blake3(original path + nanosecond timestamp)`, truncated to 16 hex
+characters and suffixed `.quarantined`. The original extension is deliberately discarded so
+that a user who browses the quarantine folder cannot accidentally double-click an executable.
+The timestamp in the hash input prevents repeated quarantine of the same path from
+overwriting earlier evidence.
 
-3. **还原校验**——`restore_file` 要求原目录仍存在、原路径上没有同名文件。它拒绝覆盖，不替用户猜「你是想替换还是想保留」；失败时隔离文件与记录都保持不变，用户可以处理完冲突再试。
-
-4. **永久删除**——`delete_permanently` 真删隔离文件，调用方负责同步从 `AppConfig.quarantined` 移除记录；`delete_file` 则用于「处置方式=Delete」时直接删除原文件，不保留副本。
-
-5. **失败不 panic**——文件被占用、权限不足、原文件已被用户手动删掉，都只是普通错误；复制成功但源文件删不掉时，会把复制出来的副本也清掉，避免「看起来隔离成功、原文件其实还在」的假象。
-
----
-
-## 关键组件
-
-隔离模块很小，但每个函数都对应一个明确的用户动作。阅读时建议把「隔离」「还原」「删除」当成三条独立路径，而不是一个状态机的三个阶段——它们之间没有共享的可变状态，唯一的联系是 `QuarantineEntry` 这条记录。
-
-| 组件/类型 | 文件路径 | 核心职责 |
-|---------|---------|---------|
-| `quarantine_file` | `src/quarantine.rs` | 生成存储名、搬入隔离区、返回 `QuarantineEntry` |
-| `restore_file` | `src/quarantine.rs` | 校验原目录/冲突后搬回原路径 |
-| `delete_permanently` | `src/quarantine.rs` | 删除隔离区中的文件 |
-| `delete_file` | `src/quarantine.rs` | 按「直接删除」策略删除检出文件（不可恢复） |
-| `move_file` | `src/quarantine.rs` | `rename` → `copy + remove` 的降级搬移 |
-| `QuarantineEntry` | `src/config.rs` | 原路径、病毒名、隔离时间、存储名；持久化在 `config.toml` |
+The module surfaces failures as `Result<_, String>`: a busy file, a cross-device move, or a
+file the user already deleted are normal business failures that become a toast, not a crash.
 
 ---
 
-## 内部数据流
+## Core Features
+
+1. **Quarantine move** — `quarantine_file` moves the payload and returns a
+   `QuarantineEntry`.
+2. **Restore** — `restore_file` moves a payload back to its recorded original path.
+3. **Permanent delete** — removes the stored payload and the index entry.
+4. **Collision-safe naming** — path plus timestamp hashing avoids overwrites.
+5. **Rollback** — a partial move is undone so the file is never lost between locations.
+6. **Index consistency** — callers update `AppConfig.quarantined` through a locked commit.
+
+---
+
+## Key Components
+
+The module is small enough that the table is short, but each row is a distinct failure mode:
+naming, moving, restoring, deleting.
+
+| Component / Type | File path | Core responsibility |
+|---|---|---|
+| `QuarantineEntry` | `src/config.rs` | Original path, stored name, virus name, timestamp |
+| `quarantine_file` | `src/quarantine.rs` | Hash-name and move a detected file |
+| `restore_file` | `src/quarantine.rs` | Move a payload back to its original path |
+| `delete_permanently` | `src/quarantine.rs` | Remove payload and index entry |
+| `paths::quarantine_dir` | `src/paths.rs` | Private storage location |
+| `blake3` naming | `src/quarantine.rs` | 16-hex name with `.quarantined` suffix |
+
+The `QuarantineEntry` is the bridge between the file and the UI. Without it, the quarantine
+directory would be a bag of opaque blobs with no way to restore anything. With it, the
+settings page can show "this file came from here, it was this threat, restore or delete".
+
+---
+
+## Internal Data Flow
+
+The flow is a move followed by an index update. Both steps must succeed for the operation to
+be considered complete.
 
 ```mermaid
 flowchart TD
-    A["威胁文件 + 病毒名"] --> B["quarantine_file"]
-    B --> C["生成 stored_name<br/>blake3(path+nanos)[..16]"]
-    C --> D["move_file"]
-    D -->|"同盘"| E["fs::rename"]
-    D -->|"跨盘"| F["copy + remove_file"]
-    E --> G["QuarantineEntry"]
-    F --> G
-    G --> H["AppConfig.quarantined<br/>config.toml 落盘"]
-    H --> I["设置页 Quarantine tab"]
-    I --> J["restore_file<br/>校验原目录与冲突"]
-    I --> K["delete_permanently<br/>真删除"]
-    J --> L["搬回原路径"]
-    K --> M["移除记录"]
+    A["detection with path"] --> B["quarantine_file"]
+    B --> C["ensure quarantine dir"]
+    C --> D["seed = path + nanos"]
+    D --> E["blake3 -> 16 hex + .quarantined"]
+    E --> F{"destination exists?"}
+    F -->|yes| G["new timestamp seed"]
+    F -->|no| H["rename source -> destination"]
+    H --> I{"cross-device?"}
+    I -->|yes| J["copy + remove, rollback on failure"]
+    I -->|no| K["rename succeeded"]
+    J --> K
+    K --> L["build QuarantineEntry"]
+    L --> M["AppConfig commit under lock"]
+    M --> N["toast + history"]
 ```
 
-**关键步骤说明**：
+**Key steps.**
 
-1. 隔离前先 `paths::ensure_dir(quarantine_dir())`，确保目录存在；目录创建失败不会立刻报错，而是在后续搬移时以真实错误暴露。
-2. `move_file` 的降级逻辑在 `src/quarantine.rs`：`rename` 成功即返回；否则 `copy`，复制成功后再删源文件，删除失败时用 `inspect_err` 清掉副本并返回错误。
-3. 记录写入由调用方（代理的处置逻辑）负责；隔离模块不碰 `AppConfig`，这样它可以被单独测试，也不会在写配置失败时留下「文件已搬走但记录没写」的半状态——真出现这种半状态，用户仍能在隔离目录里看到文件，只是列表里没有。
-
----
-
-## 关键接口与扩展点
-
-**新增一种处置方式**（例如「移动到用户指定目录」）应新增一个函数，而不是在 `quarantine_file` 里加分支。隔离区的核心契约是「记录 + 原路径 + 可还原」，其他处置未必满足这个契约，混在一起会让还原逻辑变得不可推理。
-
-**新增隔离元数据**（例如文件大小、哈希）应扩展 `QuarantineEntry`，并带 `#[serde(default)]` 保持旧配置可读。不要从文件名反推元数据：文件名只是一次性哈希，不承载语义。
-
-**测试隔离逻辑**时不要真的搬到用户目录：可以构造临时目录并调用 `move_file`/`restore_file` 的纯文件操作；涉及 `paths::quarantine_dir()` 的端到端测试需要谨慎，避免污染开发机真实隔离区。
+1. The quarantine directory is created if missing.
+2. The stored name is derived from the original path and a nanosecond timestamp.
+3. The file is renamed. If the source and destination are on different filesystems, a
+   copy-then-remove path is used, with a rollback if the copy fails.
+4. A `QuarantineEntry` records the original path, stored name, virus name and time.
+5. The entry is committed to config under the cross-process lock, so a concurrent save cannot
+   lose it.
 
 ---
 
-## 与其他模块的交互
+## Key Interfaces and Extension Points
 
-| 交互模块 | 方向 | 接口/协议 | 说明 |
-|---------|------|---------|------|
-| config | 依赖 | `QuarantineEntry`、`add_quarantined` / `remove_quarantined` | 索引持久化；隔离模块只产出记录，不写配置 |
-| paths | 依赖 | `quarantine_dir()` | 隔离文件统一落在 `~/.config/CLV3000/quarantine/` |
-| time | 依赖 | `Timestamp::now()` | 记录隔离时间，供列表展示与相对时间文案 |
-| app / agent | 被依赖 | `quarantine_file`、`restore_file`、`delete_permanently` | 扫描后的自动处置、设置页手动操作 |
-| scan | 间接协作 | `Threat`（path + virus_name） | 威胁记录是隔离的输入；隔离后可能触发一次 `Verify` 扫描 |
+There are only three operations, and they are intentionally explicit. The module does not
+decide *whether* to quarantine; the agent's policy does.
 
----
-
-## 跨模块协作场景
-
-**在「手动扫描后的自动处置」中**：代理拿到 `Threat` 列表后，按 `ScanOptions::threat_action` 逐条调用 `quarantine_file` 或 `delete_file`；成功才把记录写进配置并从 `unresolved_threats` 移除。若隔离失败（文件被占用），威胁仍留在未处理集合里，界面会如实显示「需要处理」，而不是假装已经安全。
-
-**在「隔离后复验」中**：隔离会改变原路径，代理可能发起一次 `ScanTrigger::Verify` 的扫描来确认「原位置不再有威胁」。这条复验只报告结果，不再触发自动处置，避免「隔离 → 复验 → 又隔离」的循环。
-
-**在「实时防护」中**：`clamonacc` 检出后，代理直接调用隔离模块把文件搬走，并写 `realtime_history`；因为实时防护运行在后台，用户可能不在电脑前，所以失败信息会进历史与通知，而不是只弹一个会消失的 toast。
-
-**在「设置页」中**：隔离列表展示 `QuarantineEntry`，还原按钮调用 `restore_file`，删除按钮调用 `delete_permanently`。两个动作都以「记录 + 文件」为单位，任何一个失败都不会只改一半：还原失败时记录还在，删除失败时记录也还在。
+- **Adding an operation**: a new function returning `Result` with a clear error string. Do not
+  add a `panic!` path; the UI converts errors into toasts.
+- **Changing naming**: the hash inputs are the only place to change. Keep the no-extension
+  property, because it is a safety measure.
+- **Changing storage**: `paths::quarantine_dir` is the single location. Keep it inside the
+  user's config tree so no elevation is needed.
 
 ---
 
-## 性能考量
+## Interactions with Other Modules
 
-隔离是低频操作（一次扫描通常只有个位数威胁），性能不是重点；真正重要的是「不要让一次隔离拖住整个扫描」。代理在扫描结束后的处置阶段逐条执行，隔离大文件（跨盘复制）可能耗时数秒，因此处置发生在后台线程里，UI 只收到进度/结果事件。
+| Module | Direction | Interface / protocol | Notes |
+|---|---|---|---|
+| Agent & IPC | depended on by | `quarantine_file` | Applies scan and real-time policy |
+| GUI application | depended on by | restore/delete from settings | Confirmed actions only |
+| Config & paths | depends on | `QuarantineEntry`, `paths::*` | Index and storage |
+| Desktop integration | optional | toast | Result feedback |
 
-跨盘复制会占用磁盘 IO，但项目没有做「先复制到临时文件再原子改名」的额外保护——`copy` 本身会创建目标文件，失败时清理副本已经足够；引入临时文件会让「隔离目录里出现半成品」的概率更低，但也增加了状态与清理逻辑，当前规模下不值得。
+The module does not depend on the scan engine. It receives a path and a virus name; how they
+were discovered is irrelevant.
 
-## 实现亮点
+---
 
-**文件名不保留扩展名，是一个安全决策而不是审美选择。** 隔离目录对用户可见（设置页可以打开），如果文件名还是 `invoice.pdf.exe`，用户在文件管理器里双击的概率并不低。统一 `.quarantined` 后缀让「这不是可执行文件」在视觉上就成立。
+## Cross-Module Collaboration Scenarios
 
-**「复制成功但删除失败」必须回滚副本。** 这是隔离逻辑里最容易被忽略的分支：如果不清理副本，用户会看到隔离列表里有记录、原文件却还在原地，误以为威胁已被处理。`inspect_err` 里的补偿删除让「隔离」这个动作保持原子语义——要么文件真的离开了原位置，要么什么都没发生。
+**In the Detection Aftermath workflow**, the agent calls `quarantine_file` for each threat that
+policy says to handle. It then commits the updated index and broadcasts a toast. The scan page
+shows the auto-handled count so the user knows a file was moved rather than missed.
+
+**In the Settings workflow**, the quarantine tab lists entries and offers restore or permanent
+delete behind a confirmation dialog. Restore calls `restore_file` and removes the entry;
+delete calls `delete_permanently`. Both re-read config after committing.
+
+**In the Cancel/Error workflow**, quarantine is never left half-done silently. A failed move
+returns `Err`, the agent reports it, and the threat remains in the unresolved set so the user
+can try again.
+
+---
+
+## Performance Considerations
+
+Quarantine is a rare, user-visible operation, so throughput is irrelevant and correctness
+dominates. The move is `rename` when possible, which is atomic and instant on the same
+filesystem. Cross-device moves are slower and are the reason for the rollback path.
+
+The index is a small `Vec` in `config.toml`. There is no separate database and no background
+compaction. Because quarantine entries are user-visible and few, a linear scan is fine.
+
+---
+
+## Implementation Highlights
+
+- **No original extension.** The `.quarantined` suffix is a deliberate safety property: the
+  file cannot be launched by a double-click from a file manager.
+- **Timestamped hash input.** Repeated detections of the same path produce distinct stored
+  names instead of overwriting evidence.
+- **Rollback on cross-device copy.** A failed copy removes the partial destination, so the
+  user never ends up with a half-file in two places.
+- **Errors, not panics.** Every filesystem surprise is a `Result` that becomes a toast, which
+  is required because the release profile uses `panic = "abort"`.
+- **Locked index commit.** The entry is written through the same `flock` path as all other
+  config changes, so two processes cannot lose each other's quarantine records.

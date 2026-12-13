@@ -40,16 +40,14 @@ Main dependency direction: `app/*` → `agent_client` / `realtime_view` / `confi
 | Module | Responsibility | Primary paths |
 |---|---|---|
 | Agent and IPC protocol | `Request`/`Response`/`AgentEvent`, `RequestClass` tiers, socket server, heartbeat, subscription push, `--rtwatch` entry | `src/agent.rs`, `src/agent_client.rs`, `src/bin/clv3000-agent.rs` |
-| Scan engine adapter | One-shot `clamscan` spawn (`--file-list` temp file, `-v --stdout`), cancel watchdog, clamd backend choice | `src/scan/engine.rs`, `src/scan/clamd.rs` |
+| Scan engine adapter | One-shot `clamscan` spawn (`--file-list` temp file, `-v --stdout`), cancel watchdog, clamd backend choice, file-identity check before cache write | `src/scan/engine.rs`, `src/scan/clamd.rs` |
 | Scan target enumeration | Quick scan reads `/proc/<pid>/{exe,maps}` and dedupes by inode; full scan filters mounts by risky types and streams the walk list to disk | `src/scan/quick_scan.rs`, `src/scan/full_scan.rs` |
 | File-gene cache | BLAKE3 content hash → last verdict; bound to `db_revision` + TTL + LRU cap; path index and immutable `CacheSnapshot` for parallel prescan | `src/scan/cache.rs` |
-| Real-time protection | Exec-gated fanotify engine (`FAN_OPEN_EXEC_PERM` → INSTREAM to clamd, deny on hit), async batch `clamdscan --multiscan`, trust cache, name-based generated-tree exclusion; systemd unit, install script, clamd limit raising; legacy pkexec `clamonacc` fallback | `src/rtwatch.rs`, `src/realtime_service.rs`, `src/realtime.rs`, `src/realtime_view.rs`, `src/ftsfix.c` |
-| Self-protection and supervision | `SO_PEERCRED` peer auth, destructive-request gating, MAC'd integrity manifest of config/autostart/binaries/unit/`rtwatch.toml`; singleton supervisor with restart backoff | `src/selfprotect.rs`, `src/supervisor.rs` |
-| GUI shell, pages, settings | `App` assembly, `AppCore` cross-frame state, agent event dispatch, toasts, five pages, settings tabs, history tabs, chrome, window-size persistence | `src/app/app_shell.rs`, `src/app/core/`, `src/app/events.rs`, `src/app/pages/`, `src/app/settings.rs`, `src/app/chrome.rs` |
-| Config and paths | `config.toml` read/write with `flock` cross-process lock, history caps, generated-dir rules, XDG resolution | `src/config.rs`, `src/paths.rs`, `src/localtime.rs` |
+| Real-time protection | Exec-gated fanotify engine (`FAN_OPEN_EXEC_PERM` → INSTREAM to clamd, deny on hit), async batch `clamdscan --multiscan`, trust cache, name-based generated-tree exclusion, bounded event queues with compensating rescans, 5 s mount refresh; systemd unit, verify-then-copy install, clamd limits and priority drop-in; legacy pkexec `clamonacc` fallback | `src/rtwatch.rs`, `src/realtime_service.rs`, `src/realtime.rs`, `src/realtime_view.rs` |
+| Self-protection and supervision | `SO_PEERCRED` peer auth, destructive-request gating, keyed integrity manifest of config/autostart/binaries/unit/`rtwatch.toml`, git-commit build id; singleton supervisor with restart backoff | `src/selfprotect.rs`, `src/supervisor.rs` |
+| GUI shell, pages, settings | `App` assembly, `AppCore` cross-frame state, agent event dispatch, toasts, five pages, four settings tabs (General/Real-time/Quarantine/Ignored), history tabs, chrome, window-size persistence | `src/app/app_shell.rs`, `src/app/core/`, `src/app/events.rs`, `src/app/pages/`, `src/app/settings.rs`, `src/app/chrome.rs` |
+| Config and paths | `config.toml` read/write with `flock` cross-process lock, canonical unresolved-threat set, history caps, generated-dir rules, XDG resolution | `src/config.rs`, `src/paths.rs`, `src/localtime.rs` |
 | Threat handling | Quarantine move (blake3 naming), restore, permanent delete, rollback on failure | `src/quarantine.rs` |
-| Virus DB and system deps | `freshclam` privileged run with service avoidance, apt install guidance, component probing | `src/freshclam.rs`, `src/system_setup.rs`, `src/clamav_info.rs` |
-| SecureNet | `/etc/reso
 
 …
 ## Core Flows
@@ -76,26 +74,25 @@ Main dependency direction: `app/*` → `agent_client` / `realtime_view` / `confi
 
 …
 ## Tech Stack
-- **Language/build**: Rust `edition = "2024"`, `version 0.7.8`; `build.rs` compiles `src/ftsfix.c` into `libclv3000_ftsfix.so` on Linux (`has_ftsfix` cfg), degrading silently if `cc` fails.
+- **Language/build**: Rust `edition = "2024"`, `version 0.7.8`; `build.rs` injects `CLV3000_BUILD_COMMIT` (short git hash, `unknown` without `.git`) for the self-protection build id; the former `src/ftsfix.c` shim and its C compilation are gone.
 - **GUI**: `eframe 0.36.1` (`glow`, explicit `x11` + `wayland`), `egui 0.36.1`; no native title bar; `image 0.25` (png only) for icons.
 - **Serialization/config**: `serde` + `serde_json` (line JSON IPC, integrity manifest), `toml 1.1` (`config.toml`, `rtwatch.toml`); new fields always `#[serde(default)]`.
 - **Traversal/hashing**: `walkdir 2.5`, `blake3 1` (content "file gene", quarantine names, keyed MAC for the manifest).
 - **System info**: `sysinfo 0.39.6` (CPU/memory sampling), `libc` (`localtime_r`, `SO_PEERCRED`, fanotify/inotify, `flock`), `directories 6` (XDG).
-- **Testing**: `egui_kittest 0.36.1` (`snapshot`) for headless UI and visual regression; shim semantics covered by `tests/ftsfix_shim.rs`; `src/app/ui_preview.rs` renders whole-window states to PNG.
-- **Packaging**: `packaging/build-deb.sh` builds the `.deb`; `snap/snapcraft.yaml` builds a `core26` **classic** snap (both binaries into `bin/`, fts shim under `lib/clv3000`); release profile is size-first (`opt-level="s"`, `lto=true`, `codegen-units=1`, `panic="abort"`, `strip=true`).
+- **Testing**: `egui_kittest 0.36.1` (`snapshot`) for headless UI and visual regression; `src/app/ui_preview.rs` renders whole-window states to PNG.
+- **Packaging**: `packaging/build-deb.sh` builds the `.deb`; `snap/snapcraft.yaml` builds a `core26` **classic** snap (both binaries into `bin/`); release profile is size-first (`opt-level="s"`, `lto=true`, `codegen-units=1`, `panic="abort"`, `strip=true`).
 - **External programs**: ClamAV suite (`clamscan` / `freshclam` / `clamd` / `clamdscan` / `clamonacc` legacy only), `pkexec`, `systemctl`, `apt-get`, `notify-send`.
 ## System Boundaries
 | Boundary | Interaction | Trust and constraints |
 |---|---|---|
 | ClamAV engine | Child `clamscan` (temp file-list), local socket `clamdscan` (`--multiscan`), clamd `INSTREAM` for the exec gate | clamscan/clamd stdout is **untrusted input**; parse failures must never be promoted to "clean" |
-| System clamd | The watcher requires system `clamd`; `OnAccessExcludeUname` is no longer required, and the clamd uid is ignored in the watcher to avoid self-scan storms | Distro defaults (`MaxFileSize 25M`) would report oversized files as OK, so the install script raises limits and adds a `Nice=10` drop-in |
-| Root privilege | `systemctl` unit `clv3000-clamonacc.service` running `/usr/lib/clv3000/clv3000-agent --rtwatch --config=/etc/clv3000/rtwatch.toml`; legacy `pkexec` fallback | Config and unit live in root-owned `/etc/clv3000`, logs in `/var/log/clv3000`, cache in `/var/lib/clv3000` (0700); the user's `~/.config/CLV3000/config.toml` is only an "intent" until polkit-authorized; shell arguments are quoted, never interpreted |
+| System clamd | The watcher requires system `clamd`; `OnAccessExcludeUname` is no longer required, and the clamd uid is ignored in the watcher to avoid self-scan storms | Distro defaults (`MaxFileSize 25M`) would report oversized files as OK, so the install script raises limits to 100M/200M and adds a `Nice=10` + best-effort IO drop-in |
+| Root privilege | `systemctl` unit `clv3000-clamonacc.service` running `/usr/lib/clv3000/clv3000-agent --rtwatch --config=/etc/clv3000/rtwatch.toml`; legacy `pkexec` fallback | Config and unit live in root-owned `/etc/clv3000`, logs in `/var/log/clv3000`, cache in `/var/lib/clv3000` (0700); the user's `~/.config/CLV3000/config.toml` is only an "intent" until polkit-authorized; the installed binary is a verified root-owned copy, and shell arguments are quoted, never interpreted |
 | IPC trust | `SO_PEERCRED` uid/gid/pid + `/proc/<pid>/exe`; `ReadOnly` / `Control` / `Destructive` tiers | Same uid (or root) required; stop-protection and shutdown require the peer binary to come from the install directory, so arbitrary same-user scripts cannot disable protection |
-| Integrity baseline | Keyed BLAKE3 MAC over tracked files in `~/.config/CLV3000/integrity.json` with a 0600 key | Manifest corruption is reported and rebuilt; upgrades/rebuilds refresh the baseline; a same-uid attacker who reads the key can still forge it |
+| Integrity baseline | Keyed BLAKE3 MAC over tracked files in `~/.config/CLV3000/integrity.json` with a 0600 key | Manifest corruption is reported and rebuilt; a build id (version + profile + git commit) makes legitimate upgrades refresh the baseline instead of reporting tampering; a same-uid attacker who reads the key can still forge it |
 | Filesystem | `/proc/<pid>/{exe,maps}`, `/proc/self/mounts`, `/etc/resolv.conf`, `/etc/clamav/clamd.conf` | Protected process paths are skipped during enumeration and not counted as incomplete; `/etc/resolv.conf` is backed up as `.clv3000.bak` |
 | Package management/services | `apt-get` installs `clamav` / `clamav-freshclam` / `clamav-daemon`; `systemctl` enables/starts/stops services | Install only what is missing; `/var/lib/clamav` lock conflicts are avoided by stopping the updater service first |
-| Desktop integration | XDG autostart `~/.config/autostart/clv3000-agent.desktop` (`--supervise`), `notify-send` | Autostart starts the agent, not the GUI; notification failures are silent and bodies carry counts only |
-| Local persisten
+| Desktop integration | XDG autostart `~/.config/autostart/clv3000-a
 
 …
 ## Code Map Index
@@ -105,16 +102,15 @@ Main dependency direction: `app/*` → `agent_client` / `realtime_view` / `confi
 | IPC protocol and tiers | `src/agent.rs` (`Request` / `Response` / `AgentEvent` / `RequestClass`) | Line JSON; `Subscribe` connection stays open |
 | Agent loop and scheduling constants | `src/agent.rs` (`IDLE_TICK` / `SCAN_TICK` / `AUTO_UPDATE_INTERVAL` / `INTEGRITY_INTERVAL`) | Shorter tick while scanning to push progress faster |
 | GUI client and watchdog | `src/agent_client.rs` | `send` has a 5 s read timeout; subscription has none; 3 s watchdog |
-| Scan engine and cancellation | `src/scan/engine.rs`, `src/scan/mod.rs` (`ScanKind` / `ScanTrigger` / `IncompleteReason`) | One spawn + `--file-list`; `--scan-elf=yes`, `--scan-pe=no` |
+| Scan engine and cancellation | `src/scan/engine.rs`, `src/scan/mod.rs` (`ScanKind` / `ScanTrigger` / `IncompleteReason`) | One spawn + `--file-list`; `--scan-elf=yes`, `--scan-pe=no`; verdict cached only if size/mtime still match |
 | Database profile and actions | `src/config.rs` (`DatabaseProfile`, `ScanAction`) | Profiles apply to on-demand scans only, not the system clamd |
 | Cache key and invalidation | `src/scan/cache.rs` (`db_revision` + `TTL_SECS` + `MAX_ENTRIES`, `CacheSnapshot`) | DB change invalidates everything; snapshots avoid cross-worker lock deadlocks |
 | Quarantine naming | `src/quarantine.rs` (`quarantine_file`) | `blake3(path+timestamp)` first 16 chars + `.quarantined` |
 | Real-time state machine | `src/realtime.rs` (`Status`) | `Degraded` vs `Failed` must stay distinct so user authorization is not wiped |
-| Exec-gated watcher engine | `src/rtwatch.rs` (`WatchConfig`, `Paths`, `CONFIG_VERSION`, `MAX_FILE_SIZE`) | Exec sync gate over INSTREAM; async batches; `/etc/clv3000/rtwatch.toml` version gates upgrades |
-| systemd unit and root boundary | `src/realtime_service.rs` (`SERVICE_NAME`, `unit_text`, `install_script`, `raise_clamd_limits`) | Unit name kept from clamonacc era; config/log/cache in root-owned dirs |
-| Self-protection | `src/selfprotect.rs` (`Peer`, `policy`, `TamperInfo`, `tracked`, `verify_all`) | SO_PEERCRED auth + MAC'd manifest; pure policy functions kept testable |
+| Exec-gated watcher engine | `src/rtwatch.rs` (`WatchConfig`, `Paths`, `CONFIG_VERSION`, `MAX_FILE_SIZE`) | Exec sync gate over INSTREAM; async batches; bounded queues + compensating rescan; `/etc/clv3000/rtwatch.toml` version gates upgrades |
+| systemd unit and root boundary | `src/realtime_service.rs` (`SERVICE_NAME`, `unit_text`, `verify_agent_source`, `install_script`, `raise_clamd_limits`) | Unit name kept from clamonacc era; config/log/cache in root-owned dirs |
+| Self-protection | `src/selfprotect.rs` (`Peer`, `policy`, `TamperInfo`, `tracked`, `verify_all`, `build_id`) | SO_PEERCRED auth + MAC'd manifest; git build id separates upgrades from tampering |
 | Agent supervision | `src/supervisor.rs` (`run`, `RestartPolicy`) | `flock` singleton, 1–10 s backoff, stops after 8 fast failures |
-| Path resolution | `src/paths.rs` (`clamscan_path` / `agent_socket` / `app_data_dir` / `quarantine_dir`) | `/usr/bin` first, then `<exe>/clamav/`, then PATH fallback |
-| Single i
+| Path resolution | `src/paths.rs` (`clamscan_pa
 
 …

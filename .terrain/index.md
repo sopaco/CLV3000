@@ -42,7 +42,6 @@ source: .
     - theme.rs
     - single_instance.rs
     - realtime_service.rs
-    - ftsfix.c
     - bin/
     - localtime.rs
     - autostart.rs
@@ -68,7 +67,6 @@ source: .
     - snapshots/
   - AGENTS.md
   - tests/
-    - ftsfix_shim.rs
   - packaging/
     - build-deb.sh
   - LICENSE
