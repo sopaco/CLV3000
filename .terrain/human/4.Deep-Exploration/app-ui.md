@@ -1,6 +1,6 @@
 # GUI Application Domain
 
-**Module path:** `src/app/`, `src/about_dialog.rs`
+**Module path:** `src/app/`, `src/system_info.rs`, `src/about_dialog.rs`
 **Generated:** 2026-12-13
 
 ---
@@ -36,8 +36,10 @@ container (`core/mod.rs`), with page renderers in `pages/` and a settings page i
 3. **Scan state machine** — `ScanPageState` and `ScanPhase` model idle, enumerating,
    scanning, paused and done. `apply_scan_event` is a pure function, which is why the scan
    UI can be tested without a window or an engine.
-4. **Settings with four tabs** — `SettingsTab::{Quarantine, Ignored, General, Realtime}`
+4. **Settings with five tabs** — `SettingsTab::{Quarantine, Ignored, General, Realtime, About}`
    edit `AppConfig`, launch folder pickers, and confirm quarantine restore/delete actions.
+   The last tab is read-only: application and ClamAV versions, system specifications and
+   project links, with the whole brand card and each link row opening a URL.
 5. **Forwarded-request handling** — `app/events.rs` consumes `--scan-path` requests pushed
    by the single-instance socket and opens the scan page for that target.
 6. **Realtime mirroring** — the GUI renders `RealtimeSnapshot` values but never owns the
@@ -63,8 +65,9 @@ that mutate the slice of state they are handed.
 | `dashboard_page` | `src/app/pages/dashboard.rs` | Hero status, quick/full scan actions, recent activity |
 | `scan_page` | `src/app/pages/scan.rs` | Progress ring, threat list, auto-handled summary, threat modal |
 | `history_page` | `src/app/pages/history.rs` | Scan and real-time detection history tabs |
-| `chrome` | `src/app/chrome.rs` | Borderless title bar, nav rail, resource strip, resize grips |
-| `settings_page` | `src/app/settings.rs` | General, Realtime, Quarantine and Ignored tabs |
+| `chrome` | `src/app/chrome.rs` | Borderless title bar, nav rail, resource strip, resize grips, clickable version label that jumps to Settings → About |
+| `settings_page` | `src/app/settings.rs` | General, Realtime, Quarantine, Ignored and About tabs |
+| `SystemInfo` / `cached` | `src/system_info.rs` | Once-per-process OS, CPU, memory and disk summary for the About tab |
 
 The separation is intentional: a page function takes `&mut App` and draws, but the state
 transitions it triggers go through `AppCore` methods so that the same logic can be exercised
@@ -196,4 +199,10 @@ freezes the window.
   registered with `widget_info`, so the window remains accessible and testable despite
   having no native decorations.
 - **No dead UI in release.** `about_dialog.rs` is compiled only under `#[cfg(test)]`, so the
-  release binary contains no unreachable view.
+  release binary contains no unreachable view; the version and system information a user
+  needs lives in the Settings → About tab instead.
+- **About without a second probe.** The About tab never runs `clamscan` itself. It asks the
+  agent for a version refresh and renders `Checking…` until the `DbVersion` and
+  `EngineVersion` events arrive, so the GUI process keeps its "no ClamAV subprocess"
+  property. `system_info::cached` collects OS, CPU, memory and disk values once per process
+  behind a `OnceLock`, because the tab redraws every frame.

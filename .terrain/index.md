@@ -30,6 +30,7 @@ source: .
     - realtime_view.rs
     - freshclam.rs
     - realtime.rs
+    - system_info.rs
     - auto_scan.rs
     - cli.rs
     - agent_client.rs
@@ -66,7 +67,6 @@ source: .
     - icons/
     - snapshots/
   - AGENTS.md
-  - tests/
   - packaging/
     - build-deb.sh
   - LICENSE

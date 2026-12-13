@@ -31,14 +31,16 @@ the agent to reinstall the file through an authorized operation.
    synchronously on the event file descriptor, and `FAN_DENY` is written only for a positive
    verdict.
 2. **Asynchronous batch scanning** — `FAN_OPEN` and `FAN_CLOSE_WRITE` events are queued and
-   scanned with `clamdscan --multiscan` in windows.
+   scanned in windows. When a clamd socket is reachable each file is streamed to clamd with
+   `INSTREAM` from one open handle (the BLAKE3 hash is computed during the same read);
+   `clamdscan --multiscan` remains the fallback when no socket is configured.
 3. **Two-level trust cache** — an in-process identity cache answers repeated executions from
    one `fstat`, while `Trust::{Clean, Infected, Unknown}` in the TSV cache is keyed by content
    hash and database revision.
 4. **Directory discovery** — fanotify permission events require non-FID mode, so new
    directories are discovered by inotify and marked by a separate thread.
 5. **Bounded queues with throttled compensation** — the event queue is capped; overflow
-   triggers a compensating re-walk at most once per cooldown instead of on every idle tick.
+   triggers a compensating re-walk at most once per cooldown instead of on every loop pass.
 6. **Mount refresh** — new mounts are detected periodically and marked without a restart.
 7. **Honest error channel** — scan failures, queue pressure and repeated retry exhaustion are
    written as `CLV3000-ERROR` records, so files that were allowed unscanned are visible.
@@ -62,7 +64,9 @@ pool behind the exec queue. The table names each piece and the data structure it
 | `dispatch_exec` / `exec_worker_loop` | `src/rtwatch.rs` | Bounded exec queue (512) drained by 2–4 workers |
 | `scan_for_exec` | `src/rtwatch.rs` | Synchronous exec scan via the identity cache or clamd `INSTREAM` |
 | `exec_with_dedupe` | `src/rtwatch.rs` | One leader scans, concurrent execs of the same identity wait |
-| `batch_loop` | `src/rtwatch.rs` | Batches async paths and runs `clamdscan --multiscan` |
+| `batch_loop` | `src/rtwatch.rs` | Batches async paths; picks the `INSTREAM` or `clamdscan` backend |
+| `flush` / `flush_instream` | `src/rtwatch.rs` | Pushes batch files to clamd from one read, or falls back to `clamdscan --multiscan` |
+| `record_scanned` | `src/rtwatch.rs` | Stores a verdict together with the hash produced by the `INSTREAM` read |
 | `dir_loop` / `mark_loop` | `src/rtwatch.rs` | inotify directory discovery and fanotify marking |
 | `watch_mask` / `init_fanotify` | `src/rtwatch.rs` | Event mask and fanotify group initialization |
 
@@ -95,8 +99,10 @@ flowchart TD
     D -->|no| M["enqueue_path<br/>bounded queue"]
     M --> N["batch_loop window/size"]
     N --> O["prepare filters"]
-    O --> P["clamdscan --multiscan"]
+    O --> P["flush_instream<br/>clamd INSTREAM"]
+    O -->|no socket| P2["flush_group<br/>clamdscan --multiscan"]
     P --> Q["log + cache"]
+    P2 --> Q
     M -->|overflow| R["compensation flag<br/>throttled re-walk"]
     R --> B
 ```
@@ -115,9 +121,15 @@ flowchart TD
    executions of the same file identity wait for one leader's verdict instead of each
    scanning.
 5. `batch_loop` accumulates paths until the window or size threshold, filters directories,
-   empty files, oversize files, exclusions and cache hits, then scans the rest.
-6. Failed batch paths are retried a few times and then logged as not scanned; queue overflow
-   sets a compensation flag and the re-walk runs at most once per 60-second cooldown.
+   empty files, oversize files, exclusions and cache hits, then scans the rest. With a
+   reachable clamd socket `flush` hands the batch to `flush_instream`, which opens each file
+   once, streams it to clamd and derives the cache hash from the same bytes; without a socket
+   it falls back to `flush_group` and `clamdscan --multiscan`.
+6. Failed batch paths are retried a few times (swept every second, five seconds apart) and then
+   logged as not scanned; queue overflow sets a compensation flag and the re-walk runs at most
+   once per 60-second cooldown. The cache save, database-fingerprint check, retry sweep and
+   compensation check are all evaluated at the top of the loop, so a continuous event stream
+   cannot starve them the way an idle-only branch would.
 
 ---
 
@@ -176,8 +188,11 @@ The engine is built around the assumption that blocking is expensive and scannin
 Only execution is synchronous, and it is handled by a separate worker pool so a slow scan
 does not stop the event loop from reading the next event. The exec timeout defaults to 10
 seconds and fails open, so a busy clamd cannot freeze the desktop. Open and write traffic is
-batched at 150 ms or 256 paths, whichever comes first, which reduces per-file overhead by an
-order of magnitude compared with one scan per event.
+batched at 150 ms or 256 paths, whichever comes first; the batch window is timed from the end
+of the previous flush, so one slow batch does not turn every following event into an immediate
+single-file scan. Files in the batch are pushed to clamd `INSTREAM` from a single open handle,
+so the bytes that produced the verdict are the same bytes the BLAKE3 hash is computed over —
+the `clamdscan` fallback, by contrast, has to hash the file and then let clamd read it again.
 
 Three bounded structures keep memory predictable. The event queue is capped at 8192 entries;
 overflow sets a compensation flag and the re-walk is throttled to one per 60 seconds so a
@@ -209,3 +224,11 @@ Directory marking uses inotify to discover new trees rather than polling the fil
   during the scan re-scans instead of inheriting a stale answer.
 - **Compensating rescan, throttled.** Queue overflow is treated as a correctness problem, not
   an acceptable drop; the watcher re-walks to recover, but no more than once per cooldown.
+- **Name rules kept off the event thread.** The thread draining fanotify only matches path
+  prefixes (`is_under_excluded_path`); generated-directory name rules, which may `read_dir`
+  upward looking for project markers, run in the batch thread. Directories excluded by name
+  are already pruned at mark time, so the later re-check only closes the race where a marker
+  file appears after the mark was added.
+- **Timers independent of event flow.** Cache save, database fingerprint, retry sweep and
+  compensation are checked at the top of every batch-loop iteration rather than in the
+  `recv_timeout` idle branch, so unpacking a large archive cannot postpone them indefinitely.
