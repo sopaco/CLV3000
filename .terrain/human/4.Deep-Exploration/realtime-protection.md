@@ -36,8 +36,8 @@ GUI never owns a `clamonacc` process or a systemd unit; it renders what the agen
    the watcher does not treat large files as clean by default.
 5. **Legacy fallback** — non-systemd hosts launch `clamonacc` through pkexec, using the same
    `Status` vocabulary.
-6. **Log tailing** — the manager reads new detection and skip records and exposes them as
-   `Detection` and `SkipRecord`.
+6. **Log tailing** — the manager reads new detection, skip and error records and exposes them
+   as `Detection`, `SkipRecord` and `ErrorRecord`, dropping records older than 24 hours.
 7. **Restart detection** — `needs_restart` compares the running configuration with the
    desired `RealtimeOptions`, so a settings change is reported as "restart required" rather
    than silently ignored.
@@ -53,7 +53,7 @@ only read.
 | Component / Type | File path | Core responsibility |
 |---|---|---|
 | `Status` | `src/realtime.rs` | Lifecycle state, including `Degraded` vs `Failed` |
-| `Detection` / `SkipRecord` | `src/realtime.rs` | Parsed log records for the UI |
+| `Detection` / `SkipRecord` / `ErrorRecord` | `src/realtime.rs` | Parsed log records for the UI |
 | `RealtimeManager` | `src/realtime.rs` | Agent-side command/event coordinator and log tailer |
 | `request_start` / `request_stop` | `src/realtime.rs` | Start/stop commands with authorization preflight |
 | `sync` / `needs_restart` | `src/realtime.rs` | Reconcile configured and running state |
@@ -98,7 +98,7 @@ sequenceDiagram
         RM->>SD: systemctl show
         SD-->>RM: ServiceState
         RM->>LOG: tail new lines
-        LOG-->>RM: Detection / SkipRecord
+        LOG-->>RM: Detection / SkipRecord / ErrorRecord
         RM-->>RV: RealtimeSnapshot
         RV-->>UI: render status
     end
@@ -115,7 +115,8 @@ sequenceDiagram
 4. After installation, the manager polls `systemctl show` at a throttled interval and tails
    the log for detections.
 5. Each poll produces a `RealtimeSnapshot` that the GUI renders. The snapshot includes
-   `needs_restart` and `mounts_changed` so the UI can prompt without guessing.
+   `needs_restart` and `mounts_changed` so the UI can prompt without guessing, plus the recent
+   `skips`, `errors` and the watcher log path used by the settings page's "Show log" action.
 
 ---
 
@@ -174,7 +175,10 @@ user's authorization is preserved because a restart is not a stop.
 The module is intentionally low-frequency. `systemctl show` is a subprocess, so queries are
 throttled and the last reported state is cached to avoid emitting duplicate snapshots. Log
 tailing reads only new bytes from the last offset, so a large detection log does not cause a
-full re-read. Installation happens once and then only on settings changes, which is why it
+full re-read. Because the agent re-reads the log from the beginning after a restart (to catch
+detections that happened while it was down), skip and error records carry a timestamp and are
+filtered to the last 24 hours; without that filter an old failure would sit on the settings
+page forever. Installation happens once and then only on settings changes, which is why it
 can afford to run a shell script through pkexec.
 
 The clamd limit patch is planned before it is applied. If the current limits are already

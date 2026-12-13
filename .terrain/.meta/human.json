@@ -1,9 +1,9 @@
 {
   "project": "clv3000",
   "repo_path": ".",
-  "generated_at": "2026-12-13T03:01:20.029033623+00:00",
+  "generated_at": "2026-12-13T11:35:19.066105699+00:00",
   "doc_count": 17,
-  "baseline_git_head": "43b4e5c0ca49af2b5475d5f792ea7fe7a276aef4",
-  "last_run_mode": "full",
+  "baseline_git_head": "2f7a4ab6e54fdea27503995aafc2e6ad5065b803",
+  "last_run_mode": "incremental",
   "language": "en"
 }

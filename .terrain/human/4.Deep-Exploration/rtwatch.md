@@ -27,41 +27,48 @@ the agent to reinstall the file through an authorized operation.
 
 ## Core Features
 
-1. **Exec gate** — `FAN_OPEN_EXEC_PERM` events are scanned synchronously on the event file
-   descriptor, and `FAN_DENY` is written only for a positive verdict.
+1. **Exec gate** — `FAN_OPEN_EXEC_PERM` events are handed to a small worker pool, scanned
+   synchronously on the event file descriptor, and `FAN_DENY` is written only for a positive
+   verdict.
 2. **Asynchronous batch scanning** — `FAN_OPEN` and `FAN_CLOSE_WRITE` events are queued and
    scanned with `clamdscan --multiscan` in windows.
-3. **Trust cache** — `Trust::{Clean, Infected, Unknown}` avoids re-scanning known files and
-   is keyed by content hash and database revision.
+3. **Two-level trust cache** — an in-process identity cache answers repeated executions from
+   one `fstat`, while `Trust::{Clean, Infected, Unknown}` in the TSV cache is keyed by content
+   hash and database revision.
 4. **Directory discovery** — fanotify permission events require non-FID mode, so new
    directories are discovered by inotify and marked by a separate thread.
-5. **Bounded queues with compensation** — the event queue is capped; overflow triggers a
-   compensating re-walk instead of silent loss.
+5. **Bounded queues with throttled compensation** — the event queue is capped; overflow
+   triggers a compensating re-walk at most once per cooldown instead of on every idle tick.
 6. **Mount refresh** — new mounts are detected periodically and marked without a restart.
+7. **Honest error channel** — scan failures, queue pressure and repeated retry exhaustion are
+   written as `CLV3000-ERROR` records, so files that were allowed unscanned are visible.
 
 ---
 
 ## Key Components
 
-The module is four loops over a shared, mostly immutable configuration. The table names each
-loop and the data structure it protects.
+The module is four loops over a shared, mostly immutable configuration, plus a small worker
+pool behind the exec queue. The table names each piece and the data structure it protects.
 
 | Component / Type | File path | Core responsibility |
 |---|---|---|
 | `WatchConfig` | `src/rtwatch.rs` | Root-owned contract: roots, exclusions, sizes, timeouts, cache paths |
 | `Paths` | `src/rtwatch.rs` | Fixed system paths: config, log, cache, agent binary |
-| `Shared` | `src/rtwatch.rs` | Immutable config plus the trust cache and event queue handles |
+| `Shared` | `src/rtwatch.rs` | Immutable config, trust cache handles, exec queue and event queue |
 | `Trust` | `src/rtwatch.rs` | Clean / infected / unknown cache verdict |
+| `IdentityCache` | `src/rtwatch.rs` | In-process `FileStamp` → verdict fast path (4096 entries, 7-day TTL) |
 | `run` | `src/rtwatch.rs` | Entry: parse config, init fanotify, mark roots, start loops |
 | `fanotify_loop` | `src/rtwatch.rs` | Reads kernel events, dispatches permission vs async |
-| `scan_for_exec` | `src/rtwatch.rs` | Synchronous exec scan via clamd `INSTREAM` |
+| `dispatch_exec` / `exec_worker_loop` | `src/rtwatch.rs` | Bounded exec queue (512) drained by 2–4 workers |
+| `scan_for_exec` | `src/rtwatch.rs` | Synchronous exec scan via the identity cache or clamd `INSTREAM` |
+| `exec_with_dedupe` | `src/rtwatch.rs` | One leader scans, concurrent execs of the same identity wait |
 | `batch_loop` | `src/rtwatch.rs` | Batches async paths and runs `clamdscan --multiscan` |
 | `dir_loop` / `mark_loop` | `src/rtwatch.rs` | inotify directory discovery and fanotify marking |
 | `watch_mask` / `init_fanotify` | `src/rtwatch.rs` | Event mask and fanotify group initialization |
 
-The split between `fanotify_loop` and `batch_loop` is the performance boundary. Everything
-that must be answered immediately stays in the first; everything that can wait is handed to
-the second.
+The split between `fanotify_loop` and the exec pool is the performance boundary. The event
+loop only reads and enqueues, so one slow scan no longer stalls every other `execve` waiting
+behind it; everything that can wait is handed to `batch_loop`.
 
 ---
 
@@ -75,8 +82,10 @@ flowchart TD
     A["fanotify_init<br/>FAN_CLASS_PRE_CONTENT"] --> B["mark roots<br/>watch_mask"]
     B --> C["fanotify_loop"]
     C --> D{"mask has<br/>OPEN_EXEC_PERM?"}
-    D -->|yes| E["scan_for_exec<br/>fstat event fd"]
-    E --> F{"cache?"}
+    D -->|yes| E["dispatch_exec<br/>bounded queue 512"]
+    E --> W["exec_worker_loop<br/>2-4 workers"]
+    W --> S["scan_for_exec<br/>fstat event fd"]
+    S --> F{"identity cache?"}
     F -->|clean| G["FAN_ALLOW"]
     F -->|infected| H["FAN_DENY"]
     F -->|unknown| I["clamd INSTREAM"]
@@ -88,7 +97,7 @@ flowchart TD
     N --> O["prepare filters"]
     O --> P["clamdscan --multiscan"]
     P --> Q["log + cache"]
-    M -->|overflow| R["compensating rescan"]
+    M -->|overflow| R["compensation flag<br/>throttled re-walk"]
     R --> B
 ```
 
@@ -96,14 +105,19 @@ flowchart TD
 
 1. `run` parses `rtwatch.toml`, initializes fanotify with `FAN_CLASS_PRE_CONTENT`, and marks
    every configured root.
-2. `fanotify_loop` reads events and checks the mask. Permission events go to
-   `scan_for_exec`; everything else is enqueued.
-3. `scan_for_exec` fstats the event fd, rejects oversized files as skips, consults the trust
-   cache, and otherwise streams the fd to clamd.
-4. `batch_loop` accumulates paths until the window or size threshold, filters directories,
+2. `fanotify_loop` reads events and checks the mask. Permission events are handed to
+   `dispatch_exec`; everything else is enqueued.
+3. `dispatch_exec` pushes the event fd onto a 512-slot queue. If the queue is full or the
+   workers are gone, the process is allowed immediately, the file is queued for the async
+   batch sweep, and a `CLV3000-ERROR` line records that it went unscanned.
+4. `scan_for_exec` fstats the event fd, rejects oversized files as skips, consults the
+   identity cache and the path-index cache, and otherwise streams the fd to clamd. Concurrent
+   executions of the same file identity wait for one leader's verdict instead of each
+   scanning.
+5. `batch_loop` accumulates paths until the window or size threshold, filters directories,
    empty files, oversize files, exclusions and cache hits, then scans the rest.
-5. Failed batch paths are retried a few times and then logged as not scanned, so they appear
-   in the skipped count rather than disappearing.
+6. Failed batch paths are retried a few times and then logged as not scanned; queue overflow
+   sets a compensation flag and the re-walk runs at most once per 60-second cooldown.
 
 ---
 
@@ -159,16 +173,22 @@ marked, so a broken install shows as `failed` rather than healthy.
 ## Performance Considerations
 
 The engine is built around the assumption that blocking is expensive and scanning is not.
-Only execution is synchronous. The exec timeout defaults to 30 seconds and fails open, so a
-busy clamd cannot freeze the desktop. Open and write traffic is batched at 150 ms or 256
-paths, whichever comes first, which reduces per-file overhead by an order of magnitude
-compared with one scan per event.
+Only execution is synchronous, and it is handled by a separate worker pool so a slow scan
+does not stop the event loop from reading the next event. The exec timeout defaults to 10
+seconds and fails open, so a busy clamd cannot freeze the desktop. Open and write traffic is
+batched at 150 ms or 256 paths, whichever comes first, which reduces per-file overhead by an
+order of magnitude compared with one scan per event.
 
-The event queue is bounded at 8192 entries. When it overflows, the watcher sets a
-compensation flag and re-walks; it does not grow memory and it does not pretend the missed
-events were scanned. The trust cache is keyed by content hash so copies and hard links hit
-it, and by database revision so new signatures invalidate old clean verdicts. Directory
-marking uses inotify to discover new trees rather than polling the filesystem.
+Three bounded structures keep memory predictable. The event queue is capped at 8192 entries;
+overflow sets a compensation flag and the re-walk is throttled to one per 60 seconds so a
+write storm cannot turn compensation itself into the load. The exec queue holds 512 jobs and
+the pool runs between two and four workers (typically leaving one core for the desktop). The
+identity cache holds at most 4096 entries with a 7-day TTL and only answers when the full
+`FileStamp` matches, so a repeated `execve` costs one `fstat` and no clamd round trip. The TSV trust
+cache is still keyed by content hash and database revision, but persistence is dirty-driven
+and appended to a `*.delta` file, so a quiet machine does not rewrite megabytes every save.
+
+Directory marking uses inotify to discover new trees rather than polling the filesystem.
 
 ---
 
@@ -181,7 +201,11 @@ marking uses inotify to discover new trees rather than polling the filesystem.
   mask can do both.
 - **Graceful kernel degradation.** Kernels older than 5.0 do not know
   `FAN_OPEN_EXEC_PERM`; the mask is reduced to async-only and the degradation is logged.
-- **Fail-open with a record.** A scan timeout allows execution but writes an error, so the
-  event is auditable and the skipped count is honest.
-- **Compensating rescan.** Queue overflow is treated as a correctness problem, not an
-  acceptable drop; the watcher re-walks to recover.
+- **Fail-open with a record.** A scan timeout allows execution but writes a `CLV3000-ERROR`
+  line and queues the path for the async sweep, so the event is auditable and the skipped
+  count is honest.
+- **One scan per file identity.** `exec_with_dedupe` makes concurrent executions of the same
+  `FileStamp` share one verdict; the entry is keyed by the full identity, so a file changed
+  during the scan re-scans instead of inheriting a stale answer.
+- **Compensating rescan, throttled.** Queue overflow is treated as a correctness problem, not
+  an acceptable drop; the watcher re-walks to recover, but no more than once per cooldown.
