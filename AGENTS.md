@@ -178,9 +178,15 @@ resp.widget_info(|| {
 若遇 GPU 驱动线程安全问题（仅 wgpu 渲染路径），串行跑：`cargo test -- --test-threads=1`。
 
 整窗视觉评估用 `src/app/ui_preview.rs`（`#[ignore]` 测试，不影响常规 `cargo test`）：
-`cargo test ui_preview -- --ignored --nocapture` 驱动真实 `App` 渲染 13 个状态到 `target/ui_preview/*.png`，
+`cargo test ui_preview -- --ignored --nocapture` 驱动真实 `App` 渲染全部页面状态到 `target/ui_preview/*.png`，
 stdout 同时打印 ASCII 构图、像素探针（居中偏移、点阵可见度）与 WCAG 对比度表，探针数字可做回归参考。
 它内置纯 CPU 软件光栅化器（egui_kittest 0.36 的 snapshot feature 不含渲染器，这里补缺，零新增依赖）。
 PNG 需要用户肉眼终审。
+
+**分辨率**：预览按 2x 物理像素光栅化（布局仍是 900×600 逻辑点，落盘 1800×1200；关于窗 960×1024），
+这是 README `assets/snapshots/linux/` 的源图——HiDPI 屏上直接看、README 里放大显示都不发虚。
+宣传图需要更大时用 `CLV3000_PREVIEW_SCALE=3 cargo test ui_preview -- --ignored`（1.0–4.0）。
+探针/ASCII 构图始终量缩回 1x 的图，坐标与 900×600 布局一一对应，换倍率不影响探针口径。
+刷新仓库内截图：跑上面的命令后 `cp target/ui_preview/*.png assets/snapshots/linux/`（挑出需要更新的即可）。
 
 背景与设计决策见 skill：`.claude/skills/clv3000-egui-patterns`（对标 craft-launcher 的架构对比结论）；视觉规范见 `clv3000-design`。

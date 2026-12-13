@@ -5,6 +5,10 @@
 //!
 //! 运行：`cargo test ui_preview -- --ignored`，然后看 `target/ui_preview/*.png`。
 //!
+//! 按 2x 物理像素光栅化（布局仍是 900×600 逻辑点），落盘即 HiDPI 高清图；
+//! `assets/snapshots/linux/` 里的 README 截图就是这套产物。倍率可用
+//! `CLV3000_PREVIEW_SCALE` 覆盖（1.0–4.0，见 `DEFAULT_SCALE`）。
+//!
 //! 标记 `#[ignore]`：常规 `cargo test` 不跑（渲染整套页面状态 PNG 会让毫秒级的
 //! 测试套件变慢），需要时显式运行。只写 `target/`（gitignored），无其它副作用；
 //! 状态全部手工构造，不点任何会落盘/起子进程的路径（见 AGENTS.md 禁止事项）。
@@ -23,14 +27,48 @@ use std::time::{Duration, Instant};
 /// 与 `main.rs::build_viewport` 的默认窗口一致——预览即用户实际看到的比例。
 const WINDOW_SIZE: egui::Vec2 = egui::Vec2::new(900.0, 600.0);
 
+/// 预览渲染倍率：布局仍是 900×600 **逻辑点**（与真实窗口一致），但按该倍率
+/// 光栅化物理像素，落盘 PNG 为 `900·倍率 × 600·倍率`。
+///
+/// 1x（900×600）在 HiDPI 屏或 README 里放大显示都会发虚；2x 是 Retina 等效分辨率。
+/// 需要更大的宣传图时用环境变量覆盖（接受 1.0–4.0）：
+/// `CLV3000_PREVIEW_SCALE=3 cargo test ui_preview -- --ignored`。
+const DEFAULT_SCALE: f32 = 2.0;
+
+fn render_scale() -> f32 {
+    std::env::var("CLV3000_PREVIEW_SCALE")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|s| s.is_finite() && (1.0..=4.0).contains(s))
+        .unwrap_or(DEFAULT_SCALE)
+}
+
 fn save<S>(harness: &mut Harness<'_, S>, name: &str) -> image::RgbaImage {
     let image = harness.render().expect("CPU 光栅化渲染失败");
     let dir = std::path::Path::new("target/ui_preview");
     std::fs::create_dir_all(dir).expect("创建 target/ui_preview 失败");
     let path = dir.join(format!("{name}.png"));
     image.save(&path).expect("写 PNG 失败");
-    println!("UI preview: {}", path.display());
-    image
+    let ppp = harness.ctx.pixels_per_point();
+    println!(
+        "UI preview: {} ({}x{} @{ppp:.1}x)",
+        path.display(),
+        image.width(),
+        image.height()
+    );
+    // 探针/ASCII 构图按 **逻辑点** 坐标（窗口 900×600、内容区中心 550、卡片右缘
+    // 867…）来量，直接量高倍率物理图会整体错位，所以先缩回 1x 再分析。
+    logical_view(&image, ppp)
+}
+
+/// 把物理像素图按 `ppp` 缩回 1x 逻辑像素，供分析探针使用。
+fn logical_view(image: &image::RgbaImage, ppp: f32) -> image::RgbaImage {
+    if (ppp - 1.0).abs() < f32::EPSILON {
+        return image.clone();
+    }
+    let w = ((image.width() as f32 / ppp).round() as u32).max(1);
+    let h = ((image.height() as f32 / ppp).round() as u32).max(1);
+    image::imageops::resize(image, w, h, image::imageops::FilterType::Triangle)
 }
 
 fn with_app<R>(harness: &mut Harness<'_, Option<App>>, f: impl FnOnce(&mut App) -> R) -> R {
@@ -73,8 +111,10 @@ fn render_ui_preview() {
     // App 延迟到首帧再建：App::new 需要属于 harness 的 egui::Context。
     // get_or_insert_with 保证整个 harness 生命周期只建一次（sysmon 线程、
     // 纹理、wakeup 注册都只发生一次）。
+    let scale = render_scale();
     let mut harness = Harness::builder()
         .with_size(WINDOW_SIZE)
+        .with_pixels_per_point(scale)
         .with_max_steps(10)
         .renderer(software_renderer::SoftwareRenderer::default())
         .build_ui_state(
@@ -606,6 +646,7 @@ fn render_ui_preview() {
                 super::ABOUT_WINDOW_SIZE[0],
                 super::ABOUT_WINDOW_SIZE[1],
             ))
+            .with_pixels_per_point(scale)
             .with_max_steps(10)
             .renderer(software_renderer::SoftwareRenderer::default())
             .build_ui_state(
@@ -1152,18 +1193,30 @@ mod analysis {
         // 取三张卡内边距里的空白列（x=240/456/672）都为 BG_CARD、且卡间隙
         // （x=441/657）为背景色的连续行带——英雄卡横跨整行，间隙不是背景色，
         // 因此不会被误判。
+        //
+        // 单行匹配不够稳：英雄卡里某一行文字恰好在两个间隙坐标上都有内容时，
+        // 也会满足"两侧像卡、间隙不像卡"。要求连续 3 行都满足才认，真正的
+        // 卡带高约 73 行；2x 光栅化+缩回 1x 后最先暴露的正是这个单行误判。
+        const MIN_BAND_ROWS: u32 = 3;
+        let mut run_start: Option<u32> = None;
         let mut stat_band: Option<(u32, u32)> = None;
         for y in 44u32..img.height().saturating_sub(50) {
             let inside_cards = [240u32, 456, 672].iter().all(|&x| card_mask(px(img, x, y)))
                 && !card_mask(px(img, 441, y))
                 && !card_mask(px(img, 657, y));
             if inside_cards {
-                stat_band = Some(match stat_band {
-                    Some((lo, _)) => (lo, y),
-                    None => (y, y),
-                });
-            } else if stat_band.is_some_and(|(_, hi)| y > hi + 4) {
-                break;
+                let start = *run_start.get_or_insert(y);
+                if y + 1 - start >= MIN_BAND_ROWS {
+                    stat_band = Some(match stat_band {
+                        Some((lo, _)) => (lo, y),
+                        None => (start, y),
+                    });
+                }
+            } else {
+                run_start = None;
+                if stat_band.is_some_and(|(_, hi)| y > hi + 4) {
+                    break;
+                }
             }
         }
 
@@ -1270,7 +1323,9 @@ mod analysis {
                 }
             }
         }
-        println!("  卡片列最右像素 x={right}（应 ≈867，超出说明宽度预算漏算 item_spacing）");
+        println!(
+            "  卡片列最右像素 x={right}（应 ≈867，±1 是缩放抗锯齿；明显超出说明宽度预算漏算 item_spacing）"
+        );
     }
 
     /// 弹窗居中探针：找红色像素的包围盒，对比屏幕中心。
