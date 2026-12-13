@@ -40,7 +40,7 @@ Main dependency direction: `app/*` → `agent_client` / `realtime_view` / `confi
 | Module | Responsibility | Primary paths |
 |---|---|---|
 | Agent and IPC protocol | `Request`/`Response`/`AgentEvent`, `RequestClass` tiers, socket server, heartbeat, `RealtimeSnapshot` with skips/errors, `--rtwatch` entry | `src/agent.rs`, `src/agent_client.rs`, `src/bin/clv3000-agent.rs` |
-| Scan engine adapter | Prescan (path index / BLAKE3) then one `clamscan --file-list` batch (deep mode) or single-read `INSTREAM` into a private clamd; cancel watchdog; `Error` event with no engine; cache write gated by `FileStamp` | `src/scan/engine.rs`, `src/scan/clamd.rs` |
+| Scan engine adapter | Prescan (path index / BLAKE3) then one `clamscan --file-list` batch (deep mode) or single-read `INSTREAM` into a private clamd; prescan only *probes* a running daemon (`running_backend`), the daemon is started/re-calibrated after prescan only if work remains, and its socket is connect-tested (`reachable`) so a stale socket file cannot degrade a batch to "Inaccessible"; cancel watchdog; `Error` event with no engine; cache write gated by `FileStamp` | `src/scan/engine.rs`, `src/scan/clamd.rs` |
 | Scan target enumeration | Quick scan reads `/proc/<pid>/{exe,maps}`, dedupes by inode; full scan prunes risky mounts and streams the walk list to disk | `src/scan/quick_scan.rs`, `src/scan/full_scan.rs` |
 | File-gene cache | BLAKE3 hash → verdict; `db_revision` + TTL + LRU caps; `FileStamp` path index with `quick_hash`, append-only `*.delta` compacted at 20k lines, lock-free persist, `CacheSnapshot` for parallel prescan | `src/scan/cache.rs` |
 | Real-time protection | Exec gate (`FAN_OPEN_EXEC_PERM` → INSTREAM, deny on hit) on a bounded pool (≤4 threads, 512 slots, 10 s, fail-open **and** logged), async `clamdscan --multiscan` batches, per
@@ -56,8 +56,8 @@ Main dependency direction: `app/*` → `agent_client` / `realtime_view` / `confi
 
 1. The user clicks Start; `AppCore` sends `Request::StartScan{kind: Quick,…}` via `agent_client::request_scan`; an unreachable agent is launched by `ensure_running()` (`--supervise`).
 2. `quick_scan::run` snapshots PIDs, reads `/proc/<pid>/{exe,maps}`, dedupes by `(st_dev, st_ino)` and computes the exact total first for the progress ring.
-3. `engine::run` prescans via the path index (`quick_hash`) or a fresh BLAKE3; hits count as scanned, and a missing engine emits `ScanEvent::Error`.
-4. Misses stream into the private clamd over `INSTREAM` (hash and scanned bytes from one read) or, in deep mode, batch into one `clamscan --file-list` spawn, since archive switches are daemon-side.
+3. `engine::run` prescans via the path index (`quick_hash`) or a fresh BLAKE3; hits count as scanned, and a missing engine emits `ScanEvent::Error`. Prescan only looks for an already-running, correctly-configured clamd (`running_backend`) — it never starts one, so an all-cache-hit full scan pays no virus-database load.
+4. Only if misses remain is the private clamd started or re-calibrated (`ensure_for_scan`), and only after a real connect test: a socket file left behind by a crashed daemon is detected (`reachable`) instead of ending the batch with every file "Inaccessible". Misses then stream over `INSTREAM` (hash and scanned bytes from one read) or, in deep mode, batch into one `clamscan --file-list` spawn, since archive switches are daemon-side; a daemon that cannot start degrades to standalone `clamscan`.
 5. `ScanEvent::{Progress, Threat, Incomplete, Skipped, Error}` lines are republished as `AgentEvent`, folded into `ScanPageState`, and trigger a repaint.
 6. On finish a `ScanRecord` (`threats_found`/`unresolved`/`cancelled`/`skipped`) lands in `config.toml`; the user applies a `ScanAction`.
 
@@ -92,7 +92,7 @@ Main dependency direction: `app/*` → `agent_client` / `realtime_view` / `confi
 ## System Boundaries
 | Boundary | Interaction | Trust and constraints |
 |---|---|---|
-| ClamAV engine | Child `clamscan` (batch file-list, deep mode), a **user-private clamd** from a generated `clamd.conf` (socket in `$XDG_RUNTIME_DIR/CLV3000/`) via `INSTREAM`, system clamd for the exec gate | stdout is **untrusted**; parse failures and `Err` verdicts never become "clean"; the daemon's cap matches the prescan cap, so oversized files are reported, not "OK" |
+| ClamAV engine | Child `clamscan` (batch file-list, deep mode), a **user-private clamd** from a generated `clamd.conf` (socket in `$XDG_RUNTIME_DIR/CLV3000/`) via `INSTREAM`, system clamd for the exec gate | stdout is **untrusted**; parse failures and `Err` verdicts never become "clean"; the daemon's cap matches the prescan cap, so oversized files are reported, not "OK"; socket existence is not liveness — a connect probe gates every batch |
 | System clamd | The watcher requires system `clamd`; `OnAccessExcludeUname` is no longer required and the clamd uid is ignored (self-scan storms) | Distro defaults (`MaxFileSize 25M`) report oversized files as OK, so the installer raises limits to 100M/200M plus a `Nice=10` IO drop-in |
 | Root privilege | `systemctl` unit `clv3000-clamonacc.service` running `/usr/lib/clv3000/clv3000-agent --rtwatch --config=/etc/clv3000/rtwatch.toml`; legacy `pkexec` fallback | Config and unit in root-owned `/etc/clv3000`, logs in `/var/log/clv3000`, cache in `/var/lib/clv3000`; `~/.config/CLV3000/config.toml` stays an "intent" until polkit-authorized |
 | IPC trust | `SO_PEERCRED` uid/gid/pid + `/proc/<pid>/exe`; `ReadOnly` / `Control` / `Destructive` tiers | Same uid (or root); stop-protection and shutdown require the installed binary |
@@ -105,7 +105,8 @@ Main dependency direction: `app/*` → `agent_client` / `realtime_view` / `confi
 |---|---|---|
 | Dual-process boundary and IPC | `src/lib.rs:1`, `src/main.rs:1`, `src/agent.rs` (`Request`/`Response`/`AgentEvent`/`RequestClass`/`RealtimeSnapshot`) | Line JSON; `Subscribe` stays open; snapshots carry skips + errors |
 | Agent loop and GUI client | `src/agent.rs` (`IDLE_TICK`/`SCAN_TICK`), `src/agent_client.rs` | Shorter tick while scanning; 5 s send timeout, 3 s watchdog |
-| Scan engine, profiles, cancellation | `src/scan/engine.rs`, `src/scan/mod.rs` (`ScanKind`/`ScanTrigger`/`ScanEvent::Error`), `src/config.rs` (`DatabaseProfile`, `ScanAction`) | `--scan-elf=yes`, `--scan-pe=no`; single-read `INSTREAM`; profiles skip the system clamd |
+| Scan engine, profiles, cancellation | `src/scan/engine.rs`, `src/scan/mod.rs` (`ScanKind`/`ScanTrigger`/`ScanEvent::Error`), `src/config.rs` (`DatabaseProfile`, `ScanAction`) | `--scan-elf=yes`, `--scan-pe=no`; single-read `INSTREAM`; profiles skip the system clamd; daemon probed at prescan, started lazily only when misses remain |
+| Private clamd lifecycle | `src/scan/clamd.rs` (`reachable`, `backend`, `running_backend`, `ensure_for_scan`, `scan_reader`, `ENSURE_LOCK`, `expected_conf`) | `reachable` = real connect (stale socket file ≠ live daemon); `expected_conf` misses restart clamd so the DB profile actually switches |
 | Cache key and invalidation | `src/scan/cache.rs` (`db_revision`, `FileStamp`, `quick_hash`, `CacheSnapshot`) | DB change invalidates all; deltas compact at 20k lines |
 | Real-time state machine | `src/realtime.rs` (`Status`, `SkipRecord`, `ErrorRecord`, `parse_skip`, `parse_error`) | `Degraded` vs `Failed` must not wipe authorization; skips are never "clean" |
 | Exec-gated watcher and unit | `src/rtwatch.rs` (`WatchConfig`, `CONFIG_VERSION`, `EXEC_WORKERS_MAX`), `src/realtime_service.rs` | Bounded exec pool (fail-open + logged); 60 s compensation throttle |

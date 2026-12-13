@@ -15,7 +15,9 @@ adapter), and remembering answers so the same bytes are not scanned twice (the c
 The module has two execution shapes and picks one before any file is scanned. When a clamd
 daemon that matches the current database profile is already running, `engine::run` streams
 each file straight to it over the Unix socket with `INSTREAM`, computing the BLAKE3 hash from
-the same bytes it sends (`run_instream_batch`). Otherwise it falls back to the classic shape:
+the same bytes it sends (`run_instream_batch`). A socket path on disk is not proof of a live
+daemon, though — a crash leaves the file behind — so `clamd::reachable` connects once before
+the batch is committed to streaming. Otherwise it falls back to the classic shape:
 write the paths to a `--file-list`, spawn `clamscan` or `clamdscan` once, and parse the
 `-v --stdout` output line by line. Both shapes exist because process startup and signature
 loading dominate per-file cost, while the streaming shape additionally avoids reading each
@@ -30,8 +32,9 @@ files, unreadable files, and engine failures are represented as `IncompleteReaso
 ## Core Features
 
 1. **Single-read streaming** — `engine::run` probes an already-running, profile-matching
-   clamd via `clamd::running_backend` and, when found, streams each file with
-   `clamd::scan_reader`, hashing the same bytes on the way to the daemon.
+   clamd via `clamd::running_backend`, confirms with `clamd::reachable` that its socket still
+   connects, and then streams each file with `clamd::scan_reader`, hashing the same bytes on
+   the way to the daemon.
 2. **Batch invocation** — the fallback path builds a temp file list and spawns ClamAV once,
    selecting between standalone `clamscan` and a `clamdscan` backend.
 3. **Target enumeration** — `quick_scan::run` reads `/proc` for running code;
@@ -43,8 +46,9 @@ files, unreadable files, and engine failures are represented as `IncompleteReaso
 6. **Progress and cancellation** — `ScanEvent` variants drive the UI; a watchdog thread
    kills the child when the `CancelFlag` is set, and the streaming loop checks the flag
    between chunks.
-7. **Private clamd lifecycle** — `clamd.rs` can start a per-user clamd for on-demand scans,
-   falling back to standalone clamscan when unavailable.
+7. **Private clamd lifecycle** — `clamd.rs` can start a per-user clamd for on-demand scans
+   whenever no reachable socket exists (absent or stale), falling back to standalone
+   `clamscan` when it cannot be started.
 
 ---
 
@@ -68,6 +72,7 @@ Each row is a file a reviewer can read independently, which is the point of the 
 | `FileStamp` / `CachePersist` | `src/scan/cache.rs` | Full file identity and lock-free deferred persistence |
 | `scan_reader` / `StreamVerdict` | `src/scan/clamd.rs` | `INSTREAM` framing, response parsing, hash of the streamed bytes |
 | `running_backend` | `src/scan/clamd.rs` | Detects a live daemon whose config matches the profile, without starting one |
+| `reachable` | `src/scan/clamd.rs` | Connects to the socket, separating a live daemon from a leftover socket file |
 | `clamd` lifecycle | `src/scan/clamd.rs` | Optional private clamd for faster repeated scans |
 
 The most important design detail in this table is `PathSource`. A quick scan has a small,
@@ -112,7 +117,10 @@ flowchart TD
    `walkdir`, and passes candidates to `WalkListWriter`.
 3. `engine::run` (`src/scan/engine.rs`) first probes `clamd::running_backend`. A hit means the
    scan phase can stream, so the prescan deliberately does not hash; a miss lets the prescan
-   hash and reuse the result when the standalone batch starts later.
+   hash and reuse the result when the standalone batch starts later. Right before the batch,
+   the engine re-checks the socket with `clamd::reachable`; if the daemon exited in the
+   meantime, `clamd::ensure_for_scan` restarts it, and a failed start clears the socket and
+   falls back to standalone `clamscan` rather than reporting every file `Inaccessible`.
 4. In streaming mode, `clamd::scan_reader` frames the file into 4-byte-length `INSTREAM`
    chunks, computes BLAKE3 over the same bytes, and requires an explicit `stream: OK` or
    `stream: <virus> FOUND`. Anything else becomes an error and an `IncompleteReason::Inaccessible`
@@ -222,6 +230,10 @@ hung daemon cannot keep the scan alive after the user cancels.
 - **`StreamMaxLength` matches `MaxFileSize`.** The private clamd config raises both, because
   clamd's 25 MB default would otherwise let `INSTREAM` answer "size limit exceeded" for a file
   the prescan deliberately sent.
+- **A socket file is not a daemon.** `clamd::backend` only checks that the socket path exists,
+  so `clamd::reachable` performs a real `UnixStream::connect` before a batch is committed to
+  `INSTREAM`. A daemon that crashed between the prescan probe and the scan now costs one
+  failed connect instead of a whole batch of `Inaccessible` verdicts.
 - **`IncompleteReason` split.** `Inaccessible` is retryable; `TooLarge` is not. Encoding the
   difference in the type stops the UI from offering a retry that can never succeed.
 - **Device-aware pruning.** `should_prune_dir` only calls `skip_current_dir` when the
