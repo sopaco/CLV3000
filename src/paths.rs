@@ -634,17 +634,23 @@ pub fn ensure_dir(dir: &Path) {
     let _ = std::fs::create_dir_all(dir);
 }
 
+/// 用系统默认程序打开一个文件（日志）。与 [`open_in_file_explorer`] 相同，
+/// 只是目标从目录换成文件——`xdg-open` 会交给关联的文本编辑器。
+pub fn open_with_default(path: &Path) -> Result<(), String> {
+    std::process::Command::new("xdg-open")
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Failed to open {}: {e}", path.display()))
+}
+
 /// 用系统文件管理器打开一个目录——病毒库页「打开所在文件夹」按钮用。跟双击
 /// 桌面上的文件夹图标是同一个操作，不是执行任意程序，风险可控。
 ///
 /// `xdg-open` 是 freedesktop 标准：GNOME/KDE/XFCE 都会转到各自的文件管理器；
 /// 没有桌面会话时它会失败并返回非零退出码，这里只看 spawn 是否成功。
 pub fn open_in_file_explorer(dir: &Path) -> Result<(), String> {
-    std::process::Command::new("xdg-open")
-        .arg(dir)
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("Failed to open folder: {e}"))
+    open_with_default(dir)
 }
 
 #[cfg(test)]

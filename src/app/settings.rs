@@ -1206,14 +1206,78 @@ fn realtime_tab(ui: &mut egui::Ui, app: &mut App) {
             }
 
             // 超上限被跳过的文件不是"干净"：必须明确告诉用户，否则等于假干净。
-            // 只显示最近一条，完整清单在日志里。
-            if let Some(skip) = app.core.realtime.recent_skips().first() {
+            // 展示最近几条，完整清单在日志里（这类事件常常成批出现，只显示
+            // 一条会让用户以为只有那一个文件没扫）。
+            let skips = app.core.realtime.recent_skips();
+            if !skips.is_empty() {
                 ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new(format!("Not scanned: {} ({})", skip.path, skip.reason))
+                if skips.len() > 1 {
+                    ui.label(
+                        egui::RichText::new(format!("Not scanned ({} files):", skips.len()))
+                            .color(colors::AMBER)
+                            .small(),
+                    );
+                }
+                for skip in skips.iter().take(3) {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Not scanned: {} ({})",
+                            skip.path, skip.reason
+                        ))
                         .color(colors::AMBER)
                         .small(),
-                );
+                    );
+                }
+                if skips.len() > 3 {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "…and {} more in the real-time log",
+                            skips.len() - 3
+                        ))
+                        .color(colors::AMBER)
+                        .small(),
+                    );
+                }
+            }
+
+            // 引擎报告的扫描失败/队列满意味着有文件未扫描就放行了，同样必须
+            // 让用户看到（旧读取端把这些行全部丢弃）。
+            let errors = app.core.realtime.recent_errors();
+            if !errors.is_empty() {
+                ui.add_space(8.0);
+                if errors.len() > 1 {
+                    ui.label(
+                        egui::RichText::new(format!("Real-time scan errors ({}):", errors.len()))
+                            .color(colors::RED)
+                            .small(),
+                    );
+                }
+                for err in errors.iter().take(3) {
+                    ui.label(
+                        egui::RichText::new(format!("Real-time scan error: {}", err.display()))
+                            .color(colors::RED)
+                            .small(),
+                    );
+                }
+                if errors.len() > 3 {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "…and {} more in the real-time log",
+                            errors.len() - 3
+                        ))
+                        .color(colors::RED)
+                        .small(),
+                    );
+                }
+            }
+
+            // 问题条目本身可能被截断（路径很长、reason 很长）；给一个直接打开
+            // 日志的入口，用户不用去猜日志路径。
+            if (!skips.is_empty() || !errors.is_empty())
+                && let Some(log) = app.core.realtime.log_path()
+                && widgets::pill_button_tone(ui, "Show log", false, PillTone::Neutral)
+            {
+                let _ = crate::paths::open_with_default(std::path::Path::new(log));
             }
 
             ui.add_space(14.0);
@@ -1411,6 +1475,7 @@ mod tests {
         let skip = crate::realtime::SkipRecord {
             path: "/home/u/big.iso".to_string(),
             reason: "larger than 100 MB; not scanned".to_string(),
+            ts: 0,
         };
         let mut harness = Harness::builder()
             .with_size(egui::Vec2::new(900.0, 900.0))
@@ -1435,6 +1500,67 @@ mod tests {
                 .query_by_label("Not scanned: /home/u/big.iso (larger than 100 MB; not scanned)")
                 .is_some(),
             "被跳过的文件必须出现在实时监控设置页"
+        );
+    }
+
+    /// 引擎上报的扫描错误（执行扫描失败/超时、队列满放行）必须出现在设置页：
+    /// 这些文件是"没扫就放行"，静默丢弃等于假保护。旧读取端把 `CLV3000-`
+    /// 前缀的行全部丢掉，这里补上回归保护。多条不同路径的错误必须都显示，
+    /// 而不是只有最近一条。
+    #[test]
+    fn realtime_tab_reports_engine_errors() {
+        let errors = vec![
+            crate::realtime::ErrorRecord {
+                path: Some("<exec>".to_string()),
+                reason: "exec scan failed: timed out; allowed".to_string(),
+                ts: 0,
+            },
+            crate::realtime::ErrorRecord {
+                path: Some("/home/u/a.sh".to_string()),
+                reason: "exec scan queue full; allowed unscanned".to_string(),
+                ts: 0,
+            },
+        ];
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(900.0, 900.0))
+            .with_max_steps(10)
+            .build_ui_state(
+                |ui, app: &mut Option<App>| {
+                    let app = app.get_or_insert_with(|| {
+                        let mut app = App::new(ui.ctx(), None);
+                        app.core.config = crate::config::AppConfig::default();
+                        app.core.realtime.set_errors_for_test(errors.clone());
+                        app
+                    });
+                    realtime_tab(ui, app);
+                },
+                None,
+            );
+        crate::theme::apply(&harness.ctx);
+        harness.run();
+
+        // 最新的在前。
+        assert!(
+            harness
+                .query_by_label(
+                    "Real-time scan error: /home/u/a.sh: exec scan queue full; allowed unscanned"
+                )
+                .is_some(),
+            "队列满放行的文件必须出现在实时监控设置页"
+        );
+        assert!(
+            harness
+                .query_by_label(
+                    "Real-time scan error: <exec>: exec scan failed: timed out; allowed"
+                )
+                .is_some(),
+            "执行扫描失败必须出现在实时监控设置页"
+        );
+        assert!(
+            harness
+                .query_by_label("Real-time scan errors (2):")
+                .is_some(),
+            "多条错误要显示总数，而不是只显示最近一条"
         );
     }
 

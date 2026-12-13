@@ -313,7 +313,7 @@ dependencies = [
 
 [[package]]
 name = "clv3000"
-version = "0.7.8"
+version = "0.7.9"
 dependencies = [
  "blake3",
  "directories",

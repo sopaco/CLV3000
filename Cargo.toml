@@ -1,6 +1,6 @@
 [package]
 name = "clv3000"
-version = "0.7.8"
+version = "0.7.9"
 edition = "2024"
 # `cargo run` / `cargo build` 默认产出 GUI；代理用 `--bin clv3000-agent` 单独构建。
 default-run = "clv3000"

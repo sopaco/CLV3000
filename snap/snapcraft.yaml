@@ -1,7 +1,7 @@
 name: clv3000
 base: core26
 build-base: devel
-version: '0.7.8'
+version: '0.7.9'
 summary: Native antivirus scanner for Linux, powered by ClamAV
 description: |
   CLV3000 is a security suite for Linux desktops: real-time protection,

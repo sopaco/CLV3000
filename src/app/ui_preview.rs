@@ -501,6 +501,32 @@ fn render_ui_preview() {
             "/var/lib/docker".to_string(),
             "~/.cache".to_string(),
         ];
+        // 问题清单也要出现在截图里：超限未扫描的文件 + 引擎报告的扫描失败。
+        // 覆盖"多条 + 总数 + 截断"三种排版，方便肉眼评估密度和颜色。
+        app.core.realtime.set_skips_for_test(vec![
+            crate::realtime::SkipRecord {
+                path: "/mnt/data/vm/disk-2026.img".to_string(),
+                reason: "larger than 100 MB; not scanned".to_string(),
+                ts: 0,
+            },
+            crate::realtime::SkipRecord {
+                path: "/mnt/data/backup/archive.tar.zst".to_string(),
+                reason: "larger than 100 MB; not scanned".to_string(),
+                ts: 0,
+            },
+        ]);
+        app.core.realtime.set_errors_for_test(vec![
+            crate::realtime::ErrorRecord {
+                path: Some("/home/u/Downloads/setup.sh".to_string()),
+                reason: "exec scan queue full; allowed unscanned".to_string(),
+                ts: 0,
+            },
+            crate::realtime::ErrorRecord {
+                path: Some("<exec>".to_string()),
+                reason: "exec scan failed: timed out; allowed".to_string(),
+                ts: 0,
+            },
+        ]);
     });
     settle(&mut harness);
     let img = save(&mut harness, "12b-settings-realtime");

@@ -145,6 +145,12 @@ pub struct RealtimeSnapshot {
     /// 因超过单文件上限被跳过的文件（不是"干净"，UI 必须提示）。
     #[serde(default)]
     pub skips: Vec<SkipRecord>,
+    /// 引擎报告的错误（可能意味着有文件未扫描就放行）。
+    #[serde(default)]
+    pub errors: Vec<crate::realtime::ErrorRecord>,
+    /// 引擎日志路径（设置页「Show log」按钮用）。
+    #[serde(default)]
+    pub log_path: Option<String>,
     pub total: usize,
     pub needs_restart: bool,
     pub mounts_changed: bool,
@@ -156,6 +162,8 @@ impl Default for RealtimeSnapshot {
             status: Status::Off,
             recent: Vec::new(),
             skips: Vec::new(),
+            errors: Vec::new(),
+            log_path: None,
             total: 0,
             needs_restart: false,
             mounts_changed: false,
@@ -1417,6 +1425,8 @@ impl Agent {
             status: self.realtime.status().clone(),
             recent: self.realtime.recent().to_vec(),
             skips: self.realtime.recent_skips().to_vec(),
+            errors: self.realtime.recent_errors().to_vec(),
+            log_path: Some(realtime::active_log_path().display().to_string()),
             total: self.realtime.total_detections(),
             needs_restart: self.realtime.needs_restart(&cfg.realtime),
             mounts_changed: self.realtime.mounts_changed(),

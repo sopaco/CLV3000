@@ -81,6 +81,38 @@ impl Detection {
 pub struct SkipRecord {
     pub path: String,
     pub reason: String,
+    /// 写入时刻（unix 秒）。代理重启后会从日志开头补读（为了不丢停机期间的
+    /// 检出），没有时间戳就无法把上周的"未扫描"和刚才的失败区分开——设置页
+    /// 会永远挂着一条早就无关的警告。读取端按这个字段丢弃过期记录。
+    #[serde(default)]
+    pub ts: i64,
+}
+
+/// 实时引擎报告的错误（`CLV3000-ERROR`）。
+///
+/// 这些错误意味着**某些文件没有被扫描就放行了**（执行扫描失败/超时、队列满、
+/// 目录挂不上标记）。旧实现把它们全部丢弃，UI 只显示"正在保护"，与项目
+/// "绝不假干净"的立场冲突——至少要让用户看到最近一条。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ErrorRecord {
+    /// 相关文件或阶段（`<batch>`/`<exec>` 表示整批/执行拦截级别）。`None`
+    /// 只可能来自没有 JSON 结构的旧式纯文本行。
+    #[serde(default)]
+    pub path: Option<String>,
+    pub reason: String,
+    /// 写入时刻（unix 秒），用途同 [`SkipRecord::ts`]。
+    #[serde(default)]
+    pub ts: i64,
+}
+
+impl ErrorRecord {
+    /// UI 展示用的一行文本：`path: reason`（没有 path 时只有 reason）。
+    pub fn display(&self) -> String {
+        match &self.path {
+            Some(path) => format!("{path}: {}", self.reason),
+            None => self.reason.clone(),
+        }
+    }
 }
 
 /// worker → UI 的事件。
@@ -90,6 +122,8 @@ enum Event {
     Detection(Detection),
     /// 命中文件大小上限等原因被引擎跳过、没有真正扫描。
     Skipped(SkipRecord),
+    /// 引擎报告的错误（扫描失败、队列满、目录挂不上标记等）。
+    Error(ErrorRecord),
     /// worker 已经读到日志的哪个字节偏移。UI 退出时用这个游标把"已读但还没
     /// 轮询到"之后的行交给后台代理，避免从头重读整份日志（历史行会被重复
     /// 隔离/通知，尤其是用户从隔离区恢复过的文件）。
@@ -139,6 +173,8 @@ pub struct RealtimeManager {
     recent: Vec<Detection>,
     /// 最近被引擎跳过（超上限）的文件，供设置页提示"这些文件没有被扫描"。
     recent_skips: Vec<SkipRecord>,
+    /// 最近被引擎报告的错误（执行扫描失败/超时、队列满等）。
+    recent_errors: Vec<ErrorRecord>,
     /// 累计检出次数（不随列表淘汰）。
     total_detections: usize,
     /// worker 已经读到日志的字节偏移（见 [`Event::Cursor`]）。
@@ -177,6 +213,7 @@ impl RealtimeManager {
             last_mount_check: None,
             recent: Vec::new(),
             recent_skips: Vec::new(),
+            recent_errors: Vec::new(),
             total_detections: 0,
             log_cursor: 0,
         }
@@ -197,6 +234,7 @@ impl RealtimeManager {
             last_mount_check: None,
             recent: Vec::new(),
             recent_skips: Vec::new(),
+            recent_errors: Vec::new(),
             total_detections: 0,
             log_cursor: 0,
         }
@@ -230,6 +268,11 @@ impl RealtimeManager {
     /// 最近被引擎跳过、没有真正扫描的文件。
     pub fn recent_skips(&self) -> &[SkipRecord] {
         &self.recent_skips
+    }
+
+    /// 最近被引擎报告的错误（可能意味着有文件未扫描就放行）。
+    pub fn recent_errors(&self) -> &[ErrorRecord] {
+        &self.recent_errors
     }
 
     /// 撤回一条刚轮询到的、被用户忽略/排除的检出。
@@ -396,6 +439,19 @@ impl RealtimeManager {
                     if !duplicate {
                         self.recent_skips.insert(0, skip);
                         self.recent_skips.truncate(MAX_RECENT);
+                    }
+                }
+                Ok(Event::Error(err)) => {
+                    // 同一路径的同类错误（例如反复"batch scan failed"）只保留
+                    // 最近一条；不同路径的失败必须分别展示，否则一个刷日志的
+                    // 坏文件会把其它未扫描的文件挤掉。
+                    let duplicate = self
+                        .recent_errors
+                        .iter()
+                        .any(|e| e.path == err.path && e.reason == err.reason);
+                    if !duplicate {
+                        self.recent_errors.insert(0, err);
+                        self.recent_errors.truncate(MAX_RECENT);
                     }
                 }
                 Err(TryRecvError::Empty) => break,
@@ -671,6 +727,46 @@ pub fn parse_detection(line: &str) -> Option<Detection> {
 pub fn parse_skip(line: &str) -> Option<SkipRecord> {
     let payload = line.trim().strip_prefix("CLV3000-SKIP ")?;
     serde_json::from_str(payload).ok()
+}
+
+/// 解析引擎写下的错误行：`CLV3000-ERROR {"path": "...", "reason": "..."}`。
+///
+/// 这类行意味着某个文件**没有被扫描**（执行扫描失败/超时、队列满放行、目录
+/// 挂不上标记）。旧读取端把所有 `CLV3000-` 行一律丢弃，UI 无法知道发生过
+/// 这些失败——与"绝不假干净"的立场冲突。
+///
+/// 兼容没有 JSON 结构的纯文本行（只作为 reason 展示）。
+pub fn parse_error(line: &str) -> Option<ErrorRecord> {
+    let payload = line.trim().strip_prefix("CLV3000-ERROR ")?.trim();
+    if payload.is_empty() {
+        return None;
+    }
+    if payload.starts_with('{') {
+        serde_json::from_str(payload).ok()
+    } else {
+        Some(ErrorRecord {
+            path: None,
+            reason: payload.to_string(),
+            ts: 0,
+        })
+    }
+}
+
+/// 跳过/错误记录在 UI 上的保留时长。日志是追加式的，代理每次重启都从开头
+/// 补读（为了不丢停机期间的检出）；没有这道过滤，几天前的失败会一直挂在
+/// 设置页，用户无法判断哪些是"现在仍然成立"的问题。
+const RECORD_RETENTION_SECS: i64 = 24 * 3600;
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// `ts == 0` 表示没有时间戳（旧格式/测试构造），保留而不是丢弃。
+fn record_is_recent(ts: i64) -> bool {
+    ts == 0 || now_secs() - ts <= RECORD_RETENTION_SECS
 }
 
 /// 同一条实时检出的去重窗口。
@@ -1128,6 +1224,9 @@ impl Runner {
         for skip in log.skips {
             let _ = ev.send(Event::Skipped(skip));
         }
+        for err in log.errors {
+            let _ = ev.send(Event::Error(err));
+        }
         let _ = ev.send(Event::Cursor(self.log_pos));
         None
     }
@@ -1140,6 +1239,9 @@ impl Runner {
         }
         for skip in log.skips {
             let _ = ev.send(Event::Skipped(skip));
+        }
+        for err in log.errors {
+            let _ = ev.send(Event::Error(err));
         }
         let _ = ev.send(Event::Cursor(self.log_pos));
         if self
@@ -1383,10 +1485,11 @@ fn log_tail(path: &Path) -> String {
     lines.join(" | ")
 }
 
-/// 一次日志增量里的两类记录。
+/// 一次日志增量里的三类记录。
 pub(crate) struct NewLog {
     pub detections: Vec<Detection>,
     pub skips: Vec<SkipRecord>,
+    pub errors: Vec<ErrorRecord>,
 }
 
 /// 读日志里自 `pos` 之后新增的内容，按行解析检出与跳过记录。
@@ -1397,6 +1500,7 @@ pub(crate) fn read_new_events(path: &Path, pos: &mut u64) -> NewLog {
     let mut out = NewLog {
         detections: Vec::new(),
         skips: Vec::new(),
+        errors: Vec::new(),
     };
     let Ok(mut file) = std::fs::File::open(path) else {
         return out;
@@ -1426,9 +1530,14 @@ pub(crate) fn read_new_events(path: &Path, pos: &mut u64) -> NewLog {
         if let Some(s) = parse_skip(line) {
             // 日志是追加式的，可能包含早已删除的文件（包括测试残留）。文件
             // 都不在了，"未扫描"就不再是风险；不过滤的话，代理重启读全量
-            // 日志时设置页会一直挂着幽灵条目。
-            if std::path::Path::new(&s.path).exists() {
+            // 日志时设置页会一直挂着幽灵条目。时间戳同理：停机期间补读历史
+            // 是有意义的，但几天前的失败不该被当成当前问题。
+            if record_is_recent(s.ts) && std::path::Path::new(&s.path).exists() {
                 out.skips.push(s);
+            }
+        } else if let Some(e) = parse_error(line) {
+            if record_is_recent(e.ts) {
+                out.errors.push(e);
             }
         } else if line.starts_with("CLV3000-") {
             continue;
@@ -1847,6 +1956,33 @@ mod tests {
         assert_eq!(m.log_cursor(), 8192, "以最后一次上报的偏移为准");
     }
 
+    /// 引擎错误必须进入 `recent_errors`：同一路径的重复错误只保留一条，
+    /// 不同路径的失败必须分别保留（否则一个刷日志的坏文件会把别的未扫描
+    /// 文件挤掉）。旧实现把这些行全部丢弃，UI 完全看不到"没扫就放行"。
+    #[test]
+    fn poll_collects_engine_errors_per_path() {
+        let (cmd_tx, _cmd_rx) = channel();
+        let (ev_tx, ev_rx) = channel();
+        let mut m = RealtimeManager::with_events(cmd_tx, ev_rx);
+        let err = ErrorRecord {
+            path: Some("/home/u/a.sh".to_string()),
+            reason: "exec scan failed: timeout; allowed".to_string(),
+            ts: 0,
+        };
+        ev_tx.send(Event::Error(err.clone())).unwrap();
+        ev_tx.send(Event::Error(err.clone())).unwrap();
+        let mut other = err.clone();
+        other.path = Some("/home/u/b.sh".to_string());
+        ev_tx.send(Event::Error(other)).unwrap();
+        let _ = m.poll();
+        assert_eq!(m.recent_errors().len(), 2, "不同路径必须分别保留");
+        assert!(
+            m.recent_errors()
+                .iter()
+                .any(|e| e.display() == "/home/u/a.sh: exec scan failed: timeout; allowed")
+        );
+    }
+
     /// 被忽略/排除的检出即使已经进入「最近检出」，也要能撤回并扣减计数，
     /// 否则设置页仍会把用户明确忽略的路径当成检出展示。
     #[test]
@@ -1988,29 +2124,47 @@ mod tests {
             &log,
             format!(
                 "CLV3000-INFO watcher started\n\
-                 CLV3000-SKIP {{\"path\":\"{}\",\"reason\":\"larger than 100 MB; not scanned\"}}\n\
-                 CLV3000-SKIP {{\"path\":\"{}/gone.iso\",\"reason\":\"larger than 100 MB; not scanned\"}}\n\
+                 CLV3000-SKIP {{\"path\":\"{}\",\"reason\":\"larger than 100 MB; not scanned\",\"ts\":{}}}\n\
+                 CLV3000-SKIP {{\"path\":\"{}/gone.iso\",\"reason\":\"larger than 100 MB; not scanned\",\"ts\":{}}}\n\
+                 CLV3000-SKIP {{\"path\":\"{}\",\"reason\":\"stale; not scanned\",\"ts\":1}}\n\
+                 CLV3000-ERROR {{\"path\":\"<exec>\",\"reason\":\"exec scan failed: timed out; allowed\",\"ts\":{}}}\n\
+                 CLV3000-ERROR {{\"path\":\"<batch>\",\"reason\":\"ancient failure\",\"ts\":1}}\n\
                  -> /home/u/evil.sh: Eicar-Test-Signature FOUND\n",
                 big.display(),
-                dir.display()
+                now_secs(),
+                dir.display(),
+                now_secs(),
+                big.display(),
+                now_secs(),
             ),
         )
         .unwrap();
 
         let mut pos = 0;
         let events = read_new_events(&log, &mut pos);
-        assert_eq!(events.skips.len(), 1);
+        assert_eq!(events.skips.len(), 1, "过期/幽灵跳过记录都要过滤");
         assert_eq!(events.skips[0].path, big.to_string_lossy());
         assert!(events.skips[0].reason.contains("100 MB"));
         assert_eq!(events.detections.len(), 1);
         assert_eq!(events.detections[0].path, "/home/u/evil.sh");
+        // 引擎错误不能被 "CLV3000-" 前缀当成未知行丢掉；过期的要过滤。
+        assert_eq!(events.errors.len(), 1);
+        assert_eq!(events.errors[0].path.as_deref(), Some("<exec>"));
+        assert!(events.errors[0].reason.contains("allowed"));
+        assert_eq!(
+            events.errors[0].display(),
+            "<exec>: exec scan failed: timed out; allowed"
+        );
         // 读完整个文件：游标停在末尾，重复读取不会重复上报。
         assert_eq!(pos, std::fs::metadata(&log).unwrap().len());
         assert!(read_new_events(&log, &mut pos).detections.is_empty());
         assert!(read_new_events(&log, &mut pos).skips.is_empty());
+        assert!(read_new_events(&log, &mut pos).errors.is_empty());
 
         assert!(parse_skip("garbage").is_none());
         assert!(parse_skip("CLV3000-SKIP not json").is_none());
+        assert!(parse_error("CLV3000-INFO nothing to see").is_none());
+        assert!(parse_error("CLV3000-ERROR ").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

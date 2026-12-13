@@ -51,10 +51,26 @@ impl RealtimeView {
         &self.snapshot.skips
     }
 
+    /// 最近被引擎报告的错误（可能意味着有文件未扫描就放行）。
+    pub fn recent_errors(&self) -> &[crate::realtime::ErrorRecord] {
+        &self.snapshot.errors
+    }
+
+    /// 引擎日志路径，供设置页「Show log」按钮使用。
+    pub fn log_path(&self) -> Option<&str> {
+        self.snapshot.log_path.as_deref()
+    }
+
     /// 测试用：直接注入跳过记录，不需要真跑 root 引擎。
     #[cfg(test)]
     pub fn set_skips_for_test(&mut self, skips: Vec<SkipRecord>) {
         self.snapshot.skips = skips;
+    }
+
+    /// 测试用：直接注入引擎错误，不需要真跑 root 引擎。
+    #[cfg(test)]
+    pub fn set_errors_for_test(&mut self, errors: Vec<crate::realtime::ErrorRecord>) {
+        self.snapshot.errors = errors;
     }
 
     pub fn needs_restart(&self, _cfg: &RealtimeOptions) -> bool {
