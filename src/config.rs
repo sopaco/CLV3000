@@ -763,8 +763,32 @@ const GENERATED_DIR_RULES: &[GeneratedDirRule] = &[
 /// 这是实时监控与扫描共用的判定：`path` 的任意一层目录命中规则即返回
 /// `true`。`extra_names` 是用户在配置里追加的名字（无条件排除），支持
 /// `*` / `?` 通配。
+///
+/// **该版本把 `path` 自身也当成目录**，只应用于"已经确定是目录"的场景
+/// （全盘扫描的目录剪枝、实时监控挂标记前的目录判定）。普通文件的路径必须用
+/// [`is_generated_excluded_file`]：否则一个恰好叫 `target` / `node_modules`
+/// 的文件会被当成构建目录排除，等于给恶意程序留了一个改名就能躲开扫描的口子。
 pub fn is_generated_excluded_path(path: &std::path::Path, extra_names: &[String]) -> bool {
-    for ancestor in path.ancestors() {
+    is_generated_excluded_impl(path, extra_names, true)
+}
+
+/// [`is_generated_excluded_path`] 的文件版本：只检查**父目录**的目录名，
+/// 不把文件自身的名字当成目录规则命中。
+pub fn is_generated_excluded_file(path: &std::path::Path, extra_names: &[String]) -> bool {
+    is_generated_excluded_impl(path, extra_names, false)
+}
+
+fn is_generated_excluded_impl(
+    path: &std::path::Path,
+    extra_names: &[String],
+    leaf_is_dir: bool,
+) -> bool {
+    let mut ancestors = path.ancestors();
+    if !leaf_is_dir {
+        // 跳过 `path` 自身：命中的必须是它的某一层**目录**。
+        ancestors.next();
+    }
+    for ancestor in ancestors {
         let Some(name) = ancestor.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
@@ -930,41 +954,9 @@ impl AppConfig {
     pub fn load() -> Self {
         let path = paths::config_file_path();
         match std::fs::read_to_string(&path) {
-            Ok(text) => {
-                let mut config: Self = toml::from_str(&text).unwrap_or_default();
-                config.migrate_legacy_realtime_watch();
-                config
-            }
+            Ok(text) => toml::from_str(&text).unwrap_or_default(),
             Err(_) => Self::default(),
         }
-    }
-
-    /// 旧版本把整个家目录当作实时监控的默认根（`watch_paths = ["~"]`）。
-    ///
-    /// 新策略只监听常用内容目录、用户应用目录与可移动存储；老配置若还带着
-    /// 这个旧默认值，就地展开成推荐清单，用户自己追加的其它目录保持原样。
-    /// 同时撤掉旧默认排除清单里的整个 `/run`——可移动存储挂在 `/run/media`，
-    /// 保留它会让新的默认监听根形同虚设。
-    ///
-    /// 幂等：展开后列表里不再有 `~`，后续加载不会重复处理。
-    fn migrate_legacy_realtime_watch(&mut self) {
-        let uses_legacy_home_root = self.realtime.watch_paths.iter().any(|p| p.trim() == "~");
-        if !uses_legacy_home_root {
-            return;
-        }
-
-        let mut watch = default_realtime_watch();
-        for path in &self.realtime.watch_paths {
-            let path = path.trim();
-            if path.is_empty() || path == "~" {
-                continue;
-            }
-            if !watch.iter().any(|existing| existing == path) {
-                watch.push(path.to_string());
-            }
-        }
-        self.realtime.watch_paths = watch;
-        self.realtime.exclude_paths.retain(|p| p.trim() != "/run");
     }
 
     pub fn save(&self) {
@@ -989,6 +981,8 @@ impl AppConfig {
     }
 
     fn save_unlocked(&self) {
+        use std::io::Write as _;
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
         let dir = paths::app_data_dir();
         paths::ensure_dir(&dir);
         let Ok(text) = toml::to_string_pretty(self) else {
@@ -1002,7 +996,19 @@ impl AppConfig {
         // 临时文件名带上 pid：GUI 与代理各自有自己的 tmp，不会互相覆盖再
         // rename 出一个"对方的半成品"。
         let tmp = path.with_extension(format!("toml.{}.tmp", std::process::id()));
-        if std::fs::write(&tmp, text).is_ok() {
+        // 配置里有扫描历史、忽略路径、隔离记录（含原始路径与病毒名），不该让
+        // 同机其他用户读到。先删旧 tmp，再以 0600 创建：即使 umask 宽松也不会
+        // 出现世界可读的窗口。
+        let _ = std::fs::remove_file(&tmp);
+        let written = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .and_then(|mut file| file.write_all(text.as_bytes()));
+        if written.is_ok() {
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
             let _ = std::fs::rename(&tmp, &path);
             // 应用自己写的配置，同步更新完整性基线；外部改动才会被识别为篡改。
             crate::selfprotect::record_written(&path);
@@ -1052,9 +1058,8 @@ impl AppConfig {
     /// 两类来源：
     /// - 用户逐条忽略过的同一条记录（路径 + 病毒名精确匹配，见 [`Self::is_ignored`]）；
     /// - 落在任一排除目录子树内。排除清单在扫描侧本就不该被访问；实时侧
-    ///   clamonacc 的 `--exclude-list` 依赖它自己的目录树（上游在 glibc 2.44
-    ///   上会失效，见 `src/ftsfix.c`），所以应用侧再按路径前缀兜一层，保证
-    ///   用户明确排除的目录**不会**弹告警、不会被隔离。
+    ///   引擎也会跳过这些目录，应用侧再按路径前缀兜一层，保证用户明确排除
+    ///   的目录**不会**弹告警、不会被隔离。
     pub fn suppresses_detection(&self, path: &str, virus_name: &str) -> bool {
         self.is_ignored(path, virus_name) || self.is_in_excluded_tree(path)
     }
@@ -1068,7 +1073,9 @@ impl AppConfig {
         let mut roots = self.realtime.resolved_excludes();
         roots.extend(self.exclude_paths());
         roots.iter().any(|root| candidate.starts_with(root))
-            || is_generated_excluded_path(candidate, &self.realtime.exclude_names)
+            // 检出对象是文件：只看父目录的目录名，不能因为文件名恰好叫
+            // `target` / `node_modules` 就把真实威胁当成构建产物忽略掉。
+            || is_generated_excluded_file(candidate, &self.realtime.exclude_names)
     }
 
     pub fn add_ignored(&mut self, path: String, virus_name: String) {
@@ -1146,9 +1153,12 @@ impl AppConfig {
     /// 是否已经有一次完整、无缺口且没有遗留威胁的全盘扫描（首页可以据此
     /// 声称 "System Status: Secure"；只有快速扫描干净时不能）。
     pub fn has_clean_full_scan(&self) -> bool {
-        self.last_full_scan
-            .as_ref()
-            .is_some_and(|r| !r.cancelled && r.unresolved_count() == 0 && r.incomplete_count == 0)
+        self.last_full_scan.as_ref().is_some_and(|r| {
+            !r.cancelled
+                && r.unresolved_count() == 0
+                && r.incomplete_count == 0
+                && r.skipped_count == 0
+        })
     }
 
     /// 按 `stored_name`（隔离区里的实际文件名，唯一）移除一条隔离记录并落盘；
@@ -1390,6 +1400,39 @@ mod tests {
         assert_eq!(config.scan_history[0].threats_found, MAX_HISTORY + 4);
     }
 
+    /// 首页只有在「完整、没有遗留威胁、没有漏扫」时才能声称安全。跳过的大文件
+    /// 同样是没有真正扫描的文件，不能让一次含 skips 的全盘扫描变成绿色结论。
+    #[test]
+    fn clean_full_scan_requires_no_skips_or_gaps() {
+        let mut config = AppConfig::default();
+        config.last_full_scan = Some(ScanRecord {
+            kind: ScanKind::Full,
+            skipped_count: 1,
+            ..Default::default()
+        });
+        assert!(!config.has_clean_full_scan());
+
+        config.last_full_scan = Some(ScanRecord {
+            kind: ScanKind::Full,
+            incomplete_count: 1,
+            ..Default::default()
+        });
+        assert!(!config.has_clean_full_scan());
+
+        config.last_full_scan = Some(ScanRecord {
+            kind: ScanKind::Full,
+            cancelled: true,
+            ..Default::default()
+        });
+        assert!(!config.has_clean_full_scan());
+
+        config.last_full_scan = Some(ScanRecord {
+            kind: ScanKind::Full,
+            ..Default::default()
+        });
+        assert!(config.has_clean_full_scan());
+    }
+
     #[test]
     fn expired_and_legacy_ignores_are_pruned() {
         let mut config = AppConfig::default();
@@ -1559,40 +1602,6 @@ last_quick_scan = { time = { year = 2026, month = 1, day = 1, hour = 0, minute =
         assert!(full.resolved_watch().is_empty());
     }
 
-    /// 旧配置（默认监听 `~`）升级为新策略；用户追加的目录保留，`/run`
-    /// 这条会挡住 `/run/media` 的旧默认排除被撤掉。
-    #[test]
-    fn legacy_home_watch_root_is_migrated() {
-        let mut config = AppConfig {
-            realtime: RealtimeOptions {
-                watch_paths: vec!["~".to_string(), "/mnt/data".to_string()],
-                exclude_paths: vec!["/proc".to_string(), "/run".to_string()],
-                ..RealtimeOptions::default()
-            },
-            ..AppConfig::default()
-        };
-        config.migrate_legacy_realtime_watch();
-
-        assert!(
-            config
-                .realtime
-                .watch_paths
-                .iter()
-                .any(|p| p == "~/Downloads")
-        );
-        assert!(config.realtime.watch_paths.iter().any(|p| p == "/mnt/data"));
-        assert!(
-            !config.realtime.watch_paths.iter().any(|p| p == "~"),
-            "旧默认的家目录监听根必须被替换"
-        );
-        assert!(!config.realtime.exclude_paths.iter().any(|p| p == "/run"));
-
-        // 幂等：再跑一次不会把用户后来删掉的默认项加回来。
-        let before = config.realtime.watch_paths.clone();
-        config.migrate_legacy_realtime_watch();
-        assert_eq!(config.realtime.watch_paths, before);
-    }
-
     /// 监听根落在排除子树里就不再挂 fanotify；嵌套的监听根只保留父目录。
     #[test]
     fn resolved_watch_subtracts_excludes_and_nested_roots() {
@@ -1670,6 +1679,28 @@ last_quick_scan = { time = { year = 2026, month = 1, day = 1, hour = 0, minute =
                 "{path} 不应被排除"
             );
         }
+    }
+
+    /// 一条**文件**路径即使文件名恰好是 `target` / `node_modules`，也不能被
+    /// 当成构建目录排除：恶意程序把载荷命名为 `target` 就能躲过实时/全盘扫描。
+    #[test]
+    fn files_named_like_generated_dirs_are_not_excluded() {
+        let names = default_realtime_exclude_names();
+        for path in [
+            "/home/u/Downloads/target",
+            "/home/u/Documents/node_modules",
+            "/home/u/app/.git",
+        ] {
+            assert!(
+                !is_generated_excluded_file(std::path::Path::new(path), &names),
+                "{path} 是文件，不应被目录名规则排除"
+            );
+        }
+        // 父目录命中规则仍然生效。
+        assert!(is_generated_excluded_file(
+            std::path::Path::new("/home/u/proj/target/payload"),
+            &names
+        ));
     }
 
     /// `build` / `bin` / `obj` 这类普通名字只有旁边存在项目标记时才排除。

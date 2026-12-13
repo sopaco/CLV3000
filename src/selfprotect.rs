@@ -109,8 +109,35 @@ impl Peer {
         let Some(exe) = &self.exe else {
             return false;
         };
-        trusted_dir(&paths::exe_dir(), exe)
+        trusted_dir(&paths::exe_dir(), exe) || trusted_distro_exe(exe)
     }
+}
+
+/// 发行版布局下的受信判定：GUI 装到 `/usr/bin/clv3000`，而 root 服务从
+/// `/usr/lib/clv3000/clv3000-agent` 运行——两者目录不同，只比较"同目录"会让
+/// 正式安装后的 GUI 永远无法发送停止保护这类请求。
+///
+/// 这里只接受文件名精确为 `clv3000` / `clv3000-agent`，且所在目录由 root
+/// 拥有、组/其他用户不可写（典型 `/usr/bin`）。攻击者无法在 `/usr/bin` 里
+/// 放自己的脚本；同用户复制的二进制仍受模块文档里承认的边界限制。
+fn trusted_distro_exe(exe: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Some(name) = exe.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if name != "clv3000" && name != "clv3000-agent" {
+        return false;
+    }
+    let Ok(real) = exe.canonicalize() else {
+        return false;
+    };
+    let Some(parent) = real.parent() else {
+        return false;
+    };
+    let Ok(meta) = std::fs::metadata(parent) else {
+        return false;
+    };
+    meta.uid() == 0 && meta.mode() & 0o022 == 0
 }
 
 /// 纯认证策略（便于单测各种 UID/信任组合）：
@@ -224,19 +251,23 @@ struct Entry {
 /// 清单格式版本（条目结构变化时才需要递增）。
 const FORMAT_VERSION: u32 = 1;
 
-/// 当前构建标识：版本 + 构建类型。
+/// 当前构建标识：版本 + 构建类型 + 提交号。
 ///
 /// 升级会替换二进制/unit，release→debug 切换会让受保护文件集合变化；两者都
-/// 应视为「旧基线整体失效、重建基线」，而不是报「文件被外部篡改」。
+/// 应视为「旧基线整体失效、重建基线」，而不是报「文件被外部篡改」。只写版本
+/// 号时，同版本的重新打包（发行版 rebuild）也会换二进制却沿用同一个标识，
+/// 结果是每次合法升级都报篡改。提交号由 `build.rs` 注入，缺失时用 `unknown`
+/// （源码 tarball 构建），此时退化为旧行为。
 fn build_id() -> String {
     format!(
-        "{}-{}",
+        "{}-{}-{}",
         env!("CARGO_PKG_VERSION"),
         if cfg!(debug_assertions) {
             "debug"
         } else {
             "release"
-        }
+        },
+        option_env!("CLV3000_BUILD_COMMIT").unwrap_or("unknown")
     )
 }
 
@@ -363,7 +394,20 @@ impl Store {
         std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
 
         let tmp = self.manifest_path().with_extension("json.tmp");
-        std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+        // 先删旧 tmp 再以 0600 创建：`std::fs::write` 会跟随预先放好的符号
+        // 链接，且 umask 宽松时留下世界可读的中间文件。清单里没有密钥，但
+        // 可预测的 tmp 路径不值得给同机进程留一个覆盖/竞争的窗口。
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let _ = std::fs::remove_file(&tmp);
+        std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .and_then(|mut file| file.write_all(text.as_bytes()))
+            .map_err(|e| e.to_string())?;
         std::fs::rename(&tmp, self.manifest_path()).map_err(|e| e.to_string())
     }
 
@@ -748,6 +792,26 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&ours);
         let _ = std::fs::remove_dir_all(&theirs);
+    }
+
+    /// 发行版布局下只接受精确文件名；用户家目录里的同名脚本/二进制不算受信
+    /// （目录不是 root 拥有）。
+    #[test]
+    fn distro_trust_requires_exact_name_and_root_dir() {
+        let dir = std::env::temp_dir().join(format!("clv3000-distro-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let gui = dir.join("clv3000");
+        std::fs::write(&gui, b"bin").unwrap();
+        // /tmp 下的目录属主是当前用户，不是 root：拒绝。
+        assert!(!trusted_distro_exe(&gui));
+
+        let other = dir.join("python3");
+        std::fs::write(&other, b"bin").unwrap();
+        assert!(!trusted_distro_exe(&other));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 内容被外部改动必须被发现。

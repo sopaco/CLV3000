@@ -404,34 +404,66 @@ fn render_ui_preview() {
     analysis::probe_modal_center(&img);
     with_app(&mut harness, |app| app.core.virus_db.close_install());
 
-    // 11. 设置页 · 隔离区/忽略列表（各造两条，看卡片样式）
+    // 11. 设置页 · 隔离区（按日期分组：今天两条共用一个标题，昨天单独一组；
+    //     条目行内不再显示日期）
     with_app(&mut harness, |app| {
         app.core.page = Page::Settings;
-        app.core.settings.tab = SettingsTab::QuarantineIgnore;
+        app.core.settings.tab = SettingsTab::Quarantine;
+        let now = Timestamp::now();
+        let yesterday = Timestamp::from_days(now.days_since_epoch() - 1, 10, 3);
         app.core.config.quarantined = vec![
             QuarantineEntry {
                 original_path: r"/home/saw/Downloads/crack".to_string(),
                 virus_name: "Win.Trojan.Xpack-5".to_string(),
-                quarantined_at: past_timestamp(9, 12),
+                quarantined_at: Timestamp {
+                    hour: 9,
+                    minute: 12,
+                    ..now
+                },
                 stored_name: "q_0001.bin".to_string(),
             },
             QuarantineEntry {
                 original_path: r"/home/saw/.local/bin/svchost32".to_string(),
                 virus_name: "Trojan.Agent.Generic.4d".to_string(),
-                quarantined_at: past_timestamp(10, 3),
+                quarantined_at: Timestamp {
+                    hour: 11,
+                    minute: 40,
+                    ..now
+                },
                 stored_name: "q_0002.bin".to_string(),
             },
+            QuarantineEntry {
+                original_path: r"/home/saw/Downloads/invoice_2026.pdf.exe".to_string(),
+                virus_name: "Win.Malware.Emotet-9".to_string(),
+                quarantined_at: yesterday,
+                stored_name: "q_0003.bin".to_string(),
+            },
         ];
-        app.core.config.ignored = vec![IgnoredEntry {
-            path: r"/home/saw/Tools/eicar.com".to_string(),
-            virus_name: "Eicar-Test-Signature".to_string(),
-            ignored_at: Some(crate::localtime::Timestamp::now()),
-        }];
+        app.core.config.ignored = vec![
+            IgnoredEntry {
+                path: r"/home/saw/Tools/eicar.com".to_string(),
+                virus_name: "Eicar-Test-Signature".to_string(),
+                ignored_at: Some(Timestamp::now()),
+            },
+            IgnoredEntry {
+                path: r"/home/saw/Projects/fixtures/false-positive.bin".to_string(),
+                virus_name: "PUA.Win.Packer.Generic".to_string(),
+                ignored_at: Some(past_timestamp(10, 3)),
+            },
+        ];
     });
     settle(&mut harness);
     let img = save(&mut harness, "11-settings-quarantine");
     analysis::ascii_preview("11-settings-quarantine", &img);
     analysis::contrast_report();
+
+    // 11b. 设置页 · 忽略列表（独立 tab，行尾单个 Remove）
+    with_app(&mut harness, |app| {
+        app.core.settings.tab = SettingsTab::Ignored;
+    });
+    settle(&mut harness);
+    let img = save(&mut harness, "11b-settings-ignored");
+    analysis::ascii_preview("11b-settings-ignored", &img);
 
     // 12. 设置页 · General（打开定时扫描的计划编辑器）
     with_app(&mut harness, |app| {

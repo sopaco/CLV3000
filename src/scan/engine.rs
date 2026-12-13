@@ -60,10 +60,20 @@ mod real {
         Clamd { conf: PathBuf },
     }
 
+    /// 需要 clamscan 扫描的文件：内容哈希 + 预筛时看到的身份 `(size, mtime)`。
+    /// 扫描结束后只有身份没变才允许把结果写进内容缓存（防止扫的是 A、缓存
+    /// 结论却记到随后被替换成的 B 的哈希上）。
+    #[derive(Debug, Clone)]
+    struct ScanCandidate {
+        hash: String,
+        size: u64,
+        mtime_ns: i128,
+    }
+
     /// 预筛结束后、在当前（已由调用者放到后台的）线程上同步执行的 clamscan 批次。
     struct ClamscanWork {
         to_scan: Vec<PathBuf>,
-        hash_by_path: HashMap<String, String>,
+        hash_by_path: HashMap<String, ScanCandidate>,
         cache: cache::ScanCache,
         scanned: usize,
         deep_mode: bool,
@@ -169,12 +179,12 @@ mod real {
 
         // 预筛后无需 clamscan（全部命中基因缓存 / 可信签名）：跳过 spawn 与病毒库加载。
         if pending == 0 {
-            finish_scan(start, scanned, &cancel, &tx, cache, None);
+            finish_scan(start, scanned, &cancel, &tx, cache);
             return;
         }
 
         if cancel.load(Ordering::SeqCst) {
-            finish_scan(start, scanned, &cancel, &tx, cache, None);
+            finish_scan(start, scanned, &cancel, &tx, cache);
             return;
         }
 
@@ -191,7 +201,7 @@ mod real {
             ClamBackend::Standalone
         };
 
-        let (final_scanned, final_cache, stderr) = run_clamscan_batch(
+        let (final_scanned, final_cache, _stderr) = run_clamscan_batch(
             ClamscanWork {
                 to_scan,
                 hash_by_path,
@@ -205,14 +215,7 @@ mod real {
             &cancel,
             &selection,
         );
-        finish_scan(
-            start,
-            final_scanned,
-            &cancel,
-            &tx,
-            final_cache,
-            stderr.as_deref(),
-        );
+        finish_scan(start, final_scanned, &cancel, &tx, final_cache);
     }
 
     /// 把 `PathSource` 归一化成内存里的 `Vec<PathBuf>`。
@@ -259,10 +262,11 @@ mod real {
         /// 枚举完成到预筛之间文件消失了（进程退出、并发删除/替换）。静默跳过：
         /// 交给 clamscan 只会换来一条 "No such file"，被误计成"未能扫描"。
         Vanished,
-        /// 需要交给 clamscan；`hash` 是"算出来了、体积也没超限"的内容哈希——
-        /// clamscan 给出结果后要用它把新结果回写缓存（见 `run_clamscan_batch`）。
-        /// 大文件跳过哈希、或者读文件失败时为 `None`，不参与后续缓存回写。
-        NeedsScan { hash: Option<String> },
+        /// 需要交给 clamscan；`candidate` 是"算出来了、体积也没超限"的内容哈希
+        /// 与预筛时看到的身份。clamscan 给出结果后要用它把新结果回写缓存
+        /// （见 `run_clamscan_batch`）。大文件跳过哈希、或者读文件失败时为
+        /// `None`，不参与后续缓存回写。
+        NeedsScan { candidate: Option<ScanCandidate> },
     }
 
     /// 预筛期间新学到的一条缓存记录——不直接写进任何共享的 `ScanCache`，而是
@@ -320,7 +324,7 @@ mod real {
             return PrescanOutcome::Resolved;
         }
         if meta.len() > CACHE_SKIP_SIZE {
-            return PrescanOutcome::NeedsScan { hash: None };
+            return PrescanOutcome::NeedsScan { candidate: None };
         }
         let size = meta.len();
         let mtime_ns = cache::mtime_ns(&meta);
@@ -328,30 +332,42 @@ mod real {
         // 快速路径：路径 + (size, mtime) 跟快照里记录的一致就直接拿旧哈希，
         // 省掉重新读整个文件算 blake3；miss 了才真的读文件，并把新哈希记到
         // 本地 `writes`（不直接写共享状态）。
+        let mut freshly_hashed = false;
         let hash = match snapshot.quick_hash(&path_str, size, mtime_ns) {
             Some(h) => Some(h),
             None => {
-                let h = cache::file_hash(p);
-                if let Some(h) = &h {
-                    // `/proc/<pid>/root/...` 是跨命名空间路径：PID 一变路径就失效，
-                    // 存进"路径 → 哈希"表只会制造一堆永远命中不了的条目，把真正
-                    // 稳定的全盘路径挤出去。内容哈希本身仍会经 `cache.insert` 复用。
-                    if !path_str.starts_with("/proc/") {
-                        writes.push(CacheWrite::PathHash {
-                            path: path_str.clone(),
-                            size,
-                            mtime_ns,
-                            hash: h.clone(),
-                        });
-                    }
-                }
-                h
+                freshly_hashed = true;
+                cache::file_hash(p)
             }
         };
 
         let Some(hash) = hash else {
-            return PrescanOutcome::NeedsScan { hash: None };
+            return PrescanOutcome::NeedsScan { candidate: None };
         };
+
+        // 读文件期间内容可能已经被替换：新算出的哈希描述的是**旧内容**，不能
+        // 拿它去查缓存并据此宣布当前路径干净，也不能把"路径 → 哈希"写回。
+        // 直接交给 clamscan 扫当前内容（没有候选哈希，结果也不回写）。
+        let unchanged = !freshly_hashed
+            || std::fs::metadata(p)
+                .ok()
+                .is_some_and(|m| m.is_file() && m.len() == size && cache::mtime_ns(&m) == mtime_ns);
+        if !unchanged {
+            return PrescanOutcome::NeedsScan { candidate: None };
+        }
+        if freshly_hashed
+            // `/proc/<pid>/root/...` 是跨命名空间路径：PID 一变路径就失效，
+            // 存进"路径 → 哈希"表只会制造一堆永远命中不了的条目，把真正
+            // 稳定的全盘路径挤出去。内容哈希本身仍会经 `cache.insert` 复用。
+            && !path_str.starts_with("/proc/")
+        {
+            writes.push(CacheWrite::PathHash {
+                path: path_str.clone(),
+                size,
+                mtime_ns,
+                hash: hash.clone(),
+            });
+        }
 
         if let Some(res) = snapshot.lookup(&hash) {
             let infected = if res == "clean" { None } else { Some(res) };
@@ -363,7 +379,13 @@ mod real {
             return PrescanOutcome::Resolved;
         }
 
-        PrescanOutcome::NeedsScan { hash: Some(hash) }
+        PrescanOutcome::NeedsScan {
+            candidate: Some(ScanCandidate {
+                hash,
+                size,
+                mtime_ns,
+            }),
+        }
     }
 
     /// 一个分片（顺序执行时是整份列表，并行时是一个 worker 的那一块）跑完后的
@@ -371,13 +393,13 @@ mod real {
     /// 就地判完（缓存命中/签名可信）的文件数 + 这个分片本地攢下的新缓存记录。
     type PrescanChunkRaw = (
         Vec<PathBuf>,
-        HashMap<String, String>,
+        HashMap<String, ScanCandidate>,
         usize,
         Vec<CacheWrite>,
     );
     /// `prescan()` 对外的返回类型：`CacheWrite` 已经在 `prescan()` 内部合并写回
     /// 真正的 `ScanCache`，调用方不需要再看到它。
-    type PrescanChunkResult = (Vec<PathBuf>, HashMap<String, String>, usize);
+    type PrescanChunkResult = (Vec<PathBuf>, HashMap<String, ScanCandidate>, usize);
 
     /// 只读预筛一个分片，只依赖不可变的 `&CacheSnapshot`——可以被多个线程各自
     /// 借用同一份快照并发调用，不需要任何锁（单核/小列表时也直接复用这同一份
@@ -401,9 +423,9 @@ mod real {
                 PrescanOutcome::Resolved => scanned += 1,
                 // 消失的文件既没扫也不构成缺口：不计入 scanned。
                 PrescanOutcome::Vanished => {}
-                PrescanOutcome::NeedsScan { hash } => {
-                    if let Some(hash) = hash {
-                        hash_by_path.insert(p.display().to_string(), hash);
+                PrescanOutcome::NeedsScan { candidate } => {
+                    if let Some(candidate) = candidate {
+                        hash_by_path.insert(p.display().to_string(), candidate);
                     }
                     to_scan.push(p.clone());
                 }
@@ -550,6 +572,18 @@ mod real {
         }
     }
 
+    /// 扫描结果写回缓存前，确认文件的身份仍是预筛时看到的那一个。
+    ///
+    /// 预筛算哈希与 clamscan 真正读文件之间有时间窗口（大批量扫描时可能几十
+    /// 秒）：文件若在中途被替换，把"扫的是 A"的结论记到 B 的哈希上，之后任何
+    /// 内容为 A 的文件（可能是真恶意样本）都会命中这条 clean 记录。宁可不缓存，
+    /// 也不能把结果安到错误的内容上。
+    fn identity_unchanged(path: &str, candidate: &ScanCandidate) -> bool {
+        std::fs::metadata(path).ok().is_some_and(|m| {
+            m.is_file() && m.len() == candidate.size && cache::mtime_ns(&m) == candidate.mtime_ns
+        })
+    }
+
     /// 执行一批文件扫描。独立 `clamscan` 每次 spawn 都要重新加载病毒库（约数秒）；
     /// 常驻 `clamd`（`clamdscan`）则把任务提交给已经在内存里持有病毒库的守护进程。
     fn run_clamscan_batch(
@@ -646,13 +680,14 @@ mod real {
                 // 绝不能被记成"clean"——否则下次遇到同一份内容会直接跳过 ClamAV，
                 // 把"没扫成"永久当成"扫过且安全"，缓存 TTL 到期前都揪不出真的威胁。
                 if !matches!(verdict, ScanVerdict::Unscannable)
-                    && let Some(hash) = hash_by_path.get(path)
+                    && let Some(candidate) = hash_by_path.get(path)
+                    && identity_unchanged(path, candidate)
                 {
                     let result = match &verdict {
                         ScanVerdict::Infected(name) => name.clone(),
                         _ => "clean".to_string(),
                     };
-                    cache.insert(hash, &result);
+                    cache.insert(&candidate.hash, &result);
                 }
                 scanned += 1;
                 let (infected, incomplete) = match verdict {
@@ -672,9 +707,10 @@ mod real {
         let _ = watchdog.join();
         let stderr_output = stderr_thread.join().unwrap_or_default();
 
-        if let Ok(mut c) = child.lock() {
-            let _ = c.wait();
-        }
+        let exit_status = match child.lock() {
+            Ok(mut c) => c.wait().ok(),
+            Err(_) => None,
+        };
 
         let _ = std::fs::remove_file(&temp_path);
         let stderr = if stderr_output.is_empty() {
@@ -682,6 +718,21 @@ mod real {
         } else {
             Some(stderr_output)
         };
+        // 退出码 1 是 clamscan 的"发现病毒"，不是失败。其余非 0（含被信号打断）
+        // 必须显式上报：此前只在"一个文件都没扫到"时才发 Error，导致批量扫描
+        // 中途崩掉后 UI/代理仍把这次扫描当成正常完成，甚至据此清除已知威胁。
+        let engine_failed = !cancel.load(Ordering::SeqCst)
+            && match &exit_status {
+                Some(status) => !status.success() && status.code() != Some(1),
+                None => true,
+            };
+        if engine_failed {
+            let detail = stderr.clone().unwrap_or_else(|| match &exit_status {
+                Some(status) => format!("scan engine exited with status {status}"),
+                None => "scan engine could not be waited for".to_string(),
+            });
+            let _ = tx.send(ScanEvent::Error(detail));
+        }
         (scanned, cache, stderr)
     }
 
@@ -693,15 +744,8 @@ mod real {
         cancel: &CancelFlag,
         tx: &Sender<ScanEvent>,
         cache: cache::ScanCache,
-        stderr_output: Option<&str>,
     ) {
         let cancelled = cancel.load(Ordering::SeqCst);
-        if scanned == 0
-            && let Some(stderr) = stderr_output
-            && !stderr.is_empty()
-        {
-            let _ = tx.send(ScanEvent::Error(stderr.to_string()));
-        }
         let _ = tx.send(ScanEvent::Finished {
             scanned,
             elapsed: start.elapsed(),
@@ -845,6 +889,35 @@ mod real {
             paths
         }
 
+        /// 扫描结果回写缓存前必须确认文件身份没变：预筛看到的是 A，扫描前
+        /// 被换成 B 时，A 的结论不能记到当前路径上。
+        #[test]
+        fn cache_write_requires_unchanged_identity() {
+            let dir = std::env::temp_dir()
+                .join(format!("clv3000-engine-identity-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("sample.bin");
+            std::fs::write(&file, b"secure-content").unwrap();
+
+            let meta = std::fs::metadata(&file).unwrap();
+            let candidate = ScanCandidate {
+                hash: "deadbeef".to_string(),
+                size: meta.len(),
+                mtime_ns: cache::mtime_ns(&meta),
+            };
+            assert!(identity_unchanged(file.to_str().unwrap(), &candidate));
+
+            // 替换成不同长度的内容：身份必然变化。
+            std::fs::write(&file, b"different-and-longer").unwrap();
+            assert!(
+                !identity_unchanged(file.to_str().unwrap(), &candidate),
+                "文件已被替换时不得把旧结论写入缓存"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
         /// 并行预筛（`prescan`，走 `thread::scope` 分片）在足够多文件、多核机器
         /// 上会真的分片跑多个 worker——结果必须跟"只读快照 + 单线程顺序处理"
         /// （`prescan_chunk` 一次性喂完整列表）在同样输入下完全一致：冷缓存 +
@@ -937,8 +1010,8 @@ mod real {
                 assert_eq!(to_scan.len(), N);
                 assert_eq!(scanned, 0);
                 for p in &to_scan {
-                    let hash = hash_by_path.get(&p.display().to_string()).unwrap();
-                    cache.insert(hash, "clean");
+                    let candidate = hash_by_path.get(&p.display().to_string()).unwrap();
+                    cache.insert(&candidate.hash, "clean");
                 }
                 cache.save();
             }

@@ -65,10 +65,6 @@ impl RealtimeView {
         self.snapshot.mounts_changed
     }
 
-    pub fn pending_upgrade(&self) -> bool {
-        self.snapshot.upgrade_pending
-    }
-
     /// 设置页可见时限流刷新挂载表（真实读取发生在代理进程里）。
     pub fn refresh_mounts(&mut self) {
         if self

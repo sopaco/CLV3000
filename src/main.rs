@@ -36,8 +36,6 @@ fn main() {
     }
     // GUI 存活期间持续看护代理：被 kill 后 3 秒内发现并重新拉起。
     agent_client::start_watchdog();
-    // 老版本自启动条目直接启动代理，没有 supervisor；升级为自动复活格式。
-    clv3000::autostart::migrate_if_needed();
 
     // 事件驱动的 UI 唤醒通道（IPC 请求 → 转发线程 → request_repaint）。
     // 必须在 eframe 会话启动之前初始化。

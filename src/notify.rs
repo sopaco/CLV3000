@@ -16,7 +16,7 @@ pub fn send(title: &str, body: &str, urgent: bool) {
         return;
     }
 
-    let _ = std::process::Command::new("notify-send")
+    let child = std::process::Command::new("notify-send")
         .arg("-a")
         .arg("CLV3000")
         .arg("-u")
@@ -26,6 +26,16 @@ pub fn send(title: &str, body: &str, urgent: bool) {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn();
+    // 必须回收：`spawn` 后不管，`notify-send` 退出就会留下僵尸进程。代理是
+    // 长驻进程，自动扫描每次完成都发一条通知，僵尸会一直积累到 pid 耗尽。
+    // 用独立线程 `wait`，不阻塞调用方（扫描收尾线程）。
+    if let Ok(mut child) = child {
+        let _ = std::thread::Builder::new()
+            .name("clv3000-notify-reap".to_string())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
 }
 
 /// 通知里只显示路径尾部：正文宽度有限，一条 `/home/...` 的完整路径会把病毒名

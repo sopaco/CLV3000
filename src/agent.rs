@@ -23,7 +23,7 @@ use crate::scan::{self, IncompleteReason, ScanEvent, ScanKind, ScanTrigger, Thre
 use crate::selfprotect::{RequestClass, TamperInfo};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
@@ -148,7 +148,6 @@ pub struct RealtimeSnapshot {
     pub total: usize,
     pub needs_restart: bool,
     pub mounts_changed: bool,
-    pub upgrade_pending: bool,
 }
 
 impl Default for RealtimeSnapshot {
@@ -160,7 +159,6 @@ impl Default for RealtimeSnapshot {
             total: 0,
             needs_restart: false,
             mounts_changed: false,
-            upgrade_pending: false,
         }
     }
 }
@@ -360,7 +358,13 @@ pub fn log(message: &str) {
 /// 代理直接子进程（clamscan/clamdscan）的 PID 列表。用于暂停/恢复扫描：
 /// 扫描线程本身不阻塞在计算里，真正耗时的是这些子进程，对它们发 SIGSTOP
 /// 就能把整次扫描挂起而不丢进度。
+/// 只对**扫描引擎**子进程发暂停/恢复信号。
+///
+/// 代理的直接子进程不止扫描：`freshclam`、`pkexec`、`systemctl`、`notify-send`
+/// 都可能同时存在。过去按"所有直接子进程"发 SIGSTOP 会误伤病毒库更新和桌面
+/// 通知（更新进程停在半途还可能损坏库）。按 `comm` 精确限定到引擎。
 fn scan_child_pids() -> Vec<i32> {
+    const ENGINE_COMMS: &[&str] = &["clamscan", "clamdscan", "clamav"];
     let me = std::process::id() as i32;
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return Vec::new();
@@ -384,7 +388,11 @@ fn scan_child_pids() -> Vec<i32> {
         };
         let mut fields = rest.split_whitespace();
         let _state = fields.next();
-        if fields.next().and_then(|s| s.parse::<i32>().ok()) == Some(me) {
+        if fields.next().and_then(|s| s.parse::<i32>().ok()) != Some(me) {
+            continue;
+        }
+        let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+        if ENGINE_COMMS.contains(&comm.trim()) {
             pids.push(pid);
         }
     }
@@ -414,6 +422,15 @@ struct ActiveScan {
     found: Vec<Threat>,
     incomplete_count: usize,
     skipped_count: usize,
+    /// 引擎上报的失败（启动失败/非正常退出）。有值时这次扫描不能算"完成"：
+    /// 不清除已知威胁、不更新"上次扫描成功"时间戳。
+    engine_error: Option<String>,
+    /// 扫描开始时配置里未处理威胁的路径集合。只在这个范围内记录"已确认干净"，
+    /// 内存开销被待处理威胁数量而不是整盘文件数约束。
+    tracked_unresolved: HashSet<String>,
+    /// 本次扫描**真正扫过且判为干净**的、原未处理威胁路径。收尾时只按这些
+    /// 具体路径清除，不再按目录前缀批量 `retain`（避免把没扫到的文件当干净）。
+    clean_paths: HashSet<String>,
     started_at: Instant,
     current: ScanRunning,
     paused: bool,
@@ -537,13 +554,24 @@ impl Agent {
             return;
         };
         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
         let reader_stream = match stream.try_clone() {
             Ok(s) => s,
             Err(_) => return,
         };
-        let mut reader = BufReader::new(reader_stream);
+        // 单条请求最多 64 KiB：`read_line` 没有上限，恶意的同用户进程可以发一条
+        // 几个 GB 的"JSON"把代理内存吃光（IPC 是本地 socket，不受网络层限制）。
+        const MAX_REQUEST_LINE: u64 = 64 * 1024;
+        let mut reader = BufReader::new(reader_stream.take(MAX_REQUEST_LINE));
         let mut line = String::new();
         if reader.read_line(&mut line).is_err() {
+            return;
+        }
+        if line.len() as u64 >= MAX_REQUEST_LINE && !line.ends_with('\n') {
+            respond(
+                &stream,
+                &Response::Error("bad request: line too long".to_string()),
+            );
             return;
         }
         let request: Request = match serde_json::from_str(line.trim()) {
@@ -637,8 +665,20 @@ impl Agent {
     }
 
     fn handle_subscribe(&mut self, stream: UnixStream) {
+        // 订阅连接不设上限时，同用户进程可以开成千上万个连接把代理内存/线程
+        // 耗光。保留最近 16 个（GUI 正常只有 1 个），超出时丢掉最旧的。
+        const MAX_SUBSCRIBERS: usize = 16;
+        // 客户端停止读取时，写操作必须能超时退出，否则线程和未发送事件会
+        // 无限堆积。
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
         let (tx, rx) = channel();
-        self.subscribers.lock().unwrap().push(tx.clone());
+        {
+            let mut subscribers = self.subscribers.lock().unwrap();
+            if subscribers.len() >= MAX_SUBSCRIBERS {
+                subscribers.remove(0);
+            }
+            subscribers.push(tx.clone());
+        }
         let hello = AgentEvent::Hello {
             status: self.status(),
             realtime: self.realtime_snapshot(),
@@ -725,6 +765,11 @@ impl Agent {
             return Err("another scan is already running".to_string());
         }
         let config = self.config();
+        let tracked_unresolved: HashSet<String> = config
+            .unresolved_threats
+            .iter()
+            .map(|t| t.path.clone())
+            .collect();
         let (tx, rx) = channel();
         let cancel = scan::new_cancel_flag();
         let thread_cancel = cancel.clone();
@@ -801,6 +846,9 @@ impl Agent {
             found: Vec::new(),
             incomplete_count: 0,
             skipped_count: 0,
+            engine_error: None,
+            tracked_unresolved,
+            clean_paths: HashSet::new(),
             started_at: Instant::now(),
             current,
             paused: false,
@@ -843,6 +891,20 @@ impl Agent {
                             }
                             IncompleteReason::TooLarge => scan.skipped_count += 1,
                         },
+                        // 真正扫过且干净：只有它原本在待处理集合里才值得记下来。
+                        // 收尾时按这些**具体路径**清除，而不是按目录前缀。
+                        ScanEvent::FileScanned {
+                            path,
+                            infected: None,
+                            incomplete: None,
+                        } => {
+                            if scan.tracked_unresolved.contains(path) {
+                                scan.clean_paths.insert(path.clone());
+                            }
+                        }
+                        ScanEvent::Error(message) => {
+                            scan.engine_error = Some(message.clone());
+                        }
                         _ => {}
                     }
                     events.push(event.clone());
@@ -963,10 +1025,14 @@ impl Agent {
             .into_iter()
             .chain(scan.paths.iter().cloned())
             .collect();
-        // 一次完整、无缺口、且没有点名目标的全盘扫描才能把旧的未处理集合整体
-        // 替换掉；其它扫描只能"定点清除"扫描过的路径再把新发现合并进去。
+        // 一次**完整、无缺口、引擎无错误**、且没有点名目标的全盘扫描才能把旧的
+        // 未处理集合整体替换掉。取消、引擎失败、有文件没扫成（过大/无权限）
+        // 都不算完整：这些文件仍可能是威胁，不能因为"这次没报"就算干净。
+        let engine_failed = scan.engine_error.is_some();
+        let complete =
+            !cancelled && !engine_failed && scan.incomplete_count == 0 && scan.skipped_count == 0;
         let authoritative_full =
-            scan.kind == ScanKind::Full && scanned_scope.is_empty() && scan.incomplete_count == 0;
+            scan.kind == ScanKind::Full && scanned_scope.is_empty() && complete;
 
         AppConfig::update(|cfg| {
             if !cancelled {
@@ -976,12 +1042,12 @@ impl Agent {
                 }
                 if authoritative_full {
                     cfg.unresolved_threats.clear();
-                } else if !scanned_scope.is_empty() {
-                    // 定向扫描/复验扫过的路径：这次没有再次命中就视为已清除。
-                    cfg.unresolved_threats.retain(|t| {
-                        let p = std::path::Path::new(&t.path);
-                        !scanned_scope.iter().any(|root| p.starts_with(root))
-                    });
+                } else {
+                    // 其它扫描只按**本次确认扫过且干净的具体路径**清除。不能按
+                    // `starts_with(scope)` 批量清：目录里可能有被跳过/没能扫描的
+                    // 文件，把它们的旧告警一起抹掉等于制造"假干净"。
+                    cfg.unresolved_threats
+                        .retain(|t| !scan.clean_paths.contains(&t.path));
                 }
                 for t in &remaining_snapshots {
                     if !cfg
@@ -992,19 +1058,24 @@ impl Agent {
                         cfg.unresolved_threats.push(t.clone());
                     }
                 }
-                cfg.unresolved_known = true;
-                cfg.last_activity = Some(record.clone());
-                if scan.trigger == ScanTrigger::Scheduled {
-                    cfg.last_scheduled_scan = Some(record.time);
-                }
-                if matches!(
-                    scan.trigger,
-                    ScanTrigger::Manual | ScanTrigger::Boot | ScanTrigger::Scheduled
-                ) {
-                    if scan.kind == ScanKind::Quick {
-                        cfg.last_quick_scan = Some(record.clone());
-                    } else {
-                        cfg.last_full_scan = Some(record.clone());
+                // 失败/不完整的扫描不能更新"上次成功扫描"：否则首页会把一次没
+                // 跑完的扫描展示成已完成，计划扫描也不会重试。历史里仍保留这条
+                // 记录（含漏扫计数），只是不作为成功结论。
+                if complete {
+                    cfg.unresolved_known = true;
+                    cfg.last_activity = Some(record.clone());
+                    if scan.trigger == ScanTrigger::Scheduled {
+                        cfg.last_scheduled_scan = Some(record.time);
+                    }
+                    if matches!(
+                        scan.trigger,
+                        ScanTrigger::Manual | ScanTrigger::Boot | ScanTrigger::Scheduled
+                    ) {
+                        if scan.kind == ScanKind::Quick {
+                            cfg.last_quick_scan = Some(record.clone());
+                        } else {
+                            cfg.last_full_scan = Some(record.clone());
+                        }
                     }
                 }
             } else {
@@ -1028,7 +1099,8 @@ impl Agent {
                     cfg.last_scheduled_scan = Some(Timestamp::now());
                 }
             }
-            // 取消的扫描也进历史（保留已扫到的结果），但不更新"上次扫描"状态。
+            // 取消/失败的扫描也进历史（保留已扫到的结果），但不更新"上次扫描"
+            // 成功状态。
             cfg.record_scan(record);
         });
         self.broadcast(AgentEvent::ConfigChanged);
@@ -1348,7 +1420,6 @@ impl Agent {
             total: self.realtime.total_detections(),
             needs_restart: self.realtime.needs_restart(&cfg.realtime),
             mounts_changed: self.realtime.mounts_changed(),
-            upgrade_pending: self.realtime.pending_upgrade(),
         }
     }
 

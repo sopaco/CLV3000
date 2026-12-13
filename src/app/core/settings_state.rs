@@ -6,7 +6,8 @@ use std::sync::mpsc::Receiver;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SettingsTab {
-    QuarantineIgnore,
+    Quarantine,
+    Ignored,
     General,
     Realtime,
 }

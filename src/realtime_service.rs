@@ -4,7 +4,7 @@
 //! 服务进程是**我们自己的** `clv3000-agent --rtwatch`（见 `src/rtwatch.rs`），
 //! 不再复用 `clamonacc`：上游只提供 `FAN_OPEN_PERM`（拦普通打开），做不到
 //! "只拦执行、不阻塞日常读写"，也不支持按目录名排除。unit 文件名沿用
-//! `clv3000-clamonacc.service`，升级时不会留下一个孤儿旧服务。
+//! `clv3000-clamonacc.service`。
 //!
 //! 背景：fanotify 必须以 root 运行。旧实现每次应用启动都用 `pkexec` 拉起，
 //! 而 Ubuntu 默认的 `org.freedesktop.policykit.exec` 是 `auth_admin`（不带
@@ -29,16 +29,6 @@ use crate::paths;
 use crate::system_setup::CommandPlan;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-/// 构建期编出的 clamonacc fts 垫片（见 `src/ftsfix.c` 与 `build.rs`）。只在
-/// 编译成功时存在；没有它时 unit 不写 `LD_PRELOAD`，行为退回上游实现。
-#[cfg(has_ftsfix)]
-const FTSFIX_SO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libclv3000_ftsfix.so"));
-/// 构建期没有垫片（cc 缺失）时的占位：`include_bytes!` 的目标虽然存在
-/// （`build.rs` 会写空文件），但把它当成"已安装垫片"没有意义。所有用到它的
-/// 逻辑都另有 `fts_workaround_available()` 守卫。
-#[cfg(not(has_ftsfix))]
-const FTSFIX_SO: &[u8] = b"";
 
 /// 服务名。unit 文件名和 `systemctl` 参数都用它。
 pub const SERVICE_NAME: &str = "clv3000-clamonacc.service";
@@ -195,92 +185,59 @@ pub fn unit_text(agent: &Path) -> String {
     )
 }
 
-/// 是否是我们自己的实时引擎（而不是旧版 clamonacc unit）。升级检测用。
-pub fn unit_uses_rtwatch(text: &str) -> bool {
-    text.contains("--rtwatch")
-}
-
-/// 已安装的 unit 是否还是旧版 clamonacc。
-///
-/// 旧 unit 没有 `--rtwatch`，必须让用户 Apply 一次完成迁移；反过来，
-/// 新 unit 不需要 fts 垫片（watcher 自己走目录树，不经过 glibc fts），
-/// 所以不能再拿"缺 LD_PRELOAD"来反复提示升级。
-pub fn installed_unit_needs_fts_workaround() -> bool {
-    std::fs::read_to_string(paths::realtime_service_unit())
-        .map(|text| !unit_uses_rtwatch(&text))
-        .unwrap_or(false)
-}
-
-/// 当前单元是否有 fts 垫片。新引擎不需要垫片；保留函数供升级判断与测试。
-pub fn fts_workaround_available() -> bool {
-    cfg!(has_ftsfix)
-}
-
-/// 已安装的垫片是否落后于当前构建。watcher unit 不加载垫片，因此只对旧
-/// clamonacc unit 有意义。
-pub fn installed_shim_is_stale() -> bool {
-    if !fts_workaround_available() {
-        return false;
-    }
-    let old_unit = std::fs::read_to_string(paths::realtime_service_unit())
-        .map(|text| !unit_uses_rtwatch(&text))
-        .unwrap_or(false);
-    if !old_unit {
-        return false;
-    }
-    std::fs::read(paths::realtime_system_ftsfix())
-        .map(|bytes| !shim_bytes_are_current(&bytes))
-        .unwrap_or(true)
-}
-
-/// 纯函数版判断：已安装的垫片字节是否与当前构建内嵌的一致。
-///
-/// 垫片是构建期产出的原生共享库，同一版本二进制内嵌的内容是确定的；直接比较
-/// 字节比解析 ELF/版本号可靠（也不依赖 `nm` 之类的工具）。
-fn shim_bytes_are_current(installed: &[u8]) -> bool {
-    installed == FTSFIX_SO
-}
-
-/// 判断一份 clamonacc 配置文本是否已经包含当前版本要求的两条关键设置：
-/// 真正拦截（`OnAccessPrevention yes`）与 100M 单文件上限。
-///
-/// 升级上来的安装里，systemd 服务可能仍在用旧配置跑（`OnAccessPrevention no`
-/// 加上 `OnAccessMaxFileSize 50M`）。配置只在安装/重启时改写，所以启动时若发现
-/// 正在跑的实例配置过期，必须主动重装一次——否则用户以为有拦截，实际依旧是
-/// "检出即放行"。
-pub fn conf_text_is_current(text: &str) -> bool {
-    let has = |directive: &str| text.lines().any(|line| line.trim() == directive);
-    has("OnAccessPrevention yes")
-        && has(&format!(
-            "OnAccessMaxFileSize {}",
-            crate::realtime::ON_ACCESS_MAX_FILE_SIZE
-        ))
-}
-
-/// systemd 服务实际加载的配置是否已是最新。
-///
-/// 新引擎读 `/etc/clv3000/rtwatch.toml`，用文件里的 `version` 判断；旧安装
-/// （clamonacc 的 `clamonacc.conf`）没有这个文件，一律视为过期，让用户 Apply
-/// 一次完成迁移。文件不存在/不可读同样视为过期：宁可多一次重装，也不要继续
-/// 裸奔。
-pub fn installed_conf_is_current() -> bool {
-    std::fs::read_to_string(crate::rtwatch::Paths::config())
-        .map(|text| crate::rtwatch::config_is_current(&text))
-        .unwrap_or(false)
-}
-
 /// 安装/更新服务并启动它。
 ///
+/// 校验准备安装到 root 目录的代理源文件。返回 `Err` 时绝不能执行安装脚本：
+/// 脚本以 root 运行 `install`，源路径若在他人可写的目录里，攻击者可以在校验
+/// 与复制之间把原件换掉，等于把任意代码装成 root 服务。
+///
+/// 只要求：绝对路径、常规文件（非符号链接）、属主是 root 或当前用户、父目录
+/// 不可被其他人写。开发构建（`target/{debug,release}`）满足这些条件；`/tmp`
+/// 之类世界可写的目录会被拒绝。
+pub fn verify_agent_source(src: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    if !src.is_absolute() {
+        return Err(format!(
+            "refusing to install agent from a relative path: {}",
+            src.display()
+        ));
+    }
+    let meta = std::fs::symlink_metadata(src)
+        .map_err(|e| format!("could not inspect {}: {e}", src.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "agent source is not a regular file: {}",
+            src.display()
+        ));
+    }
+    // SAFETY: geteuid 无参数、无副作用。
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != 0 && meta.uid() != euid {
+        return Err(format!(
+            "agent source is owned by uid {}, expected root or the current user",
+            meta.uid()
+        ));
+    }
+    let parent = src
+        .parent()
+        .ok_or_else(|| format!("agent source has no parent directory: {}", src.display()))?;
+    let parent_meta = std::fs::metadata(parent)
+        .map_err(|e| format!("could not inspect {}: {e}", parent.display()))?;
+    if parent_meta.mode() & 0o002 != 0 {
+        return Err(format!(
+            "refusing to install agent from a world-writable directory: {}",
+            parent.display()
+        ));
+    }
+    Ok(())
+}
+
 /// `agent_src` 是本次要安装到 `/usr/lib/clv3000/clv3000-agent` 的可执行文件。
 /// 使用 root 拥有目录里的副本（而不是直接执行开发目录/用户可写路径），避免
 /// 普通进程替换二进制后由 systemd 以 root 执行。
 ///
 /// `watcher_conf` 是 `rtwatch.toml` 的完整文本；`clamd_socket` 用于生成
 /// `clamdscan.conf`（只含 `LocalSocket`，避免 clamdscan 去读发行版默认配置）。
-///
-/// `legacy_pid` 是升级前由 `pkexec` 拉起、仍在运行的 clamonacc；脚本会在确认
-/// `/proc/<pid>/comm` 仍是 clamonacc 后停掉它，避免同一台机器上出现两个 root
-/// 监听进程。pid 是整数，不经过 shell 解释。
 ///
 /// `clamd_patch` 是"抬高系统 clamd 单文件上限"后的完整配置文本（见
 /// [`raise_clamd_limits`]）；`None` 表示现值已经够用，脚本不会碰
@@ -289,7 +246,6 @@ pub fn install_script(
     agent_src: &Path,
     watcher_conf: &str,
     clamd_socket: &Path,
-    legacy_pid: Option<u32>,
     clamd_patch: Option<&str>,
 ) -> String {
     let mut script = String::new();
@@ -333,20 +289,6 @@ pub fn install_script(
         script.push_str(&clamd_limit_script(
             patched,
             Some(clamd_socket.to_string_lossy().as_ref()),
-        ));
-    }
-    if let Some(pid) = legacy_pid {
-        script.push_str(&format!(
-            "legacy_pid='{pid}'\n\
-             if [ \"$(/usr/bin/cat /proc/$legacy_pid/comm 2>/dev/null)\" = clamonacc ]; then\n\
-             \x20 kill \"$legacy_pid\" 2>/dev/null || true\n\
-             \x20 n=0\n\
-             \x20 while [ \"$n\" -lt 50 ]; do\n\
-             \x20   kill -0 \"$legacy_pid\" 2>/dev/null || break\n\
-             \x20   /usr/bin/sleep 0.1\n\
-             \x20   n=$((n+1))\n\
-             \x20 done\n\
-             fi\n"
         ));
     }
     script.push_str(&write_file_script(
@@ -518,17 +460,8 @@ pub fn stop_script() -> String {
     format!(
         "/usr/bin/systemctl disable --now {SERVICE_NAME} >/dev/null 2>&1 || true\n\
          /usr/bin/rm -f {unit}\n\
-         {remove_shim}\
          /usr/bin/systemctl daemon-reload\n",
         unit = paths::realtime_service_unit().display(),
-        remove_shim = if cfg!(has_ftsfix) {
-            format!(
-                "/usr/bin/rm -f {}\n",
-                paths::realtime_system_ftsfix().display()
-            )
-        } else {
-            String::new()
-        },
     )
 }
 
@@ -603,7 +536,7 @@ mod tests {
             !unit.contains("LD_PRELOAD"),
             "新引擎不需要 fts 垫片: {unit}"
         );
-        assert!(unit_uses_rtwatch(&unit));
+        assert!(unit.contains("--rtwatch"));
     }
 
     /// 安装脚本必须把引擎装进 root 拥有的 `/usr/lib/clv3000`（0755），
@@ -612,9 +545,8 @@ mod tests {
     fn install_script_installs_engine_and_configs() {
         let script = install_script(
             Path::new("/usr/bin/clv3000-agent"),
-            "version = 2\nwatch = [\"/home/u/Downloads\"]\n",
+            "watch = [\"/home/u/Downloads\"]\n",
             Path::new("/run/clamav/clamd.ctl"),
-            None,
             None,
         );
         assert!(
@@ -657,9 +589,8 @@ mod tests {
     fn install_script_lowers_clamd_priority() {
         let script = install_script(
             Path::new("/usr/bin/clv3000-agent"),
-            "version = 2\n",
+            "watch = []\n",
             Path::new("/run/clamav/clamd.ctl"),
-            None,
             None,
         );
         assert!(script.contains("/etc/systemd/system/clamav-daemon.service.d"));
@@ -668,89 +599,12 @@ mod tests {
         assert!(script.contains("'IOSchedulingPriority=7'"));
     }
 
-    /// 构建期 embed 的必须是真正的 ELF 共享库，而不是 cc 失败后留下的空文件
-    /// （空文件会让 `LD_PRELOAD` 静默不生效，却仍然写进 unit）。
-    #[test]
-    #[cfg(has_ftsfix)]
-    fn embedded_fts_shim_is_a_shared_object() {
-        assert!(FTSFIX_SO.starts_with(b"\x7fELF"), "嵌入的垫片不是 ELF 文件");
-        assert!(FTSFIX_SO.len() > 4096, "垫片体积异常，构建可能失败");
-    }
-
-    /// 旧版垫片也必须被识别为"需要 Apply"：unit 里的 `LD_PRELOAD` 行没变，
-    /// 但 `.so` 内容变了（例如去掉 fanotify 读访问标记），只靠 unit 文本检查
-    /// 会漏掉升级。
-    #[test]
-    #[cfg(has_ftsfix)]
-    fn detects_stale_shim_bytes() {
-        assert!(shim_bytes_are_current(FTSFIX_SO));
-        let mut stale = FTSFIX_SO.to_vec();
-        stale.push(0);
-        assert!(!shim_bytes_are_current(&stale));
-        assert!(!shim_bytes_are_current(b""));
-    }
-
-    /// 垫片必须真的把 `FAN_ACCESS` / `FAN_ACCESS_PERM` 从 fanotify mark 掩码里
-    /// 去掉，同时保留 `FAN_OPEN` / `FAN_OPEN_PERM`。否则 `OnAccessPrevention`
-    /// 会对每一次 `read()` 都发起一次全文件扫描——复制/解压大文件时是
-    /// O(读取次数 × 扫描时间)，本机实测 8MB 文件分 64 次读超过 2 分钟。
-    #[test]
-    #[cfg(has_ftsfix)]
-    fn shim_filters_fanotify_access_events() {
-        // linux/fanotify.h 里的常量；不依赖 libc crate 是否导出它们。
-        const FAN_ACCESS: u64 = 0x0000_0001;
-        const FAN_OPEN: u64 = 0x0000_0020;
-        const FAN_ACCESS_PERM: u64 = 0x0002_0000;
-        const FAN_OPEN_PERM: u64 = 0x0008_0000;
-
-        let path = std::env::temp_dir().join(format!(
-            "clv3000-shim-{}-{}.so",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        std::fs::write(&path, FTSFIX_SO).expect("write shim");
-        let cpath = std::ffi::CString::new(path.to_string_lossy().as_bytes()).expect("path");
-        let handle = unsafe { libc::dlopen(cpath.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-        assert!(!handle.is_null(), "dlopen 垫片失败: {}", dl_error_text());
-        unsafe {
-            let sym = libc::dlsym(handle, c"clv3000_filter_fanotify_mask".as_ptr());
-            assert!(!sym.is_null(), "垫片没有导出 clv3000_filter_fanotify_mask");
-            let filter: extern "C" fn(u64) -> u64 = std::mem::transmute(sym);
-            assert_eq!(filter(FAN_ACCESS | FAN_OPEN), FAN_OPEN);
-            assert_eq!(filter(FAN_ACCESS_PERM | FAN_OPEN_PERM), FAN_OPEN_PERM);
-            assert_eq!(
-                filter(FAN_ACCESS | FAN_ACCESS_PERM | FAN_OPEN | FAN_OPEN_PERM),
-                FAN_OPEN | FAN_OPEN_PERM
-            );
-            let mark = libc::dlsym(handle, c"fanotify_mark".as_ptr());
-            assert!(!mark.is_null(), "垫片必须 interpose fanotify_mark");
-            libc::dlclose(handle);
-        }
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[cfg(has_ftsfix)]
-    fn dl_error_text() -> String {
-        unsafe {
-            let err = libc::dlerror();
-            if err.is_null() {
-                String::new()
-            } else {
-                std::ffi::CStr::from_ptr(err).to_string_lossy().into_owned()
-            }
-        }
-    }
-
     #[test]
     fn install_script_writes_root_owned_config_and_enables_service() {
         let script = install_script(
             Path::new("/usr/bin/clv3000-agent"),
-            "version = 2\nwatch = [\"/home/u/Downloads\"]\n",
+            "watch = [\"/home/u/Downloads\"]\n",
             Path::new("/run/clamav/clamd.ctl"),
-            Some(4321),
             None,
         );
         assert!(script.contains("/etc/clv3000/rtwatch.toml"));
@@ -759,14 +613,6 @@ mod tests {
         assert!(script.contains("systemctl daemon-reload"));
         assert!(script.contains("systemctl enable clv3000-clamonacc.service"));
         assert!(script.contains("systemctl restart clv3000-clamonacc.service"));
-        assert!(
-            script.contains("legacy_pid='4321'"),
-            "升级时要停掉旧的 pkexec 实例: {script}"
-        );
-        assert!(
-            script.contains("/proc/$legacy_pid/comm"),
-            "停旧进程前必须确认它真的是 clamonacc: {script}"
-        );
     }
 
     #[test]
@@ -775,15 +621,6 @@ mod tests {
         assert!(script.contains("systemctl disable --now clv3000-clamonacc.service"));
         assert!(script.contains("/etc/systemd/system/clv3000-clamonacc.service"));
         assert!(script.contains("systemctl daemon-reload"));
-        if fts_workaround_available() {
-            assert!(
-                script.contains(&format!(
-                    "rm -f {}",
-                    paths::realtime_system_ftsfix().display()
-                )),
-                "停用服务时应清掉不再被加载的垫片: {script}"
-            );
-        }
     }
 
     /// 发行版默认 `MaxFileSize 25M`：必须抬到 100M，`MaxScanSize` 也要同步
@@ -833,25 +670,6 @@ mod tests {
         assert!(patched.contains("MaxScanSize 200M"));
     }
 
-    /// 判断"正在跑的配置是否已经是最新"：旧版 `no` / `50M` 必须识别为过期，
-    /// 否则升级后应用会直接接管旧服务，用户以为有拦截实际没有。
-    #[test]
-    fn detects_outdated_on_access_conf() {
-        let current = "OnAccessPrevention yes\nOnAccessMaxFileSize 100M\n";
-        assert!(conf_text_is_current(current));
-
-        let old = "OnAccessPrevention no\nOnAccessMaxFileSize 50M\n";
-        assert!(!conf_text_is_current(old));
-        assert!(!conf_text_is_current(
-            "OnAccessPrevention yes\nOnAccessMaxFileSize 50M\n"
-        ));
-        // 注释里的键不能算数。
-        assert!(!conf_text_is_current(
-            "#OnAccessPrevention yes\nOnAccessMaxFileSize 100M\n"
-        ));
-        assert!(!conf_text_is_current(""));
-    }
-
     #[test]
     fn parses_clamd_size_suffixes() {
         assert_eq!(parse_size("100"), Some(100));
@@ -870,9 +688,8 @@ mod tests {
         let patched = raise_clamd_limits("MaxFileSize 25M\n").expect("需要抬高");
         let script = install_script(
             Path::new("/usr/bin/clv3000-agent"),
-            "version = 2\n",
+            "watch = []\n",
             Path::new("/run/clamav/clamd.ctl"),
-            None,
             Some(&patched),
         );
         let patch_at = script
@@ -891,9 +708,8 @@ mod tests {
         // 不需要改动时不出现任何 clamd 配置相关命令。
         let untouched = install_script(
             Path::new("/usr/bin/clv3000-agent"),
-            "version = 2\n",
+            "watch = []\n",
             Path::new("/run/clamav/clamd.ctl"),
-            None,
             None,
         );
         assert!(!untouched.contains("clamd.conf"));
@@ -909,9 +725,8 @@ mod tests {
         let patched = raise_clamd_limits("MaxFileSize 25M\n").expect("需要抬高");
         let script = install_script(
             Path::new("/usr/bin/clv3000-agent"),
-            "version = 2\n",
+            "watch = []\n",
             Path::new("/run/clamd.scan/clamd.sock"),
-            None,
             Some(&patched),
         );
         assert!(
@@ -927,9 +742,8 @@ mod tests {
         let patched = raise_clamd_limits("MaxFileSize 25M\n").expect("需要抬高");
         let script = install_script(
             Path::new("/usr/bin/clv3000-agent"),
-            "version = 2\nwatch = [\"/home/u/Downloads\"]\n",
+            "watch = [\"/home/u/Downloads\"]\n",
             Path::new("/run/clamav/clamd.ctl"),
-            Some(4321),
             Some(&patched),
         );
         let mut child = std::process::Command::new("sh")
@@ -996,12 +810,11 @@ mod tests {
     #[test]
     fn user_paths_are_not_interpreted_by_shell() {
         let nasty = "/home/u/$(touch /tmp/pwned)/'quote'";
-        let conf = format!("version = 2\nwatch = [\"{nasty}\"]\n");
+        let conf = format!("watch = [\"{nasty}\"]\n");
         let script = install_script(
             Path::new("/usr/bin/clv3000-agent"),
             &conf,
             Path::new("/run/clamav/clamd.ctl"),
-            None,
             None,
         );
         assert!(
@@ -1009,5 +822,44 @@ mod tests {
             "路径必须只出现在 base64 负载里: {script}"
         );
         assert!(script.contains(&base64(conf.as_bytes())));
+    }
+
+    /// 以 root 安装的代理源必须是可信路径：相对路径、符号链接、他人可写目录
+    /// 里的文件都要拒绝（否则本地攻击者可在校验与复制之间换掉二进制）。
+    #[test]
+    fn agent_source_must_be_trusted() {
+        use std::os::unix::fs::PermissionsExt;
+
+        assert!(verify_agent_source(Path::new("relative/clv3000-agent")).is_err());
+
+        let dir = std::env::temp_dir().join(format!(
+            "clv3000-agent-src-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // /tmp 通常是 1777：收紧到 0700 才代表"用户自己的安装目录"。
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let file = dir.join("clv3000-agent");
+        std::fs::write(&file, b"binary").unwrap();
+        assert!(verify_agent_source(&file).is_ok());
+
+        let link = dir.join("linked-agent");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(verify_agent_source(&link).is_err());
+
+        let open_dir = dir.join("world-writable");
+        std::fs::create_dir_all(&open_dir).unwrap();
+        std::fs::set_permissions(&open_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let open_file = open_dir.join("clv3000-agent");
+        std::fs::write(&open_file, b"binary").unwrap();
+        assert!(verify_agent_source(&open_file).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

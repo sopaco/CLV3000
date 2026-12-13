@@ -235,7 +235,6 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
     # 服务进程是 /usr/lib/clv3000 下由 root 拥有的引擎副本（安装脚本复制），
     # 包里的 /usr/bin 二进制删除后它不会自动消失。
     rm -f /usr/lib/clv3000/clv3000-agent
-    rm -f /usr/lib/clv3000/libclv3000-ftsfix.so
     if command -v update-desktop-database >/dev/null 2>&1; then
         update-desktop-database -q /usr/share/applications || true
     fi

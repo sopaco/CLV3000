@@ -1,6 +1,8 @@
-//! 设置页：三个 tab——General（应用级开关）、Real-time（实时监控）和
-//! Quarantine & Ignore（隔离区/忽略列表）。前两个是日常会调的开关，排在最前；
-//! 隔离区/忽略列表是出事后才去翻的管理型内容，放在最后。
+//! 设置页：四个 tab——General（应用级开关）、Real-time（实时监控）、
+//! Quarantine（隔离区）和 Ignored（忽略列表）。前两个是日常会调的开关，排在最前；
+//! 隔离区/忽略列表是出事后才去翻的管理型内容，放在最后，且各自单独一页——
+//! 两类条目字段和动作都不一样，挤在同一页只能左右分栏，宽窗口下按钮被压到
+//! 独立一行，留白很难看。
 //! 跟仪表盘/扫描页那种"内容居中"的视觉语言不同：这里是列表/开关为主的工具型
 //! 页面，走常规的顶部对齐布局（标题 → tab 栏 → 内容），不套 `vertically_centered`。
 
@@ -44,12 +46,12 @@ pub(super) fn settings_page(ui: &mut egui::Ui, app: &mut App) {
             app.core.settings.tab = SettingsTab::Realtime;
         }
         ui.add_space(4.0);
-        if widgets::tab_button(
-            ui,
-            "Quarantine & Ignore",
-            tab == SettingsTab::QuarantineIgnore,
-        ) {
-            app.core.settings.tab = SettingsTab::QuarantineIgnore;
+        if widgets::tab_button(ui, "Quarantine", tab == SettingsTab::Quarantine) {
+            app.core.settings.tab = SettingsTab::Quarantine;
+        }
+        ui.add_space(4.0);
+        if widgets::tab_button(ui, "Ignored", tab == SettingsTab::Ignored) {
+            app.core.settings.tab = SettingsTab::Ignored;
         }
     });
     ui.add_space(20.0);
@@ -62,7 +64,8 @@ pub(super) fn settings_page(ui: &mut egui::Ui, app: &mut App) {
                 match app.core.settings.tab {
                     SettingsTab::General => general_tab(ui, app),
                     SettingsTab::Realtime => realtime_tab(ui, app),
-                    SettingsTab::QuarantineIgnore => quarantine_ignore_tab(ui, app),
+                    SettingsTab::Quarantine => quarantine_tab(ui, app),
+                    SettingsTab::Ignored => ignored_tab(ui, app),
                 }
             });
         });
@@ -75,45 +78,48 @@ pub(super) fn settings_page(ui: &mut egui::Ui, app: &mut App) {
     }
 }
 
-fn quarantine_ignore_tab(ui: &mut egui::Ui, app: &mut App) {
+/// 「Quarantine」tab：隔离区列表。一个 tab 只放一类条目，行卡可以横向铺满，
+/// 动作按钮（Restore/Delete）放到行尾，跟 `widgets::threat_card` 同一套布局——
+/// 不再让按钮单独占一行，宽窗口下就不会一片空白。
+///
+/// 列表按隔离日期分组：每天一个小标题，条目行里不再重复显示时间。
+/// 组内与组间都按时间倒序（最新的一天、当天最晚隔离的排最前）。
+fn quarantine_tab(ui: &mut egui::Ui, app: &mut App) {
     let today = Timestamp::now();
-    // 两列等宽：不用 ui.columns（它在首列前也吞一个 item_spacing，两列卡片
-    // 左右边距不对称；且列宽会互相拉扯，一边内容多就把另一边折得很难看）。
-    // 跟 dashboard::stat_cards 同款：horizontal_top + 逐列 allocate_ui_with_layout。
-    // 宽度预算同样要把 egui 自动插入的 item_spacing.x 算进去，否则两列合起来
-    // 比内容列宽出 10px，右缘被窗口裁掉（实测卡右缘 x=877，内容列右缘 x=867）。
-    const GAP: f32 = 14.0;
-    let avail = ui.available_width();
-    let spacing_x = ui.spacing().item_spacing.x;
-    let col_w = ((avail - GAP) / 2.0).max(160.0);
     let mut pending_action: Option<(usize, RowAction)> = None;
-    let mut pending_remove: Option<usize> = None;
-    ui.horizontal_top(|ui| {
-        ui.allocate_ui_with_layout(
-            Vec2::new(col_w, 0.0),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                ui.set_min_width(col_w);
-                quarantine_column(ui, app, &today, &mut pending_action);
-            },
-        );
-        // 隐含的 item_spacing 已经在两列之间，这里只补足到 GAP。
-        ui.add_space((GAP - spacing_x).max(0.0));
-        ui.allocate_ui_with_layout(
-            Vec2::new(col_w, 0.0),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                ui.set_min_width(col_w);
-                ignored_column(ui, app, &mut pending_remove);
-            },
-        );
-    });
 
-    // 动作统一在渲染结束后落地（渲染闭包里同时借用 app 的两个字段会打架）。
-    // 两个列表的待处理动作必须**各自独立**判断：原来用 `let Some(...) = pending_action
-    // else { return }` 提前返回，导致「Ignored」列的 Remove 只要同帧没有隔离区
-    // 动作就永远不生效（点了没反应）。
-    //
+    if app.core.config.quarantined.is_empty() {
+        empty_list_label(ui, "No quarantined files yet.");
+        return;
+    }
+
+    let mut order: Vec<usize> = (0..app.core.config.quarantined.len()).collect();
+    order
+        .sort_by_key(|&i| std::cmp::Reverse(app.core.config.quarantined[i].quarantined_at.stamp()));
+    let mut last_day: Option<i64> = None;
+    for i in order {
+        let entry = &app.core.config.quarantined[i];
+        let day = entry.quarantined_at.days_since_epoch();
+        if last_day != Some(day) {
+            if last_day.is_some() {
+                ui.add_space(12.0);
+            }
+            ui.label(
+                egui::RichText::new(day_label(&entry.quarantined_at, &today))
+                    .color(colors::TEXT_SECONDARY)
+                    .size(12.5),
+            );
+            ui.add_space(6.0);
+            last_day = Some(day);
+        }
+        let action = quarantine_row(ui, entry);
+        if !matches!(action, RowAction::None) {
+            pending_action = Some((i, action));
+        }
+        ui.add_space(8.0);
+    }
+
+    // 动作统一在渲染结束后落地（渲染闭包里同时在借用 `app` 的字段）。
     // Restore/Delete 尤其不能在点下按钮的同一帧就执行：还原会把文件重新暴露给
     // 系统，永久删除不可撤销，两者都先弹确认框。
     if let Some((i, action)) = pending_action {
@@ -128,49 +134,86 @@ fn quarantine_ignore_tab(ui: &mut egui::Ui, app: &mut App) {
             app.core.settings.quarantine_confirm = Some((i, confirm));
         }
     }
-    if let Some(i) = pending_remove {
-        let entry = app.core.config.ignored[i].clone();
-        app.core
-            .config
-            .remove_ignored(&entry.path, &entry.virus_name);
-        app.toast("Removed from ignore list");
+}
+
+const MONTH_NAMES: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
+/// 隔离列表的日期分组标题：Today / Yesterday / 「October 26」/「October 26, 2025」。
+/// 跨年的日期必须带上年份，否则同一个 "October 26" 会出现两组，用户分不清。
+fn day_label(at: &Timestamp, today: &Timestamp) -> String {
+    let day = at.days_since_epoch();
+    let today_day = today.days_since_epoch();
+    if day == today_day {
+        "Today".to_string()
+    } else if day == today_day - 1 {
+        "Yesterday".to_string()
+    } else {
+        // 配置是外部 JSON，月份可能被手改成越界值；宁可按一月显示也不 panic
+        // （panic = abort，整个应用会退出）。
+        let month = MONTH_NAMES[(at.month.saturating_sub(1) as usize).min(11)];
+        if at.year == today.year {
+            format!("{month} {}", at.day)
+        } else {
+            format!("{month} {}, {}", at.day, at.year)
+        }
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RowAction {
     None,
     Restore,
     Delete,
 }
 
-fn quarantine_column(
-    ui: &mut egui::Ui,
-    app: &mut App,
-    today: &Timestamp,
-    pending: &mut Option<(usize, RowAction)>,
-) {
-    widgets::bold_label(ui, "Quarantine", 15.0, colors::TEXT_PRIMARY);
-    ui.add_space(10.0);
-    if app.core.config.quarantined.is_empty() {
-        ui.label(
-            egui::RichText::new("No quarantined files yet.")
-                .color(colors::TEXT_MUTED)
-                .small(),
-        );
-        return;
-    }
-
-    for (i, entry) in app.core.config.quarantined.iter().enumerate() {
-        let action = quarantine_row(ui, entry, today);
-        if !matches!(action, RowAction::None) {
-            *pending = Some((i, action));
-        }
-        ui.add_space(8.0);
-    }
+/// 空列表提示：统一小号次级色，避免两个 tab 各写一份样式还写歪。
+fn empty_list_label(ui: &mut egui::Ui, text: &str) {
+    ui.label(egui::RichText::new(text).color(colors::TEXT_MUTED).small());
 }
 
-fn quarantine_row(ui: &mut egui::Ui, entry: &QuarantineEntry, today: &Timestamp) -> RowAction {
+/// 行卡左侧文字块：标题 + 次级路径行。日期不在行内显示（隔离列表按天分组，
+/// 忽略列表不需要日期），两行都按 `text_w` 做像素截断。
+fn entry_text_block(ui: &mut egui::Ui, title: &str, subtitle: &str, text_w: f32) {
+    ui.vertical(|ui| {
+        ui.set_width(text_w);
+        widgets::bold_label(
+            ui,
+            &widgets::truncate_middle_to_px(ui, title, 13.0, text_w),
+            13.0,
+            colors::TEXT_PRIMARY,
+        );
+        ui.label(
+            egui::RichText::new(widgets::truncate_middle_to_px(ui, subtitle, 12.5, text_w))
+                .color(colors::TEXT_SECONDARY)
+                .small(),
+        );
+    });
+}
+
+/// 行尾按钮区总宽（按钮 + 按钮间距）。文本列预算要先扣掉它，否则长路径会把
+/// 按钮挤出卡外（同 `widgets::threat_card` 的说明）。
+fn buttons_width(ui: &egui::Ui, labels: &[&str]) -> f32 {
+    labels
+        .iter()
+        .map(|l| widgets::pill_button_width(ui, l))
+        .sum::<f32>()
+        + 8.0 * labels.len().saturating_sub(1) as f32
+}
+
+fn quarantine_row(ui: &mut egui::Ui, entry: &QuarantineEntry) -> RowAction {
     let mut action = RowAction::None;
     egui::Frame::default()
         .fill(colors::BG_CARD)
@@ -178,46 +221,21 @@ fn quarantine_row(ui: &mut egui::Ui, entry: &QuarantineEntry, today: &Timestamp)
         .corner_radius(crate::theme::radius::MD)
         .inner_margin(egui::Margin::symmetric(12, 10))
         .show(ui, |ui| {
-            // 吃满列宽：不设的话卡会缩成内容宽，右列同样内容少的卡就窄一截，
-            // 两列并排一看就不整齐（set_min_* 必须在内容之前调，见 design skill 坑 10）。
-            ui.set_min_width(ui.available_width());
-            // 路径按卡内像素宽截断（字符数版在窄列会溢出）。
-            let text_w = (ui.available_width() - 8.0).max(40.0);
-            ui.vertical(|ui| {
-                ui.horizontal(|ui| {
-                    widgets::bold_label(
-                        ui,
-                        &widgets::truncate_middle_to_px(ui, &entry.virus_name, 13.0, text_w),
-                        13.0,
-                        colors::TEXT_PRIMARY,
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            egui::RichText::new(entry.quarantined_at.display_relative_to(today))
-                                .color(colors::TEXT_MUTED)
-                                .small(),
-                        );
-                    });
-                });
-                ui.label(
-                    egui::RichText::new(widgets::truncate_middle_to_px(
-                        ui,
-                        &entry.original_path,
-                        12.5,
-                        text_w,
-                    ))
-                    .color(colors::TEXT_SECONDARY)
-                    .small(),
-                );
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    // 还原/删除里只有删除是破坏性动作：还原用中性描边，删除才发红。
-                    if widgets::pill_button_tone(ui, "Restore", false, PillTone::Neutral) {
-                        action = RowAction::Restore;
-                    }
-                    ui.add_space(8.0);
+            // 吃满内容宽：不设的话卡会缩成内容宽，长路径短路径的行卡宽窄不一。
+            let card_w = ui.available_width();
+            ui.set_min_width(card_w);
+            let text_w = (card_w - buttons_width(ui, &["Restore", "Delete"]) - 12.0).max(80.0);
+            ui.horizontal(|ui| {
+                entry_text_block(ui, &entry.virus_name, &entry.original_path, text_w);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // 还原/删除里只有删除是破坏性动作：还原用蓝色描边（恢复性），
+                    // 删除才发红（不可撤销）。
                     if widgets::pill_button(ui, "Delete", true) {
                         action = RowAction::Delete;
+                    }
+                    ui.add_space(8.0);
+                    if widgets::pill_button_tone(ui, "Restore", false, PillTone::Primary) {
+                        action = RowAction::Restore;
                     }
                 });
             });
@@ -225,23 +243,28 @@ fn quarantine_row(ui: &mut egui::Ui, entry: &QuarantineEntry, today: &Timestamp)
     action
 }
 
-fn ignored_column(ui: &mut egui::Ui, app: &mut App, pending: &mut Option<usize>) {
-    widgets::bold_label(ui, "Ignored", 15.0, colors::TEXT_PRIMARY);
-    ui.add_space(10.0);
+/// 「Ignored」tab：忽略列表。解除忽略只是把条目从配置里删掉，不碰文件系统，
+/// 所以行尾是单个 Remove 按钮，也不需要确认弹窗。
+fn ignored_tab(ui: &mut egui::Ui, app: &mut App) {
+    let mut pending_remove: Option<usize> = None;
+
     if app.core.config.ignored.is_empty() {
-        ui.label(
-            egui::RichText::new("No ignored threats yet.")
-                .color(colors::TEXT_MUTED)
-                .small(),
-        );
+        empty_list_label(ui, "No ignored threats yet.");
         return;
     }
-
     for (i, entry) in app.core.config.ignored.iter().enumerate() {
         if ignored_row(ui, entry) {
-            *pending = Some(i);
+            pending_remove = Some(i);
         }
         ui.add_space(8.0);
+    }
+
+    if let Some(i) = pending_remove {
+        let entry = app.core.config.ignored[i].clone();
+        app.core
+            .config
+            .remove_ignored(&entry.path, &entry.virus_name);
+        app.toast("Removed from ignore list");
     }
 }
 
@@ -253,34 +276,17 @@ fn ignored_row(ui: &mut egui::Ui, entry: &IgnoredEntry) -> bool {
         .corner_radius(crate::theme::radius::MD)
         .inner_margin(egui::Margin::symmetric(12, 10))
         .show(ui, |ui| {
-            // 吃满列宽（同 quarantine_row 的说明）。
-            ui.set_min_width(ui.available_width());
-            // 路径按卡内像素宽截断（字符数版在窄列会溢出）。
-            let text_w = (ui.available_width() - 8.0).max(40.0);
-            // 结构跟 quarantine_row 一致：病毒名一行、路径一行、动作按钮一行。
-            // 两列的行卡长得不一样（这边把按钮塞在右侧、那边在下面）会让整个
-            // 设置页看着像两个页面拼的。
-            ui.vertical(|ui| {
-                widgets::bold_label(
-                    ui,
-                    &widgets::truncate_middle_to_px(ui, &entry.virus_name, 13.0, text_w),
-                    13.0,
-                    colors::TEXT_PRIMARY,
-                );
-                ui.label(
-                    egui::RichText::new(widgets::truncate_middle_to_px(
-                        ui,
-                        &entry.path,
-                        12.5,
-                        text_w,
-                    ))
-                    .color(colors::TEXT_SECONDARY)
-                    .small(),
-                );
-                ui.add_space(6.0);
-                if widgets::pill_button_tone(ui, "Remove", false, PillTone::Neutral) {
-                    clicked = true;
-                }
+            // 吃满内容宽（同 quarantine_row 的说明）。
+            let card_w = ui.available_width();
+            ui.set_min_width(card_w);
+            let text_w = (card_w - buttons_width(ui, &["Remove"]) - 12.0).max(80.0);
+            ui.horizontal(|ui| {
+                entry_text_block(ui, &entry.virus_name, &entry.path, text_w);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if widgets::pill_button_tone(ui, "Remove", false, PillTone::Neutral) {
+                        clicked = true;
+                    }
+                });
             });
         });
     clicked
@@ -1167,15 +1173,10 @@ fn realtime_tab(ui: &mut egui::Ui, app: &mut App) {
             // 由用户显式确认一次。
             let needs_restart = app.core.realtime.needs_restart(&app.core.config.realtime);
             let mounts_changed = app.core.realtime.mounts_changed();
-            let upgrade_pending = app.core.realtime.pending_upgrade();
-            if installed && enabled && (needs_restart || mounts_changed || upgrade_pending) {
+            if installed && enabled && (needs_restart || mounts_changed) {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    let message = if upgrade_pending {
-                        // 旧版服务仍在"只告警"、只扫 25M，或加载着旧垫片：
-                        // 必须重装一次才会按当前策略运行，不能靠应用重启自动生效。
-                        "Restart protection to apply updated scan settings."
-                    } else if needs_restart && mounts_changed {
+                    let message = if needs_restart && mounts_changed {
                         "Folder and drive changes apply after a restart."
                     } else if mounts_changed {
                         "A drive was mounted or removed — restart to include it."
@@ -1305,12 +1306,15 @@ mod tests {
     //! egui_kittest 驱动**真实**组件的 UI 测试（见 AGENTS.md「UI 代码验证流程」）。
 
     use super::{
-        database_profile_row, next_run_label, quarantine_confirm_modal, realtime_status_row,
-        realtime_tab, scan_action_row, schedule_editor,
+        RowAction, database_profile_row, day_label, ignored_row, next_run_label,
+        quarantine_confirm_modal, quarantine_row, realtime_status_row, realtime_tab,
+        scan_action_row, schedule_editor, settings_page,
     };
     use crate::app::App;
-    use crate::app::core::QuarantineConfirm;
-    use crate::config::{DatabaseProfile, QuarantineEntry, ScanAction, ScheduleConfig};
+    use crate::app::core::{QuarantineConfirm, SettingsTab};
+    use crate::config::{
+        DatabaseProfile, IgnoredEntry, QuarantineEntry, ScanAction, ScheduleConfig,
+    };
     use crate::localtime::Timestamp;
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
@@ -1742,6 +1746,265 @@ mod tests {
                 .len(),
             1,
             "取消后隔离条目必须保持不变"
+        );
+    }
+
+    fn sample_quarantine_entry() -> QuarantineEntry {
+        QuarantineEntry {
+            original_path: "/home/you/Downloads/sample.exe".to_string(),
+            virus_name: "Eicar-Test-Signature".to_string(),
+            quarantined_at: Timestamp::now(),
+            stored_name: "sample.exe.quarantined".to_string(),
+        }
+    }
+
+    /// 回归：隔离区与忽略列表拆成两个 tab，同一时刻只渲染当前 tab 的列表
+    /// （曾经两列塞在一页，窗口一窄按钮就被挤到单独一行）。
+    #[test]
+    fn quarantine_and_ignored_are_separate_tabs() {
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(900.0, 600.0))
+            .with_max_steps(10)
+            .build_ui_state(
+                |ui, app: &mut Option<App>| {
+                    let app = app.get_or_insert_with(|| {
+                        let mut app = App::new(ui.ctx(), None);
+                        app.core.config = crate::config::AppConfig::default();
+                        app.core.config.quarantined = vec![sample_quarantine_entry()];
+                        app.core.config.ignored = vec![IgnoredEntry {
+                            path: "/home/you/Tools/eicar.com".to_string(),
+                            virus_name: "Eicar-Test-Signature".to_string(),
+                            ignored_at: Some(Timestamp::now()),
+                        }];
+                        app.core.settings.tab = SettingsTab::Quarantine;
+                        app
+                    });
+                    settings_page(ui, app);
+                },
+                None,
+            );
+        crate::theme::apply(&harness.ctx);
+        harness.run();
+
+        assert!(
+            harness.query_by_label("Restore").is_some(),
+            "Quarantine tab 必须渲染隔离区列表"
+        );
+        assert!(
+            harness.query_by_label("Remove").is_none(),
+            "忽略列表不能和隔离区同页渲染"
+        );
+
+        harness.get_by_label("Ignored").click();
+        harness.run();
+        assert_eq!(
+            harness.state().as_ref().unwrap().core.settings.tab,
+            SettingsTab::Ignored
+        );
+        assert!(
+            harness.query_by_label("Remove").is_some(),
+            "Ignored tab 必须渲染忽略列表"
+        );
+        assert!(
+            harness.query_by_label("Restore").is_none(),
+            "隔离区列表不能出现在 Ignored tab"
+        );
+    }
+
+    /// 行卡布局回归：Restore/Delete 放在文字块右侧的**同一行**（不再各自占一
+    /// 行把卡撑高），并分别返回对应动作。
+    #[test]
+    fn quarantine_row_actions_are_inline_and_clickable() {
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(900.0, 240.0))
+            .with_max_steps(10)
+            .build_ui_state(
+                |ui, state: &mut (QuarantineEntry, RowAction)| {
+                    let action = quarantine_row(ui, &state.0);
+                    if !matches!(action, RowAction::None) {
+                        state.1 = action;
+                    }
+                },
+                (sample_quarantine_entry(), RowAction::None),
+            );
+        crate::theme::apply(&harness.ctx);
+        harness.run();
+
+        let restore = harness.get_by_label("Restore").rect();
+        let delete = harness.get_by_label("Delete").rect();
+        let path = harness
+            .get_by_label("/home/you/Downloads/sample.exe")
+            .rect();
+        assert!(
+            (restore.center().y - delete.center().y).abs() < 2.0,
+            "Restore/Delete 必须在同一行，不能各占一行"
+        );
+        assert!(
+            restore.min.x > path.max.x,
+            "按钮必须在文字块右侧（不能折到下一行）"
+        );
+        assert!(delete.min.x > restore.max.x, "Delete 应位于最右侧");
+        let overlaps_y = |a: egui::Rect, b: egui::Rect| a.min.y < b.max.y && b.min.y < a.max.y;
+        assert!(
+            overlaps_y(restore, path),
+            "按钮行应与路径行在垂直方向重叠，说明按钮内嵌在行卡里"
+        );
+
+        harness.get_by_label("Restore").click();
+        harness.run();
+        assert_eq!(harness.state().1, RowAction::Restore);
+
+        harness.get_by_label("Delete").click();
+        harness.run();
+        assert_eq!(harness.state().1, RowAction::Delete);
+    }
+
+    /// 忽略列表行卡：Remove 与文字块同一行、点一下返回 true。
+    #[test]
+    fn ignored_row_remove_is_inline_and_clickable() {
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(900.0, 240.0))
+            .with_max_steps(10)
+            .build_ui_state(
+                |ui, state: &mut (IgnoredEntry, bool)| {
+                    if ignored_row(ui, &state.0) {
+                        state.1 = true;
+                    }
+                },
+                (
+                    IgnoredEntry {
+                        path: "/home/you/Tools/eicar.com".to_string(),
+                        virus_name: "Eicar-Test-Signature".to_string(),
+                        ignored_at: Some(Timestamp::now()),
+                    },
+                    false,
+                ),
+            );
+        crate::theme::apply(&harness.ctx);
+        harness.run();
+
+        let remove = harness.get_by_label("Remove").rect();
+        let path = harness.get_by_label("/home/you/Tools/eicar.com").rect();
+        assert!(remove.min.x > path.max.x, "Remove 必须在文字块右侧");
+        let overlaps_y = |a: egui::Rect, b: egui::Rect| a.min.y < b.max.y && b.min.y < a.max.y;
+        assert!(
+            overlaps_y(remove, path),
+            "Remove 应与路径行在垂直方向重叠（内嵌在行卡里）"
+        );
+
+        harness.get_by_label("Remove").click();
+        harness.run();
+        assert!(harness.state().1, "点击 Remove 必须上报解除忽略");
+    }
+
+    /// 分组标题文案：今天/昨天/今年内日期（月名 + 日）/跨年日期（带年份）。
+    #[test]
+    fn day_label_is_human_readable() {
+        let today = Timestamp {
+            year: 2026,
+            month: 12,
+            day: 13,
+            hour: 12,
+            minute: 0,
+        };
+        let at = |year, month, day| Timestamp {
+            year,
+            month,
+            day,
+            hour: 9,
+            minute: 0,
+        };
+        assert_eq!(day_label(&at(2026, 12, 13), &today), "Today");
+        assert_eq!(day_label(&at(2026, 12, 12), &today), "Yesterday");
+        assert_eq!(day_label(&at(2026, 10, 26), &today), "October 26");
+        assert_eq!(day_label(&at(2025, 10, 26), &today), "October 26, 2025");
+        // 月份被手改成越界值也不能 panic（panic=abort）。
+        assert_eq!(day_label(&at(2026, 99, 1), &today), "December 1");
+    }
+
+    /// 隔离列表按天分组：同一天的条目共用一个日期标题，条目行内不再出现
+    /// 日期/时刻（回归"日期右对齐在每行里忽长忽短"的错位问题）。
+    #[test]
+    fn quarantine_list_is_grouped_by_day_without_per_item_dates() {
+        let today = Timestamp::now();
+        let yesterday = Timestamp::from_days(today.days_since_epoch() - 1, 10, 3);
+        let older = Timestamp::from_days(today.days_since_epoch() - 40, 8, 30);
+        let entry_at = |name: &str, path: &str, at: Timestamp| QuarantineEntry {
+            original_path: path.to_string(),
+            virus_name: name.to_string(),
+            quarantined_at: at,
+            stored_name: format!("{name}.quarantined"),
+        };
+        let old_heading = day_label(&older, &today);
+
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(900.0, 600.0))
+            .with_max_steps(10)
+            .build_ui_state(
+                |ui, app: &mut Option<App>| {
+                    let app = app.get_or_insert_with(|| {
+                        let mut app = App::new(ui.ctx(), None);
+                        app.core.config = crate::config::AppConfig::default();
+                        // 故意乱序：分组渲染必须自己按时间倒序排。
+                        app.core.config.quarantined = vec![
+                            entry_at("Old.Threat", "/home/you/Downloads/old.exe", older),
+                            entry_at(
+                                "Today.First",
+                                "/home/you/Downloads/today-first.exe",
+                                Timestamp {
+                                    hour: 8,
+                                    minute: 10,
+                                    ..today
+                                },
+                            ),
+                            entry_at(
+                                "Yesterday.Threat",
+                                "/home/you/Downloads/yesterday.exe",
+                                yesterday,
+                            ),
+                            entry_at(
+                                "Today.Second",
+                                "/home/you/Downloads/today-second.exe",
+                                Timestamp {
+                                    hour: 11,
+                                    minute: 45,
+                                    ..today
+                                },
+                            ),
+                        ];
+                        app.core.settings.tab = SettingsTab::Quarantine;
+                        app
+                    });
+                    settings_page(ui, app);
+                },
+                None,
+            );
+        crate::theme::apply(&harness.ctx);
+        harness.run();
+
+        assert!(
+            harness.query_by_label("Today").is_some(),
+            "当天的隔离条目必须有 Today 分组标题"
+        );
+        assert!(
+            harness.query_by_label("Yesterday").is_some(),
+            "昨天的隔离条目必须有 Yesterday 分组标题"
+        );
+        assert!(
+            harness.query_by_label(&old_heading).is_some(),
+            "更早的隔离条目必须有日期分组标题"
+        );
+        // 行内不再画时刻：旧实现是 "Today 08:10" / "12/13 11:45" 这类标签。
+        assert!(
+            harness.query_by_label("Today 08:10").is_none()
+                && harness.query_by_label("12/13 11:45").is_none(),
+            "条目行内不应再显示日期/时刻"
+        );
+        // 当天两个条目共用一个标题（标题只出现一次）。
+        assert_eq!(
+            harness.get_all_by_label("Today").count(),
+            1,
+            "同一天的条目必须共用一个小标题"
         );
     }
 }

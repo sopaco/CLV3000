@@ -39,13 +39,10 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-/// 配置文件版本。`realtime_service::installed_conf_is_current` 据此判断已安装
-/// 的服务是否还在用旧版配置，从而提示用户重新 Apply 一次。
-pub const CONFIG_VERSION: u32 = 2;
 
 /// 单个文件的上限。与 `realtime::ON_ACCESS_MAX_FILE_SIZE` 保持一致；超过
 /// 这个大小的文件不再交给 clamd（clamd 会直接报 OK，等于假干净），而是明确
@@ -67,12 +64,15 @@ const CACHE_SAVE_INTERVAL: Duration = Duration::from_secs(30);
 /// 病毒库指纹检查间隔：freshclam 更新后必须让旧缓存失效。10 秒足够短——每次
 /// 只 stat 几个 `.cld`/`.cvd`，比一次漏扫的代价低得多。
 const DB_CHECK_INTERVAL: Duration = Duration::from_secs(10);
+/// 事件队列上限（条）。无界队列在 `npm install`/解压这类文件风暴里会吃掉
+/// 所有内存；有界 + 丢弃计数 + 补偿扫描是这里唯一可接受的取舍。
+const EVENT_QUEUE_CAPACITY: usize = 8192;
+/// 新目录队列上限。目录风暴同样必须有界，溢出后由补偿扫描重新挂标记。
+const DIR_QUEUE_CAPACITY: usize = 4096;
 
 /// 由 `realtime_service::install_script` 以 root 写入的 TOML 配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WatchConfig {
-    #[serde(default = "default_version")]
-    pub version: u32,
     /// 监听根目录（只挂这些目录及其子目录，不挂全盘）。
     pub watch: Vec<PathBuf>,
     /// 绝对路径排除（`/proc`、`~/.cache` 等，由代理展开后写入）。
@@ -111,13 +111,21 @@ pub struct WatchConfig {
     #[serde(default)]
     pub cache_path: Option<PathBuf>,
     /// 当前 clamd 会加载的病毒库文件。缓存按这些文件的大小+修改时间失效。
+    ///
+    /// 这是**安装时**解析出的快照。`freshclam` 之后可能在同目录新增/换用
+    /// 库文件（例如 daily.cvd → daily.cld、用户新放一份 .hdb），长驻进程必须
+    /// 结合 `db_dir` + `db_profile` 重新发现，否则新签名永远不会让旧 clean
+    /// 缓存失效（见 `refresh_cache_if_db_changed`）。
     #[serde(default)]
     pub db_files: Vec<PathBuf>,
+    /// 病毒库目录（安装时选中的档位目录）。
+    #[serde(default)]
+    pub db_dir: Option<PathBuf>,
+    /// 安装时的病毒库档位，用于重新解析 `db_dir` 里该加载哪些文件。
+    #[serde(default)]
+    pub db_profile: Option<config::DatabaseProfile>,
 }
 
-fn default_version() -> u32 {
-    CONFIG_VERSION
-}
 fn default_clamdscan() -> PathBuf {
     paths::clamdscan_path()
 }
@@ -140,7 +148,6 @@ fn default_exec_timeout_secs() -> u64 {
 impl Default for WatchConfig {
     fn default() -> Self {
         Self {
-            version: CONFIG_VERSION,
             watch: Vec::new(),
             exclude_paths: Vec::new(),
             exclude_names: config::default_realtime_exclude_names(),
@@ -156,6 +163,8 @@ impl Default for WatchConfig {
             exec_timeout_secs: DEFAULT_EXEC_TIMEOUT_SECS,
             cache_path: Some(Paths::cache()),
             db_files: Vec::new(),
+            db_dir: None,
+            db_profile: None,
         }
     }
 }
@@ -196,14 +205,17 @@ pub fn parse_config(text: &str) -> Result<WatchConfig, String> {
     toml::from_str(text).map_err(|e| format!("could not parse {}: {e}", Paths::config().display()))
 }
 
-/// 配置是否来自当前版本（安装/升级检查用）。
-pub fn config_is_current(text: &str) -> bool {
-    text.lines().any(|line| {
-        line.trim()
-            .strip_prefix("version = ")
-            .and_then(|v| v.trim().parse::<u32>().ok())
-            .is_some_and(|v| v >= CONFIG_VERSION)
-    })
+/// 当前配置对应的病毒库文件集合。优先按 `db_dir` + 档位**现读磁盘**，这样
+/// freshclam 新增/替换库文件（cvd→cld、新的自定义签名）能被重新发现；只有
+/// 安装脚本没写这两个字段时才退回 `db_files` 快照。
+fn db_files_for(cfg: &WatchConfig) -> Vec<PathBuf> {
+    if let (Some(dir), Some(profile)) = (&cfg.db_dir, cfg.db_profile) {
+        let files = paths::database_files_in(dir, profile.db_stems());
+        if !files.is_empty() {
+            return files;
+        }
+    }
+    cfg.db_files.clone()
 }
 
 // ───────────────────────────── 入口 ─────────────────────────────
@@ -225,14 +237,15 @@ pub fn run(cfg: WatchConfig) -> Result<(), String> {
     let inotify_fd = init_inotify()?;
 
     let log = LogSink::open(&cfg.log)?;
-    let (batch_tx, batch_rx) = channel();
-    let (dir_tx, dir_rx) = channel();
-    let cache = match (&cfg.cache_path, cfg.db_files.is_empty()) {
+    let (batch_tx, batch_rx) = sync_channel(EVENT_QUEUE_CAPACITY);
+    let (dir_tx, dir_rx) = sync_channel(DIR_QUEUE_CAPACITY);
+    let initial_db_files = db_files_for(&cfg);
+    let cache = match (&cfg.cache_path, initial_db_files.is_empty()) {
         (Some(path), false) => {
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            Some(ScanCache::open_for_files(path, &cfg.db_files))
+            Some(ScanCache::open_for_files(path, &initial_db_files))
         }
         _ => None,
     };
@@ -244,6 +257,9 @@ pub fn run(cfg: WatchConfig) -> Result<(), String> {
         log,
         cache: Mutex::new(cache),
         batch_tx,
+        dropped_events: AtomicU64::new(0),
+        compensation_pending: AtomicBool::new(false),
+        last_overflow_log: Mutex::new(None),
         detections: Mutex::new(HashMap::new()),
         skips: Mutex::new(HashMap::new()),
         ignore_pids: Mutex::new(HashMap::new()),
@@ -277,7 +293,7 @@ pub fn run(cfg: WatchConfig) -> Result<(), String> {
     // 先挂已存在的目录树，再启动事件循环；新目录由 inotify 线程补挂。
     for root in &cfg.watch {
         if root.is_dir() {
-            add_tree(&shared, root, true);
+            add_tree(&shared, root, true, false);
         } else {
             shared.log.info(&format!(
                 "watch root does not exist yet: {}",
@@ -345,7 +361,13 @@ struct Shared {
     matcher: Matcher,
     log: LogSink,
     cache: Mutex<Option<ScanCache>>,
-    batch_tx: Sender<PathBuf>,
+    batch_tx: SyncSender<PathBuf>,
+    /// 队列满时丢弃的事件数（只增，补偿扫描启动时清零）。
+    dropped_events: AtomicU64,
+    /// 需要补偿扫描：有事件/目录因队列满被丢弃。由扫描线程在空闲时消费。
+    compensation_pending: AtomicBool,
+    /// 溢出日志限流，避免风暴期间每丢一条就写一行。
+    last_overflow_log: Mutex<Option<Instant>>,
     detections: Mutex<HashMap<String, Instant>>,
     skips: Mutex<HashMap<String, Instant>>,
     /// 进程判定缓存。`/proc/<pid>` 是每次事件一次系统调用，open/close 风暴下
@@ -359,7 +381,7 @@ struct Shared {
     inotify_fd: RawFd,
     /// 新目录交给**单个**后台线程递归挂标记。每个目录各起一个线程在
     /// `npm install`/解压这类"瞬间创建上万目录"的场景里会直接把线程数打爆。
-    dir_tx: Sender<PathBuf>,
+    dir_tx: SyncSender<PathBuf>,
     /// 已挂标记的目录 → `(dev, ino)`。用 inode 校验"同一路径是否还是同一个
     /// 目录"：路径被移走、同名目录重建时必须重新挂标记。
     watched: Mutex<HashMap<PathBuf, (u64, u64)>>,
@@ -405,6 +427,14 @@ impl Shared {
         }
         if known.is_none() {
             known = cache::file_hash(path);
+            // 读文件期间内容可能已经被替换：新哈希描述的是旧内容，不能拿它
+            // 查缓存并宣布当前路径干净（否则替换后的文件会被直接放行）。
+            let unchanged = std::fs::metadata(path)
+                .ok()
+                .is_some_and(|m| m.is_file() && m.len() == size && cache::mtime_ns(&m) == mtime_ns);
+            if !unchanged {
+                return (Trust::Unknown, None);
+            }
             if let Some(hash) = &known {
                 let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(cache) = guard.as_mut() {
@@ -470,18 +500,23 @@ impl Shared {
     }
 
     /// freshclam 更新病毒库后，内存里的 `current_rev` 仍是旧的，必须重建。
+    ///
+    /// 每次都从 `db_dir` 重新发现文件集合：freshclam 会把 `daily.cvd` 换成
+    /// 增量更新的 `daily.cld`，用户也可能新放一份自定义签名。只对安装时的
+    /// `db_files` 快照算指纹，这些变化都不会被看见，旧 clean 判定会一直复用。
     fn refresh_cache_if_db_changed(&self) {
-        if self.cfg.db_files.is_empty() {
+        let files = db_files_for(&self.cfg);
+        if files.is_empty() {
             return;
         }
         let Some(cache_path) = &self.cfg.cache_path else {
             return;
         };
-        let current = cache::revision_for_files(&self.cfg.db_files);
+        let current = cache::revision_for_files(&files);
         let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let stale = guard.as_ref().is_some_and(|c| c.revision() != current);
         if stale {
-            *guard = Some(ScanCache::open_for_files(cache_path, &self.cfg.db_files));
+            *guard = Some(ScanCache::open_for_files(cache_path, &files));
             drop(guard);
             self.log
                 .info("virus database changed; real-time trust cache reloaded");
@@ -526,6 +561,48 @@ impl Shared {
 
     fn should_skip_path(&self, path: &Path) -> bool {
         self.matcher.is_excluded(path)
+    }
+
+    /// 目录版：目录自身命中名字规则时整棵跳过。
+    fn should_skip_dir(&self, path: &Path) -> bool {
+        self.matcher.is_excluded_dir(path)
+    }
+
+    /// 事件线程绝不能阻塞在入队上：队列满就丢弃、计数并请求补偿扫描。
+    fn enqueue_path(&self, path: PathBuf) {
+        match self.batch_tx.try_send(path) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => self.note_overflow("file event"),
+            Err(TrySendError::Disconnected(_)) => {}
+        }
+    }
+
+    /// 同上，新目录队列。丢一个目录标记意味着它下面的事件都收不到，必须补偿。
+    fn enqueue_dir(&self, path: PathBuf) {
+        match self.dir_tx.try_send(path) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => self.note_overflow("directory event"),
+            Err(TrySendError::Disconnected(_)) => {}
+        }
+    }
+
+    fn note_overflow(&self, kind: &str) {
+        let dropped = self.dropped_events.fetch_add(1, Ordering::Relaxed) + 1;
+        self.compensation_pending.store(true, Ordering::Relaxed);
+        let mut last = self
+            .last_overflow_log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let should_log = last.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(60));
+        if should_log {
+            *last = Some(now);
+            drop(last);
+            self.log.info(&format!(
+                "real-time {kind} queue is full; {dropped} event(s) dropped so far \
+                 — a compensating scan will run"
+            ));
+        }
     }
 
     fn log_detection(&self, path: &Path, virus: &str) {
@@ -596,7 +673,16 @@ impl Matcher {
         }
     }
 
+    /// 文件路径的排除判定：目录规则只匹配父目录，不能因为文件名恰好叫
+    /// `target` / `node_modules` 就跳过扫描（恶意程序改名即可绕过）。
     fn is_excluded(&self, path: &Path) -> bool {
+        self.paths.iter().any(|excluded| path.starts_with(excluded))
+            || config::is_generated_excluded_file(path, &self.names)
+    }
+
+    /// 目录路径的排除判定：目录自身命中规则就整棵跳过（含 `node_modules`
+    /// 本身和用户追加的名字）。
+    fn is_excluded_dir(&self, path: &Path) -> bool {
         self.paths.iter().any(|excluded| path.starts_with(excluded))
             || config::is_generated_excluded_path(path, &self.names)
     }
@@ -787,7 +873,11 @@ fn add_dir(shared: &Arc<Shared>, path: &Path) {
 
 /// 把一棵已存在的目录树挂上标记。`force_root` 用于用户显式加入的监听根：
 /// 即使根目录本身命中"生成目录"规则，也尊重用户的选择。
-fn add_tree(shared: &Arc<Shared>, root: &Path, force_root: bool) {
+///
+/// `scan_existing` 用于**整棵被移入监听树**的目录：里面的文件在移动前就已
+/// 存在，不会再有 `close-write` 事件，只挂标记等于让它们永远不被扫描。新
+/// 建/新移入的目录走上限队列，队列满时由补偿扫描兜底。
+fn add_tree(shared: &Arc<Shared>, root: &Path, force_root: bool, scan_existing: bool) {
     if !root.is_dir() {
         return;
     }
@@ -803,12 +893,15 @@ fn add_tree(shared: &Arc<Shared>, root: &Path, force_root: bool) {
         if !e.file_type().is_dir() {
             return true;
         }
-        !shared.should_skip_path(e.path())
+        !shared.should_skip_dir(e.path())
     }) {
         let Ok(entry) = entry else {
             continue;
         };
         if !entry.file_type().is_dir() {
+            if scan_existing {
+                shared.enqueue_path(entry.into_path());
+            }
             continue;
         }
         add_dir(shared, entry.path());
@@ -831,9 +924,11 @@ fn dir_loop(shared: Arc<Shared>) {
                 continue;
             }
             shared.log.info(&format!(
-                "inotify read failed: {err}; directory tree updates stopped"
+                "inotify read failed: {err}; restarting the real-time watcher"
             ));
-            return;
+            // 目录发现线程死掉后，新建目录永远不会被挂标记，进程却还"Active"。
+            // 直接退出让 systemd 重启；持续失败会体现为 failed 而不是假保护。
+            std::process::exit(1);
         }
         let n = n as usize;
         let mut offset = 0usize;
@@ -847,9 +942,10 @@ fn dir_loop(shared: Arc<Shared>) {
                 shared
                     .log
                     .info("inotify queue overflow; rescanning watch roots for new directories");
-                for root in &shared.cfg.watch {
-                    let _ = shared.dir_tx.send(root.clone());
-                }
+                // 溢出期间创建的文件/目录都不会再有事件：补偿扫描会重新挂目录
+                // 标记并把监听根下的文件过一遍，别让"内核丢事件"变成"文件永远
+                // 没扫过"。这里不再单独 enqueue 根目录，避免同一轮扫描两遍。
+                shared.note_overflow("inotify overflow");
             } else if event.mask & libc::IN_IGNORED != 0 {
                 // 目录被删除/监听被移除时内核会撤销 inotify 监听（进而撤销
                 // fanotify 标记）。必须同时把它从 `watched` 里删掉，否则同名
@@ -915,16 +1011,16 @@ fn dir_loop(shared: Arc<Shared>) {
                         // 本身也会让每个子文件产生事件，虽然事件阶段还会过滤，
                         // 但白白多一轮内核通知。
                         if event.mask & libc::IN_ISDIR != 0 {
-                            if !shared.should_skip_path(&child) {
+                            if !shared.should_skip_dir(&child) {
                                 // 递归挂载可能耗时（大目录被整体 move 进来）：
                                 // 交给标记线程，避免堵住 inotify 事件读取。
-                                let _ = shared.dir_tx.send(child);
+                                shared.enqueue_dir(child);
                             }
                         } else if event.mask & libc::IN_MOVED_TO != 0 {
                             // 文件被 move 进监听树：不会再有 close-write 事件，
                             // 必须立刻入队扫描（fanotify 的 FAN_MOVED_TO 属于
                             // 需要 FAN_REPORT_FID 的目录项事件，用不了）。
-                            let _ = shared.batch_tx.send(child);
+                            shared.enqueue_path(child);
                         }
                     }
                 }
@@ -938,7 +1034,7 @@ fn dir_loop(shared: Arc<Shared>) {
 /// 丢路径，递归挂标记在工作线程里串行完成。
 fn mark_loop(shared: Arc<Shared>, rx: Receiver<PathBuf>) {
     for path in rx {
-        add_tree(&shared, &path, false);
+        add_tree(&shared, &path, false, true);
     }
 }
 
@@ -975,9 +1071,11 @@ fn fanotify_loop(shared: &Arc<Shared>) -> Result<(), String> {
 
 fn handle_metadata(shared: &Arc<Shared>, meta: &libc::fanotify_event_metadata) {
     if meta.mask & libc::FAN_Q_OVERFLOW != 0 {
-        shared
-            .log
-            .info("fanotify event queue overflow; some file events were missed");
+        shared.log.info(
+            "fanotify event queue overflow; some file events were missed — scheduling a compensating scan",
+        );
+        // 溢出等于内核丢弃了事件：只有补偿扫描能保证被丢掉的文件不是"未扫描"。
+        shared.note_overflow("fanotify overflow");
         return;
     }
     let fd = meta.fd;
@@ -1040,7 +1138,7 @@ fn handle_metadata(shared: &Arc<Shared>, meta: &libc::fanotify_event_metadata) {
     if !is_write && !crate::scan::is_risky_file(&path) {
         return;
     }
-    let _ = shared.batch_tx.send(path);
+    shared.enqueue_path(path);
 }
 
 fn path_from_fd(fd: RawFd) -> Option<PathBuf> {
@@ -1354,6 +1452,16 @@ fn batch_loop(shared: Arc<Shared>, rx: Receiver<PathBuf>) {
                     flush(&shared, &mut pending, &mut queued, &mut retry);
                     last_flush = Instant::now();
                 }
+                // 有事件/目录因队列满被丢弃：在空闲时补一次扫描。这是"有界
+                // 队列"的代价，但也是唯一能保证丢弃不等于漏扫的办法。
+                if shared.compensation_pending.swap(false, Ordering::Relaxed) {
+                    let dropped = shared.dropped_events.swap(0, Ordering::Relaxed);
+                    shared.log.info(&format!(
+                        "compensating scan for {dropped} event(s) dropped from the real-time queue"
+                    ));
+                    compensate(&shared, &mut pending, &mut queued, &mut retry);
+                    last_flush = Instant::now();
+                }
                 if last_save.elapsed() >= CACHE_SAVE_INTERVAL {
                     last_save = Instant::now();
                     shared.save_cache();
@@ -1397,6 +1505,48 @@ fn batch_loop(shared: Arc<Shared>, rx: Receiver<PathBuf>) {
                 return;
             }
         }
+    }
+}
+
+/// 队列溢出后的补偿扫描：重新挂一遍目录标记（溢出期间新建的目录可能没被
+/// inotify 看到），再把监听根下所有文件过一遍 `prepare`（缓存命中的直接跳过）。
+///
+/// 只在队列真的丢过事件时执行，属于"风暴/极端压力"路径；用 `prepare` 而不是
+/// 重新触发一次全盘扫描，保证不会把监听目录之外的用户文件卷进来。
+fn compensate(
+    shared: &Arc<Shared>,
+    pending: &mut Vec<PathBuf>,
+    queued: &mut HashSet<PathBuf>,
+    retry: &mut Vec<Retry>,
+) {
+    let max_batch = shared.cfg.batch_size.max(1).saturating_mul(4);
+    for root in shared.cfg.watch.clone() {
+        if !root.is_dir() {
+            continue;
+        }
+        add_tree(shared, &root, false, false);
+        let walker = walkdir::WalkDir::new(&root)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|e| {
+                e.depth() == 0 || !e.file_type().is_dir() || !shared.should_skip_dir(e.path())
+            });
+        for entry in walker.flatten() {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.into_path();
+            if queued.insert(path.clone()) {
+                pending.push(path);
+            }
+            // 分批扫描，避免补偿本身又把内存/队列顶爆。
+            if pending.len() >= max_batch {
+                flush(shared, pending, queued, retry);
+            }
+        }
+    }
+    if !pending.is_empty() {
+        flush(shared, pending, queued, retry);
     }
 }
 
@@ -1768,14 +1918,17 @@ mod tests {
             log: LogSink::open(&cfg.log).unwrap(),
             cfg,
             cache: Mutex::new(None),
-            batch_tx: channel().0,
+            batch_tx: sync_channel(1).0,
+            dropped_events: AtomicU64::new(0),
+            compensation_pending: AtomicBool::new(false),
+            last_overflow_log: Mutex::new(None),
             detections: Mutex::new(HashMap::new()),
             skips: Mutex::new(HashMap::new()),
             ignore_pids: Mutex::new(HashMap::new()),
             ignore_uid: None,
             fanotify_fd: -1,
             inotify_fd: -1,
-            dir_tx: channel().0,
+            dir_tx: sync_channel(1).0,
             watched: Mutex::new(HashMap::new()),
             wd_dirs: Mutex::new(HashMap::new()),
         });
@@ -1894,7 +2047,7 @@ mod tests {
     }
 
     #[test]
-    fn config_roundtrips_and_stays_current() {
+    fn config_roundtrips() {
         let cfg = WatchConfig {
             watch: vec![PathBuf::from("/home/u/Downloads")],
             exclude_names: config::default_realtime_exclude_names(),
@@ -1904,8 +2057,6 @@ mod tests {
         let parsed = parse_config(&text).expect("config must roundtrip");
         assert_eq!(parsed.watch, cfg.watch);
         assert_eq!(parsed.exclude_names, cfg.exclude_names);
-        assert!(config_is_current(&text));
-        assert!(!config_is_current("watch = []\n"));
     }
 
     #[test]
@@ -1921,6 +2072,9 @@ mod tests {
         assert!(matcher.is_excluded(Path::new("/home/u/proj/node_modules/x.js")));
         assert!(matcher.is_excluded(Path::new("/home/u/proj/target/debug/app")));
         assert!(!matcher.is_excluded(Path::new("/home/u/Downloads/invoice.pdf")));
+        // 文件名恰好叫 target / node_modules 的普通文件不能被当成构建目录。
+        assert!(!matcher.is_excluded(Path::new("/home/u/Downloads/target")));
+        assert!(matcher.is_excluded_dir(Path::new("/home/u/proj/target")));
     }
 
     #[test]

@@ -91,14 +91,9 @@ fn scan_page(
                     // 空闲态版式（2026-10 重排）：原来是"120px 大圆环 + 一行标题
                     // + 一个按钮"，内容全挤在中间、四周大片空白，像 landing page
                     // 而不是功能页；标题还跟页头重复了一遍。
-                    // 现在：64px 图标锚点 → 覆盖清单卡（视觉重心）→ 上次扫描/
-                    // 耗时一行 → 主操作按钮。页头已经有标题与副标题，这里不再重复。
-                    const ICON_SIZE: f32 = 64.0;
-                    let (icon_resp, painter) =
-                        ui.allocate_painter(Vec2::splat(ICON_SIZE), egui::Sense::hover());
-                    accent_icon(&painter, state.kind, icon_resp.rect);
-                    ui.add_space(18.0);
-
+                    // 现在：覆盖清单卡（视觉重心）→ 上次扫描/耗时一行 → 主操作按钮。
+                    // 页头已经有图标、标题与副标题，这里不再画 64px 大图标（同一个
+                    // 闪电/电脑图标重复两遍既冗余又抢覆盖清单卡的视觉重心）。
                     // 覆盖清单卡：限宽 560 居中（与病毒库页英雄卡同一套 scaffold：
                     // 外层 cell 定宽 + 卡片吃满 cell）。
                     const CARD_W: f32 = 560.0;
@@ -324,7 +319,12 @@ fn scan_page(
                     if !state.paused && let Some(eta) = state.eta {
                         pills.push((format_duration(eta), "left"));
                     }
-                    pills.push((state.threats.len().to_string(), "threats"));
+                    // 有威胁时数量已经写在下面的入口按钮上（"N threats found ·
+                    // View list"），胶囊行再来一颗就是相邻两行说同一句话；只在还
+                    // 没扫出威胁时保留 "0 threats" 这颗读数。
+                    if state.threats.is_empty() {
+                        pills.push((state.threats.len().to_string(), "threats"));
+                    }
                     widgets::centered_stat_pills(ui, &pills);
                     ui.add_space(10.0);
                     ui.vertical_centered(|ui| {
@@ -392,47 +392,58 @@ fn scan_page(
                         Some(ScanAction::Delete) => "deleted",
                         _ => "quarantined",
                     };
-                    let heading = if *cancelled {
-                        "Scan cancelled".to_string()
-                    } else if has_threats {
-                        format!(
-                            "{} threat{} found",
-                            state.threats.len(),
-                            if state.threats.len() == 1 { "" } else { "s" }
-                        )
-                    } else if auto_handled > 0 {
-                        // 威胁已被自动处置、列表清空：不能谎报"未发现威胁"。
-                        format!(
-                            "{} threat{} {}",
-                            auto_handled,
-                            if auto_handled == 1 { "" } else { "s" },
-                            auto_verb
-                        )
-                    } else if has_incomplete {
-                        "Partially scanned".to_string()
+                    // 有威胁时结论不写成标题文字：入口按钮本身就是
+                    // "⚠ N threats found · View list"，上面再叠一行同样的话就是把
+                    // 同一句信息说两遍（按钮原先还排在胶囊行下面，与标题隔得老远，
+                    // 读起来像两处独立的信息）。现在按钮直接占据标题位，成为结果页
+                    // 的视觉重心。取消扫描例外——"Scan cancelled" 是结论本身，不能被
+                    // 数量盖掉，此时入口按钮仍留在胶囊行下方。
+                    let entry_in_heading = has_threats && !*cancelled;
+                    if entry_in_heading {
+                        if threats_entry_button(ui, state.threats.len()) {
+                            state.threats_modal_open = true;
+                        }
                     } else {
-                        "No threats found".to_string()
-                    };
-                    // 自绘标题默认不进 accesskit 树。结果标题是这一页唯一的结论，
-                    // 补一个 Label 语义让屏幕阅读器/UI 测试能读到；只在局部加，
-                    // 全局给 `bold_label` 加会与同名标准控件（如开关名）撞车。
-                    let heading_resp =
-                        widgets::bold_label(ui, &heading, 20.0, colors::TEXT_PRIMARY);
-                    heading_resp.widget_info(|| {
-                        egui::WidgetInfo::labeled(
-                            egui::WidgetType::Label,
-                            true,
-                            heading.clone(),
-                        )
-                    });
+                        let heading = if *cancelled {
+                            "Scan cancelled".to_string()
+                        } else if auto_handled > 0 {
+                            // 威胁已被自动处置、列表清空：不能谎报"未发现威胁"。
+                            format!(
+                                "{} threat{} {}",
+                                auto_handled,
+                                if auto_handled == 1 { "" } else { "s" },
+                                auto_verb
+                            )
+                        } else if has_incomplete {
+                            "Partially scanned".to_string()
+                        } else {
+                            "No threats found".to_string()
+                        };
+                        // 自绘标题默认不进 accesskit 树。结果标题是这一页唯一的结论，
+                        // 补一个 Label 语义让屏幕阅读器/UI 测试能读到；只在局部加，
+                        // 全局给 `bold_label` 加会与同名标准控件（如开关名）撞车。
+                        let heading_resp =
+                            widgets::bold_label(ui, &heading, 20.0, colors::TEXT_PRIMARY);
+                        heading_resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Label,
+                                true,
+                                heading.clone(),
+                            )
+                        });
+                    }
                     ui.add_space(10.0);
                     // 结果摘要用胶囊行（原来是一行小字，扫了多少文件/花了多久读不出
                     // 层级）。
                     let mut pills = vec![
                         (scanned.to_string(), "files scanned"),
                         (format_duration(*elapsed), "duration"),
-                        (state.threats.len().to_string(), "threats"),
                     ];
+                    // 数量已经写在标题位的入口按钮上时，再来一颗 "2 threats" 就是
+                    // 同一句话第二遍；无威胁（0 threats）时保留这颗读数。
+                    if !entry_in_heading {
+                        pills.push((state.threats.len().to_string(), "threats"));
+                    }
                     if auto_handled > 0 {
                         pills.push((auto_handled.to_string(), auto_verb));
                     }
@@ -506,7 +517,13 @@ fn scan_page(
                             );
                         });
                     }
-                    if has_threats {
+                    if entry_in_heading {
+                        // 入口按钮已上移到标题位（见上方 Done 分支），这里只留
+                        // 主操作按钮前的呼吸位。
+                        ui.add_space(12.0);
+                    } else if has_threats {
+                        // 取消失败仍有威胁：标题让给了 "Scan cancelled"，入口按钮
+                        // 留在这里。
                         ui.add_space(10.0);
                         if threats_entry_button(ui, state.threats.len()) {
                             state.threats_modal_open = true;
@@ -590,15 +607,6 @@ fn first_run_hint(kind: ScanKind) -> &'static str {
     }
 }
 
-/// 空闲态页面中央的图标锚点（64px 描边图标，不画大圆环）。
-fn accent_icon(painter: &egui::Painter, kind: ScanKind, rect: egui::Rect) {
-    let stroke = Stroke::new(2.2, colors::ACCENT_BLUE);
-    match kind {
-        ScanKind::Quick => icons::bolt_outlined(painter, rect, stroke),
-        ScanKind::Full => icons::computer(painter, rect, stroke),
-    }
-}
-
 /// 主页面上的威胁入口按钮：红色警示「⚠ N threats found · View list」，
 /// 点击打开威胁列表弹窗（`threats_modal`）。沿用项目里"量尺寸 + 占位 Shape
 /// 回填"的自定义按钮标准实现（同 `widgets::pill_button`、`tab_button`）。
@@ -608,48 +616,46 @@ fn threats_entry_button(ui: &mut egui::Ui, count: usize) -> bool {
     const ICON_SIZE: f32 = 17.0;
     const ICON_GAP: f32 = 9.0;
     const HINT_GAP: f32 = 12.0;
+    const FONT: f32 = 14.0;
 
     let label = format!("{count} threat{} found", if count == 1 { "" } else { "s" });
     let hint = "View list";
-    let label_w = widgets::measure_text_width(ui, &label, 14.0);
-    let hint_w = widgets::measure_text_width(ui, hint, 14.0);
+    // 无障碍名在内容入树前拼好：名称带上可见文字（"N threats found · View list"），
+    // 与下面的文本节点不同名，kittest 按 label 查询时不会多匹配。
+    let accessible_name = format!("{label} · {hint}");
+    // 文字走 galley 直画（不用 `ui.label`）：横向布局会在每个子控件之间自动插入
+    // `item_spacing.x`，4 道共 40px 全叠在 desired 之外，内容右溢、按钮在
+    // `vertical_centered` 里整体右偏一个间距（坑 18 的横向版）。
+    let label_galley = ui.ctx().fonts_mut(|f| {
+        f.layout_no_wrap(
+            label,
+            egui::FontId::proportional(FONT),
+            colors::TEXT_PRIMARY,
+        )
+    });
+    let hint_galley = ui.ctx().fonts_mut(|f| {
+        f.layout_no_wrap(
+            hint.to_owned(),
+            egui::FontId::proportional(FONT),
+            colors::RED,
+        )
+    });
+    let label_size = label_galley.size();
+    let hint_size = hint_galley.size();
+    let row_h = label_size.y.max(hint_size.y).max(ICON_SIZE);
     let desired = Vec2::new(
-        H_PAD * 2.0 + ICON_SIZE + ICON_GAP + label_w + HINT_GAP + hint_w,
-        V_PAD * 2.0 + ICON_SIZE.max(ui.text_style_height(&egui::TextStyle::Body)),
+        H_PAD * 2.0 + ICON_SIZE + ICON_GAP + label_size.x + HINT_GAP + hint_size.x,
+        V_PAD * 2.0 + row_h,
     );
 
     let bg_idx = ui.painter().add(egui::Shape::Noop);
-    let response = ui
-        .allocate_ui_with_layout(
-            desired,
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                ui.add_space(H_PAD);
-                let (icon_resp, painter) =
-                    ui.allocate_painter(Vec2::splat(ICON_SIZE), egui::Sense::hover());
-                icons::warning_triangle(
-                    &painter,
-                    icon_resp.rect,
-                    Stroke::new(1.7, colors::RED),
-                    None,
-                );
-                ui.add_space(ICON_GAP);
-                ui.label(egui::RichText::new(label).color(colors::TEXT_PRIMARY));
-                ui.add_space(HINT_GAP);
-                ui.label(egui::RichText::new(hint).color(colors::RED));
-                ui.add_space(H_PAD);
-            },
-        )
-        .response;
+    let (bg_rect, response) = ui.allocate_exact_size(desired, egui::Sense::click());
+    let interact = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    // 自绘按钮不会自动进 accesskit 树，补 Button 语义（屏幕阅读器 / kittest）。
+    interact.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, accessible_name.clone())
+    });
 
-    let bg_rect = response.rect;
-    let interact = ui
-        .interact(
-            bg_rect,
-            response.id.with("threats_entry"),
-            egui::Sense::click(),
-        )
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
     let fill = if interact.hovered() {
         Color32::from_rgb(56, 27, 30)
     } else {
@@ -666,6 +672,27 @@ fn threats_entry_button(ui: &mut egui::Ui, count: usize) -> bool {
         egui::epaint::StrokeKind::Inside,
     );
     ui.painter().set(bg_idx, egui::Shape::Rect(shape));
+
+    // 固定矩形里手工定位：图标与两段文字共享同一条中线。用 `ui.painter()`
+    // 而不是 `allocate_painter` 的画笔——后者的裁剪框只有那一小块（坑 9）。
+    let line_y = |h: f32| bg_rect.center().y - h / 2.0;
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(bg_rect.left() + H_PAD + ICON_SIZE / 2.0, bg_rect.center().y),
+        Vec2::splat(ICON_SIZE),
+    );
+    icons::warning_triangle(ui.painter(), icon_rect, Stroke::new(1.7, colors::RED), None);
+    let label_pos = egui::pos2(icon_rect.right() + ICON_GAP, line_y(label_size.y));
+    let hint_pos = egui::pos2(label_pos.x + label_size.x + HINT_GAP, line_y(hint_size.y));
+    ui.painter().add(egui::epaint::TextShape::new(
+        label_pos,
+        label_galley,
+        colors::TEXT_PRIMARY,
+    ));
+    ui.painter().add(egui::epaint::TextShape::new(
+        hint_pos,
+        hint_galley,
+        colors::RED,
+    ));
 
     interact.clicked()
 }
@@ -1366,6 +1393,118 @@ mod tests {
         assert!(
             harness.query_by_label("No threats found").is_none(),
             "自动隔离成功后不能显示\"未发现威胁\""
+        );
+    }
+
+    /// 回归测试：结果页有威胁时，"N threats found" 全页只说一次。
+    ///
+    /// 原先标题行（20px 自绘标题）与胶囊行下方的入口按钮各写一遍
+    /// "2 threats found"，按钮还排在胶囊下面，两处读起来像独立信息。现在入口
+    /// 按钮占据标题位（结果环正下方），标题文字与 "2 threats" 胶囊一并去掉。
+    #[test]
+    fn quick_done_shows_threats_entry_in_heading_slot() {
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(900.0, 700.0))
+            .with_max_steps(10)
+            .build_ui_state(
+                |ui, app| {
+                    let app = app.get_or_insert_with(|| {
+                        let mut app = crate::app::App::new(ui.ctx(), None);
+                        app.core.config = crate::config::AppConfig::default();
+                        app.core.quick.phase = crate::app::core::ScanPhase::Done {
+                            scanned: 342,
+                            elapsed: std::time::Duration::from_secs(63),
+                            cancelled: false,
+                        };
+                        app.core.quick.threats = (0..2)
+                            .map(|i| Threat {
+                                path: PathBuf::from(format!("C:\\Users\\x\\E{i}.exe")),
+                                virus_name: "Eicar-Test-Signature".to_string(),
+                            })
+                            .collect();
+                        app
+                    });
+                    super::super::quick_scan_page(ui, app);
+                },
+                None,
+            );
+        crate::theme::apply(&harness.ctx);
+        harness.run();
+
+        // 同一句话只由入口按钮说一次：按钮自绘（galley 直画），页面里不再有
+        // 独立的 "2 threats found" 纯文本节点。
+        assert!(
+            harness.query_by_label("2 threats found").is_none(),
+            "入口按钮已占据标题位，不应再有同名的纯文本标题"
+        );
+        // "N threats" 胶囊与按钮重复，已去掉。
+        assert!(
+            harness.query_by_label("threats").is_none(),
+            "入口按钮已在标题位，不应再有 \"N threats\" 胶囊"
+        );
+
+        // 按钮仍可点，且在胶囊行上方（标题位）——不是原来胶囊下方那个位置。
+        let entry = harness.get_by_label("2 threats found · View list");
+        let pills = harness.get_by_label("files scanned");
+        assert!(
+            entry.rect().center().y < pills.rect().min.y,
+            "入口按钮应在结果胶囊行上方，实际 y={} / 胶囊顶 y={}",
+            entry.rect().center().y,
+            pills.rect().min.y
+        );
+
+        entry.click();
+        harness.run();
+        assert!(
+            harness
+                .state()
+                .as_ref()
+                .unwrap()
+                .core
+                .quick
+                .threats_modal_open,
+            "点击入口按钮应打开威胁列表弹窗"
+        );
+    }
+
+    /// 扫描进行中也一样：有威胁时胶囊行不再重复 "N threats"——数量已经在
+    /// 下方的入口按钮上（两者只隔一个 Pause）。
+    #[test]
+    fn quick_scanning_does_not_repeat_threat_count_in_pills() {
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(900.0, 700.0))
+            .with_max_steps(10)
+            .build_ui_state(
+                |ui, app| {
+                    let app = app.get_or_insert_with(|| {
+                        let mut app = crate::app::App::new(ui.ctx(), None);
+                        app.core.config = crate::config::AppConfig::default();
+                        app.core.quick.phase = crate::app::core::ScanPhase::Scanning {
+                            total: Some(342),
+                            scanned: 128,
+                            current_path: "/tmp/setup_helper.so".to_string(),
+                        };
+                        app.core.quick.started_at =
+                            Some(std::time::Instant::now() - std::time::Duration::from_secs(47));
+                        app.core.quick.threats = vec![Threat {
+                            path: PathBuf::from("C:\\Users\\x\\E0.exe"),
+                            virus_name: "Eicar-Test-Signature".to_string(),
+                        }];
+                        app
+                    });
+                    super::super::quick_scan_page(ui, app);
+                },
+                None,
+            );
+        crate::theme::apply(&harness.ctx);
+        // 扫描中每帧请求重绘（进度环动画），不能用 `run()`（会判定超步）。
+        harness.run_steps(4);
+
+        harness.get_by_label("1 threat found · View list");
+        harness.get_by_label("elapsed");
+        assert!(
+            harness.query_by_label("threats").is_none(),
+            "入口按钮已显示威胁数，胶囊行不应再来一颗 \"N threats\""
         );
     }
 }

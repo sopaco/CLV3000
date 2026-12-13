@@ -195,6 +195,15 @@ fn resolve_database_in(
     })
 }
 
+/// 重新发现某个目录里、当前档位会加载的库文件集合。
+///
+/// 长驻的实时监控用它检查 freshclam 是否新增/替换了库文件（`daily.cvd` →
+/// `daily.cld`、用户新放的自定义 `.hdb` 等）。只比较安装时的 `db_files`
+/// 快照会漏掉这些变化，新签名就永远没机会让旧的 clean 缓存失效。
+pub fn database_files_in(dir: &std::path::Path, stems: &[&'static str]) -> Vec<PathBuf> {
+    match_profile_db_files(dir, stems).0
+}
+
 /// 官方库按基名 + `.cld`/`.cvd` 精确取一个（增量更新后是 `.cld`，两者都在时
 /// 用 `.cld`——ClamAV 自己也优先用更新过的增量库）。其余签名文件原样收进来。
 fn match_profile_db_files(
@@ -346,6 +355,10 @@ pub fn agent_log() -> PathBuf {
 /// 打包时两个二进制安装到同一个 `usr/bin`；开发构建在 `target/{debug,release}/`
 /// 下也是并列的。允许用环境变量覆盖，方便调试时指向自定义路径。
 pub fn agent_exe_path() -> PathBuf {
+    // 环境变量只用于开发/测试注入。release 构建必须忽略它：否则任何能设置
+    // 环境变量的本地脚本都能让 GUI 把任意二进制当成"代理"拉起或复制进
+    // root 安装目录（提权链路里的一环）。
+    #[cfg(debug_assertions)]
     if let Some(path) = std::env::var_os("CLV3000_AGENT_BIN") {
         return PathBuf::from(path);
     }
@@ -501,12 +514,6 @@ pub fn realtime_system_exclude_list() -> PathBuf {
     PathBuf::from("/etc/clv3000/exclude.txt")
 }
 
-/// clamonacc 的 fts 兼容垫片（见 `src/ftsfix.c`）。必须放在 root 拥有、
-/// 用户只读的目录：它以 root 身份被 `LD_PRELOAD` 进 clamonacc。
-pub fn realtime_system_ftsfix() -> PathBuf {
-    PathBuf::from("/usr/lib/clv3000/libclv3000-ftsfix.so")
-}
-
 /// systemd 服务写日志的位置。不能放用户家目录：root 写用户可替换的路径会
 /// 被 symlink 攻击利用（例如把日志换成 `/etc/shadow`）。
 pub fn realtime_system_log() -> PathBuf {
@@ -528,18 +535,42 @@ pub fn system_clamd_socket() -> Option<PathBuf> {
         "/tmp/clamd.socket",
     ] {
         let path = PathBuf::from(p);
-        if path.exists() {
+        if trusted_clamd_socket(&path) {
             return Some(path);
         }
     }
     for conf in ["/etc/clamav/clamd.conf", "/etc/clamd.conf"] {
         if let Some(sock) = local_socket_from_conf(std::path::Path::new(conf))
-            && sock.exists()
+            && trusted_clamd_socket(&sock)
         {
             return Some(sock);
         }
     }
     None
+}
+
+/// 一个候选路径是否可被信任为系统 clamd 的 socket。
+///
+/// 只 `exists()` 不够：`/tmp/clamd.socket` 是攻击者可以先占位的路径。我们必须
+/// 确认它是 **socket**，且属主是 root、系统用户或当前用户（普通用户 uid ≥ 1000
+/// 抢先创建的要拒绝）。否则 rtwatch 会把文件内容交给一个伪造的"clamd"并得到
+/// `OK`，等于把实时防护关掉。
+///
+/// 这里**不**要求能连上：GUI 以普通用户运行，而发行版的 clamd socket 通常是
+/// `clamav:clamav 0660`，普通用户连不上但它是合法的；而且 clamd 尚未启动时
+/// 仍应允许用户点「启用」（安装脚本会先启动 clamd 再等 socket）。
+fn trusted_clamd_socket(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_socket() {
+        return false;
+    }
+    let uid = meta.uid();
+    // SAFETY: geteuid 无参数、无副作用。
+    let euid = unsafe { libc::geteuid() };
+    uid == 0 || uid == euid || uid < 1000
 }
 
 /// 系统 clamd 的配置文件：与 [`system_clamd_socket`] 用同一组候选路径，
@@ -552,6 +583,10 @@ pub fn system_clamd_conf() -> Option<PathBuf> {
 }
 
 /// 从 clamd.conf 里解析 `LocalSocket`（跳过注释行）。
+///
+/// 必须匹配**完整键名**：过去用 `strip_prefix("LocalSocket")` 会把
+/// `LocalSocketMode`、`LocalSocketGroup` 之类的前缀当成 socket 路径，解析出
+/// `Mode 0660` 这类垃圾值。
 fn local_socket_from_conf(path: &std::path::Path) -> Option<PathBuf> {
     let text = std::fs::read_to_string(path).ok()?;
     for line in text.lines() {
@@ -559,9 +594,13 @@ fn local_socket_from_conf(path: &std::path::Path) -> Option<PathBuf> {
         if line.starts_with('#') {
             continue;
         }
-        let Some(rest) = line.strip_prefix("LocalSocket") else {
-            continue;
+        let (key, rest) = match line.split_once(|c: char| c.is_whitespace() || c == '=') {
+            Some(pair) => pair,
+            None => continue,
         };
+        if key != "LocalSocket" {
+            continue;
+        }
         let value = rest.trim().trim_start_matches('=').trim();
         if !value.is_empty() {
             return Some(PathBuf::from(value));
@@ -707,5 +746,44 @@ mod tests {
         assert!(sel.dir.is_none());
         assert!(!sel.available());
         assert_eq!(sel.missing, vec!["bytecode", "daily"]);
+    }
+
+    /// `LocalSocketMode` / `LocalSocketGroup` 不能被当成 `LocalSocket` 的值。
+    #[test]
+    fn clamd_conf_socket_key_is_exact() {
+        let dir = tmp("clamd_conf");
+        let conf = dir.join("clamd.conf");
+        std::fs::write(
+            &conf,
+            "LocalSocketMode 0660\nLocalSocketGroup clamav\nLocalSocket /run/clamav/clamd.ctl\n",
+        )
+        .unwrap();
+        assert_eq!(
+            local_socket_from_conf(&conf),
+            Some(PathBuf::from("/run/clamav/clamd.ctl"))
+        );
+
+        // 只有前缀相同的键时不能误解析。
+        std::fs::write(&conf, "LocalSocketMode 0660\n").unwrap();
+        assert_eq!(local_socket_from_conf(&conf), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 只有「真的是 socket」才可信：普通文件（包括攻击者预先创建的占位文件）
+    /// 不能被当成 clamd。当前用户自己创建的 socket（开发用 clamd）可以。
+    #[test]
+    fn clamd_socket_must_be_a_socket() {
+        let dir = tmp("clamd_sock");
+        let fake = dir.join("fake.socket");
+        std::fs::write(&fake, b"not a socket").unwrap();
+        assert!(!trusted_clamd_socket(&fake));
+
+        let real = dir.join("clamd.ctl");
+        let listener = std::os::unix::net::UnixListener::bind(&real).unwrap();
+        assert!(trusted_clamd_socket(&real));
+        drop(listener);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

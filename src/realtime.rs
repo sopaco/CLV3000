@@ -135,9 +135,6 @@ pub struct RealtimeManager {
     mounts_changed: bool,
     /// 上次读挂载表的时刻；`None` 表示刷新过（或从没刷新），下次一定重读。
     last_mount_check: Option<Instant>,
-    /// 已安装的实时防护配置是否需要升级（旧版"只告警"/25M 上限）。结果缓存
-    /// 几秒：`needs_restart` 会被设置页和仪表盘每帧调用，不能每帧读文件。
-    upgrade_check: Option<(Instant, bool)>,
     /// 最近检出的威胁（新的在前，限长，供设置页展示）。
     recent: Vec<Detection>,
     /// 最近被引擎跳过（超上限）的文件，供设置页提示"这些文件没有被扫描"。
@@ -178,7 +175,6 @@ impl RealtimeManager {
             started_mounts: None,
             mounts_changed: false,
             last_mount_check: None,
-            upgrade_check: None,
             recent: Vec::new(),
             recent_skips: Vec::new(),
             total_detections: 0,
@@ -199,7 +195,6 @@ impl RealtimeManager {
             started_mounts: None,
             mounts_changed: false,
             last_mount_check: None,
-            upgrade_check: None,
             recent: Vec::new(),
             recent_skips: Vec::new(),
             total_detections: 0,
@@ -329,33 +324,6 @@ impl RealtimeManager {
         };
         let (watch, excludes) = configured_lists(cfg);
         !same_paths(&applied.watch, &watch) || !same_paths(&applied.excludes, &excludes)
-    }
-
-    /// 正在运行的实时防护是否还是旧版配置：`OnAccessPrevention no`（只告警）
-    /// 或系统 clamd 上限小于 100M。
-    ///
-    /// 这类升级不能静默接管：旧实例不会因为应用重启就改变行为，必须由用户点
-    /// 一次「Apply」重装服务。UI 用这个返回值显示明确的"重启以启用拦截"提示。
-    pub fn pending_upgrade(&mut self) -> bool {
-        const CHECK_INTERVAL: Duration = Duration::from_secs(5);
-        if let Some((at, value)) = self.upgrade_check
-            && at.elapsed() < CHECK_INTERVAL
-        {
-            return value;
-        }
-        // 没装服务就谈不上升级；非 systemd 的回退路径自己会重写配置。
-        let value = crate::realtime_service::supported()
-            && crate::realtime_service::installed()
-            && (!crate::realtime_service::installed_conf_is_current()
-                || crate::realtime_service::plan_clamd_limits().is_some()
-                // glibc >= 2.44 下 clamonacc 的目录树/排除逻辑会静默失效：
-                // 旧 unit 没有 `LD_PRELOAD` 垫片时必须提示用户 Apply 一次。
-                || crate::realtime_service::installed_unit_needs_fts_workaround()
-                // 垫片内容本身也会随版本修正（如去掉 fanotify 读访问标记）。
-                // unit 里有 LD_PRELOAD 但 .so 是旧版时同样需要重装。
-                || crate::realtime_service::installed_shim_is_stale());
-        self.upgrade_check = Some((Instant::now(), value));
-        value
     }
 
     /// 用当前配置重启（列表改动后由用户显式触发）。
@@ -654,9 +622,8 @@ pub const ON_ACCESS_MAX_FILE_SIZE: &str = "100M";
 ///
 /// 注意：clamonacc 在 prevention 模式下还会加 `FAN_ACCESS_PERM`，内核会对
 /// **每一次 `read()`** 都发权限事件并要求整文件重扫——复制/解压大文件会退化成
-/// O(读取次数 × 扫描时间)。`src/ftsfix.c` 的 LD_PRELOAD 垫片会在 `fanotify_mark`
-/// 入口去掉 `FAN_ACCESS(_PERM)`，只保留 open 级拦截；这里的 `OnAccessPrevention
-/// yes` 仍表示"检出即拒绝打开"。
+/// O(读取次数 × 扫描时间)。这里的 `OnAccessPrevention yes` 仍表示"检出即拒绝
+/// 打开"。
 ///
 /// 文件被拒绝访问后，CLV3000 主进程还会把它移进隔离区（`app/core/mod.rs`），
 /// 让"拒绝一次"变成"从原地移除"，即使 CLV3000 没在运行，fanotify 的拒绝也仍然生效。
@@ -771,6 +738,9 @@ struct Runner {
     last_service_check: Option<Instant>,
     /// 上次上报的 systemd 状态，避免重复发送同一个 `Running`/`Degraded`。
     reported_state: Option<crate::realtime_service::ServiceState>,
+    /// `systemctl show` 连续失败次数。偶发的超时不该让界面立刻变红，但连续
+    /// 失败说明**根本无法确认保护是否在跑**，继续显示 Running 就是假保护。
+    unknown_checks: u32,
     /// 配置已经写好、服务已经 enable，但这次还没等到 MainPID（clamd 启动慢、
     /// systemd 正在重试）。这不是授权失败，不能清掉 `authorized`。
     pending_degraded: Option<String>,
@@ -790,6 +760,7 @@ impl Runner {
             systemd: false,
             last_service_check: None,
             reported_state: None,
+            unknown_checks: 0,
             pending_degraded: None,
         }
     }
@@ -924,6 +895,9 @@ impl Runner {
         if !agent_src.is_file() {
             return Err("clv3000-agent is missing; reinstall CLV3000.".to_string());
         }
+        // 安装脚本以 root 运行并复制这个文件：先确认它来自可信路径（绝对、
+        // 常规文件、属主是 root/当前用户、父目录不可被他人写）。
+        crate::realtime_service::verify_agent_source(&agent_src)?;
 
         let watch = existing_dirs(watch);
         if watch.is_empty() {
@@ -933,10 +907,6 @@ impl Runner {
             );
         }
         let excludes = existing_dirs(excludes);
-
-        // 升级前由 pkexec 拉起、现在还在跑的那个实例。传入安装脚本是为了避免
-        // 同一时间存在两个 root 监听；脚本执行时会再确认 `/proc/<pid>/comm`。
-        let legacy_pid = self.adopt_legacy().filter(|pid| Some(*pid) != state.pid());
 
         // 信任缓存按"当前档位实际加载的库文件"失效：freshclam 更新后，旧的
         // clean 结论不能再复用，否则新签名扫不到旧文件。
@@ -954,6 +924,8 @@ impl Runner {
             scan_conf: Some(crate::rtwatch::Paths::scan_conf()),
             cache_path: Some(crate::rtwatch::Paths::cache()),
             db_files: db.files.clone(),
+            db_dir: db.dir.clone(),
+            db_profile: Some(app_config.scan_options.database_profile),
             ..crate::rtwatch::WatchConfig::default()
         };
         let watcher_conf = crate::rtwatch::config_text(&watcher)?;
@@ -963,7 +935,6 @@ impl Runner {
             &agent_src,
             &watcher_conf,
             &socket,
-            legacy_pid,
             // 系统 clamd 默认 `MaxFileSize 25M`，比实时监控的 100M 还低：
             // 不改的话 25M 以上的文件会被 clamd 直接判 OK（等于没扫）。
             crate::realtime_service::plan_clamd_limits().as_deref(),
@@ -1017,23 +988,12 @@ impl Runner {
         self.reported_state = None;
 
         // 复用还在跑的实例，避免"用户重启应用 → 又多一个 root clamonacc"。
-        // 但只在它加载的配置已经是最新时复用；旧配置（只告警 / 50M）必须
-        // 先停掉再用新配置拉起，否则要么继续放行恶意文件，要么同时跑两个监听。
-        if let Some(pid) = self.adopt_legacy() {
-            let conf_current = std::fs::read_to_string(paths::realtime_conf())
-                .map(|text| crate::realtime_service::conf_text_is_current(&text))
-                .unwrap_or(false);
-            if conf_current {
-                self.pid = Some(pid);
-                // 旧日志里可能有应用关闭期间产生的检出，从头补读（AppCore 去重、
-                // 并跳过已被隔离/删除的路径）。
-                self.log_pos = 0;
-                return Ok(());
-            }
+        if let Some(pid) = self.adopt_pkexec_instance() {
             self.pid = Some(pid);
-            if !self.stop() {
-                return Err("Could not stop the outdated real-time scanner. Try again.".to_string());
-            }
+            // 应用关闭期间可能产生过检出，从头补读（AppCore 会去重、并跳过
+            // 已被隔离/删除的路径）。
+            self.log_pos = 0;
+            return Ok(());
         }
         let socket = paths::system_clamd_socket().ok_or_else(|| {
             "The system ClamAV daemon is not running. Start clamav-daemon first.".to_string()
@@ -1102,10 +1062,10 @@ impl Runner {
         Ok(())
     }
 
-    /// 若上次退出应用时旧式 pkexec 实例还在跑（pid 文件有效），返回它。
+    /// 若上次退出应用时 pkexec 实例还在跑（pid 文件有效），返回它。
     /// 只认 `/proc/<pid>/comm == clamonacc`：PID 会被系统复用，仅凭"这个号码
     /// 还活着"就接管，可能会在停止时用 root 杀掉一个完全无关的进程。
-    fn adopt_legacy(&mut self) -> Option<u32> {
+    fn adopt_pkexec_instance(&mut self) -> Option<u32> {
         let pid_text = std::fs::read_to_string(paths::realtime_pid()).ok()?;
         let pid: u32 = pid_text.trim().parse().ok()?;
         if is_clamonacc_pid(pid) {
@@ -1116,7 +1076,7 @@ impl Runner {
         }
     }
 
-    /// 找到当前真正在跑的实例：优先 systemd 服务，其次旧式 pid 文件。
+    /// 找到当前真正在跑的实例：优先 systemd 服务，其次 pkexec 子进程的 pid 文件。
     fn adopt_running(&mut self) -> Option<u32> {
         if crate::realtime_service::supported()
             && let Some(pid) = crate::realtime_service::query().pid()
@@ -1126,7 +1086,7 @@ impl Runner {
             self.pid = Some(pid);
             return Some(pid);
         }
-        if let Some(pid) = self.adopt_legacy() {
+        if let Some(pid) = self.adopt_pkexec_instance() {
             self.systemd = false;
             self.log_path = paths::realtime_log();
             self.pid = Some(pid);
@@ -1191,6 +1151,23 @@ impl Runner {
         self.last_service_check = Some(Instant::now());
 
         let state = crate::realtime_service::query();
+        // systemctl 查询失败（PATH 被裁剪、dbus 卡住等）时不能假装没变化：
+        // 连续失败意味着我们**无法确认**保护是否在跑，必须降级显示。
+        if let crate::realtime_service::ServiceState::Unknown(detail) = &state {
+            let detail = detail.clone();
+            self.unknown_checks = self.unknown_checks.saturating_add(1);
+            if self.unknown_checks < 3 {
+                return None;
+            }
+            if self.reported_state.as_ref() == Some(&state) {
+                return None;
+            }
+            self.reported_state = Some(state);
+            return Some(Status::Degraded(format!(
+                "Could not verify real-time protection status ({detail})."
+            )));
+        }
+        self.unknown_checks = 0;
         let status = match &state {
             crate::realtime_service::ServiceState::Active { pid } => {
                 if self.pid != Some(*pid) {

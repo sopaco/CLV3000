@@ -72,13 +72,6 @@ parts:
         "$CRAFT_PART_INSTALL/bin/clv3000"
       install -Dm755 "$CRAFT_PART_BUILD/target/release/clv3000-agent" \
         "$CRAFT_PART_INSTALL/bin/clv3000-agent"
-      # build.rs 产物的路径含 rustc 哈希；按固定文件名收进 snap，
-      # 安装服务时脚本会把它写到 /usr/lib/clv3000。
-      shim="$(find "$CRAFT_PART_BUILD/target/release/build" \
-        -name libclv3000_ftsfix.so -type f | head -n1)"
-      if [ -n "$shim" ] && [ -s "$shim" ]; then
-        install -Dm755 "$shim" "$CRAFT_PART_INSTALL/lib/clv3000/libclv3000_ftsfix.so"
-      fi
 
   desktop-files:
     plugin: dump

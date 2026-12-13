@@ -244,8 +244,8 @@ account.
   </tr>
   <tr>
     <td width="50%">
-      <img src="assets/snapshots/linux/11-settings-quarantine.png" alt="Quarantine and ignore list" width="100%"><br/>
-      <sub><b>Quarantine &amp; ignore</b> — restore a false positive without leaving the app.</sub>
+      <img src="assets/snapshots/linux/11-settings-quarantine.png" alt="Quarantine list" width="100%"><br/>
+      <sub><b>Quarantine</b> — restore a false positive without leaving the app.</sub>
     </td>
     <td width="50%">
       <img src="assets/snapshots/linux/02d-securenet-active.png" alt="SecureNet DNS filtering" width="100%"><br/>
@@ -296,7 +296,7 @@ purge the package.
 2. Download EICAR into `~/Downloads` with real-time protection on; it should be
    quarantined within a second.
 3. Launch a second instance: it forwards to the running window and exits.
-4. Quarantine a detection, then restore or delete it from **Settings → Quarantine & Ignore**.
+4. Quarantine a detection, then restore or delete it from **Settings → Quarantine**.
 5. Toggle SecureNet and confirm the resolver changes; turn it off and confirm the previous
    resolver is restored.
 6. Close the window, wait for a scheduled scan, and confirm the result appears in

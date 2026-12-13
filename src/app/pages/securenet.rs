@@ -48,7 +48,7 @@ fn status_card(ui: &mut egui::Ui, app: &mut App) {
     let headline_color = match &snapshot.status {
         DnsStatus::Active { .. } => colors::GREEN,
         DnsStatus::Disabled { .. } => colors::TEXT_SECONDARY,
-        DnsStatus::Unknown { .. } => colors::AMBER,
+        DnsStatus::Mixed { .. } | DnsStatus::Unknown { .. } => colors::AMBER,
     };
     let nameservers = if snapshot.status.nameservers().is_empty() {
         "No nameservers reported".to_string()
@@ -57,6 +57,10 @@ fn status_card(ui: &mut egui::Ui, app: &mut App) {
     };
     let status_error = match &snapshot.status {
         DnsStatus::Unknown { message } => Some(message.clone()),
+        DnsStatus::Mixed { .. } => Some(
+            "Other DNS servers are also in use; some lookups can bypass SecureNet filtering."
+                .to_string(),
+        ),
         DnsStatus::Active { .. } | DnsStatus::Disabled { .. } => None,
     };
     let mut copy_command = false;
@@ -591,6 +595,44 @@ mod tests {
             node.accesskit_node().toggled(),
             Some(egui::accesskit::Toggled::True),
             "当前启用的级别应被标记为 selected"
+        );
+    }
+
+    /// 只应用了一部分时界面必须说"部分生效"，不能显示成"已开启"：还有别的
+    /// DNS 在生效，过滤会被绕过。
+    #[test]
+    fn mixed_dns_is_reported_as_partial_not_on() {
+        let mut harness = page_harness();
+        harness
+            .state_mut()
+            .as_mut()
+            .unwrap()
+            .core
+            .securenet
+            .snapshot = crate::securenet::Snapshot {
+            status: DnsStatus::Mixed {
+                nameservers: vec![
+                    Preset::Daily.nameserver().to_string(),
+                    "8.8.8.8".to_string(),
+                ],
+            },
+            symlink: false,
+        };
+        harness.run();
+        assert!(
+            harness
+                .query_by_label(
+                    "Other DNS servers are also in use; some lookups can bypass SecureNet filtering."
+                )
+                .is_some(),
+            "Mixed 状态必须解释绕过风险"
+        );
+        // 两个 nameserver 都要展示出来，不能只显示第一个（用户看不到被混入的 DNS）。
+        assert!(
+            harness
+                .query_by_label(&format!("{}, 8.8.8.8", Preset::Daily.nameserver()))
+                .is_some(),
+            "Mixed 状态必须列出全部生效的 DNS"
         );
     }
 

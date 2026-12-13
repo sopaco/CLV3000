@@ -76,6 +76,10 @@ pub enum DnsStatus {
         preset: Preset,
         nameservers: Vec<String>,
     },
+    /// 只应用了一部分：仍有非 SecureNet 的 nameserver（VPN、网络管理器、
+    /// 次要 DNS 等）在同时生效，过滤会被绕过。界面必须如实提示，不能显示成
+    /// "已开启"。
+    Mixed { nameservers: Vec<String> },
     /// 文件读不出来/解析不了：界面应如实显示错误，而不是假装关闭。
     Unknown { message: String },
 }
@@ -83,9 +87,9 @@ pub enum DnsStatus {
 impl DnsStatus {
     pub fn nameservers(&self) -> &[String] {
         match self {
-            DnsStatus::Disabled { nameservers } | DnsStatus::Active { nameservers, .. } => {
-                nameservers
-            }
+            DnsStatus::Disabled { nameservers }
+            | DnsStatus::Active { nameservers, .. }
+            | DnsStatus::Mixed { nameservers } => nameservers,
             DnsStatus::Unknown { .. } => &[],
         }
     }
@@ -93,7 +97,9 @@ impl DnsStatus {
     pub fn active_preset(&self) -> Option<Preset> {
         match self {
             DnsStatus::Active { preset, .. } => Some(*preset),
-            DnsStatus::Disabled { .. } | DnsStatus::Unknown { .. } => None,
+            DnsStatus::Disabled { .. } | DnsStatus::Mixed { .. } | DnsStatus::Unknown { .. } => {
+                None
+            }
         }
     }
 
@@ -175,17 +181,30 @@ pub fn read_snapshot(path: &Path) -> Snapshot {
 }
 
 /// 纯解析：从 resolv.conf 内容判断当前是不是某个预设。
+///
+/// 只有**所有** nameserver 都指向同一个预设时才是 `Active`。只要还混着别的
+/// DNS（VPN 下发的、网络管理器追加的）就是 `Mixed`：此时部分查询会绕过
+/// SecureNet，界面不能显示成"已开启"。
 pub fn status_from_content(content: &str) -> DnsStatus {
     let nameservers = parse_nameservers(content);
-    match nameservers
+    let presets: Vec<Preset> = nameservers
         .iter()
-        .find_map(|ip| Preset::from_nameserver(ip))
-    {
-        Some(preset) => DnsStatus::Active {
-            preset,
+        .filter_map(|ip| Preset::from_nameserver(ip))
+        .collect();
+    if presets.is_empty() {
+        return DnsStatus::Disabled { nameservers };
+    }
+    let Some(&first) = presets.first() else {
+        return DnsStatus::Disabled { nameservers };
+    };
+    let all_same = presets.iter().all(|p| *p == first);
+    if all_same && presets.len() == nameservers.len() {
+        DnsStatus::Active {
+            preset: first,
             nameservers,
-        },
-        None => DnsStatus::Disabled { nameservers },
+        }
+    } else {
+        DnsStatus::Mixed { nameservers }
     }
 }
 
@@ -230,20 +249,16 @@ pub fn resolv_conf_text(original: &str, preset: Preset) -> String {
 /// 没有提权手段时给用户复制到终端执行的命令（应用预设）。
 pub fn manual_apply_command(path: &Path, original: &str, preset: Preset) -> String {
     format!(
-        "sudo tee {} >/dev/null <<'EOF'\n{}EOF",
-        path.display(),
-        resolv_conf_text(original, preset)
+        "sudo tee {target} >/dev/null <<'EOF'\n{content}EOF",
+        target = sh_quote(&path.display().to_string()),
+        content = resolv_conf_text(original, preset)
     )
 }
 
-/// 关闭 SecureNet 的手动命令。正常路径是恢复应用前保存的备份。
+/// 关闭 SecureNet 的手动命令。与提权脚本走同一套逻辑（见 [`disable_script`]），
+/// 保证界面里复制的命令和点按钮实际执行的行为一致。
 pub fn manual_disable_command(path: &Path) -> String {
-    let backup = backup_path(path);
-    format!(
-        "sudo cp -a {backup} {target}\nsudo rm -f {backup}",
-        backup = backup.display(),
-        target = path.display()
-    )
+    format!("sudo /bin/sh -c {}", sh_quote(&disable_script(path)))
 }
 
 fn backup_path(path: &Path) -> PathBuf {
@@ -274,7 +289,8 @@ pub fn apply_plan(
         DnsStatus::Active { nameservers, .. } => nameservers
             .iter()
             .any(|ip| Preset::from_nameserver(ip).is_none()),
-        DnsStatus::Disabled { .. } | DnsStatus::Unknown { .. } => true,
+        // 混着非 SecureNet 的 DNS 时更要把原始配置存下来，关闭后才能恢复。
+        DnsStatus::Mixed { .. } | DnsStatus::Disabled { .. } | DnsStatus::Unknown { .. } => true,
     };
 
     let mut script = String::from("set -e; ");
@@ -293,15 +309,23 @@ pub fn apply_plan(
 /// 构建「关闭 SecureNet」的提权命令：优先恢复备份；没有备份时只删掉预设
 /// nameserver，并回退到系统 `systemd-resolved` 的上游配置（如果存在）。
 pub fn disable_plan(path: &Path, privilege: &Privilege) -> Result<CommandPlan, String> {
+    let display = manual_disable_command(path);
+    elevate(disable_script(path), display, privilege)
+}
+
+/// 关闭 SecureNet 的 shell 脚本（提权执行与手动命令共用）。
+///
+/// 所有路径都经 [`sh_quote`]，避免 `/etc/resolv.conf` 的临时文件路径里出现
+/// 空格/引号时把脚本拆错（`tmp` 过去是手写引号，正是审计指出的隐患）。
+fn disable_script(path: &Path) -> String {
     let target = sh_quote(&path.display().to_string());
     let backup = sh_quote(&backup_path(path).display().to_string());
-    let display = manual_disable_command(path);
-    let script = format!(
+    format!(
         "set -e; \
          if [ -s {backup} ]; then \
              cat {backup} > {target}; rm -f {backup}; \
          else \
-             tmp=\"{tmp}\"; \
+             tmp={tmp}; \
              grep -v -E {pattern} {target} > \"$tmp\" || true; \
              if ! grep -q -E '^[[:space:]]*nameserver[[:space:]]+' \"$tmp\"; then \
                  if [ -s /run/systemd/resolve/resolv.conf ]; then \
@@ -318,8 +342,7 @@ pub fn disable_plan(path: &Path, privilege: &Privilege) -> Result<CommandPlan, S
         pattern = sh_quote(
             r"^[[:space:]]*nameserver[[:space:]]+(223\.5\.5\.5|114\.114\.114\.119|114\.114\.114\.110)[[:space:]]*$"
         ),
-    );
-    elevate(script, display, privilege)
+    )
 }
 
 fn elevate(script: String, display: String, privilege: &Privilege) -> Result<CommandPlan, String> {
@@ -333,7 +356,9 @@ fn elevate(script: String, display: String, privilege: &Privilege) -> Result<Com
     match &privilege.pkexec {
         Some(pkexec) => Ok(CommandPlan::new(
             pkexec.clone(),
-            vec!["sh".to_string(), "-c".to_string(), script],
+            // 用绝对路径：pkexec 会重置 PATH，传裸 `sh` 在部分发行版上会
+            // "command not found"；即使能找到也等于把解释器交给 PATH 解析。
+            vec!["/bin/sh".to_string(), "-c".to_string(), script],
             display,
         )),
         None => Err(format!(
@@ -405,6 +430,32 @@ mod tests {
         }
     }
 
+    /// 只应用了一部分（或同时选了两个级别）时不能显示"已开启"：还有查询会
+    /// 绕过 SecureNet，界面必须提示。
+    #[test]
+    fn mixed_nameservers_are_not_reported_as_active() {
+        let status = status_from_content(&format!(
+            "nameserver {}\nnameserver 8.8.8.8\n",
+            Preset::Daily.nameserver()
+        ));
+        assert!(matches!(status, DnsStatus::Mixed { .. }));
+        assert_eq!(status.active_preset(), None);
+
+        let status = status_from_content(&format!(
+            "nameserver {}\nnameserver {}\n",
+            Preset::Daily.nameserver(),
+            Preset::Fast.nameserver()
+        ));
+        assert!(matches!(status, DnsStatus::Mixed { .. }));
+
+        // 重复的同一个预设仍是完整的。
+        let status = status_from_content(&format!(
+            "nameserver {0}\nnameserver {0}\n",
+            Preset::Daily.nameserver()
+        ));
+        assert_eq!(status.active_preset(), Some(Preset::Daily));
+    }
+
     #[test]
     fn status_is_disabled_for_other_dns() {
         let status = status_from_content("nameserver 8.8.8.8\nnameserver 1.1.1.1\n");
@@ -442,12 +493,15 @@ mod tests {
     fn manual_commands_are_copyable_and_mention_the_target() {
         let apply =
             manual_apply_command(Path::new("/tmp/resolv.conf"), "search lan\n", Preset::Fast);
-        assert!(apply.starts_with("sudo tee /tmp/resolv.conf"));
+        assert!(apply.starts_with("sudo tee '/tmp/resolv.conf'"));
         assert!(apply.contains("nameserver 223.5.5.5"));
 
         let disable = manual_disable_command(Path::new("/tmp/resolv.conf"));
+        assert!(disable.starts_with("sudo /bin/sh -c "));
         assert!(disable.contains("/tmp/resolv.conf.clv3000.bak"));
-        assert!(disable.contains("sudo cp"));
+        // 没有备份时也必须给出可执行的回退逻辑，而不是一条注定失败的 `cp`。
+        assert!(disable.contains("grep -v -E"));
+        assert!(disable.contains("/run/systemd/resolve/resolv.conf"));
     }
 
     #[test]
@@ -464,7 +518,7 @@ mod tests {
         )
         .expect_err("没有提权手段时必须报错并给出手动命令");
         assert!(err.contains("pkexec was not found"));
-        assert!(err.contains("sudo tee /tmp/resolv.conf"));
+        assert!(err.contains("sudo tee '/tmp/resolv.conf'"));
     }
 
     #[test]
@@ -481,7 +535,7 @@ mod tests {
         )
         .expect("pkexec 可用时应构建命令");
         assert_eq!(plan.program, PathBuf::from("/usr/bin/pkexec"));
-        assert_eq!(plan.args.first().map(String::as_str), Some("sh"));
+        assert_eq!(plan.args.first().map(String::as_str), Some("/bin/sh"));
         assert!(plan.args.iter().any(|arg| arg.contains("223.5.5.5")));
     }
 

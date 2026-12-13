@@ -165,6 +165,7 @@ pub(crate) fn status_headline(status: &DnsStatus) -> String {
     match status {
         DnsStatus::Active { preset, .. } => format!("SecureNet is on — {}", preset.label()),
         DnsStatus::Disabled { .. } => "SecureNet is off".to_string(),
+        DnsStatus::Mixed { .. } => "SecureNet is partially applied".to_string(),
         DnsStatus::Unknown { .. } => "Could not read DNS settings".to_string(),
     }
 }
@@ -185,6 +186,12 @@ mod tests {
                 nameservers: Vec::new()
             }),
             "SecureNet is off"
+        );
+        assert_eq!(
+            status_headline(&DnsStatus::Mixed {
+                nameservers: vec!["8.8.8.8".to_string()]
+            }),
+            "SecureNet is partially applied"
         );
         assert_eq!(
             status_headline(&DnsStatus::Unknown {
