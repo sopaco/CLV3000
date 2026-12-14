@@ -30,6 +30,7 @@ source: .
     - realtime_view.rs
     - freshclam.rs
     - realtime.rs
+    - dnsd.rs
     - system_info.rs
     - auto_scan.rs
     - cli.rs
