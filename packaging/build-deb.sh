@@ -118,6 +118,7 @@ HOMEPAGE="${DEB_HOMEPAGE:-}"
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 BIN="$TARGET_DIR/release/clv3000"
 AGENT_BIN="$TARGET_DIR/release/clv3000-agent"
+DNS_BIN="$TARGET_DIR/release/clv3000-dns"
 
 if [[ "$DO_BUILD" -eq 1 ]]; then
     echo "==> cargo build --release --locked"
@@ -127,7 +128,7 @@ else
 fi
 # 用 -s 而不是 -x：cargo 指纹损坏时可能留下 0 字节但带执行位的文件，
 # 直接打包会生成一个「安装成功但运行即崩」的坏包。
-for bin in "$BIN" "$AGENT_BIN"; do
+for bin in "$BIN" "$AGENT_BIN" "$DNS_BIN"; do
     [[ -s "$bin" ]] || die "可执行文件不存在或为空：$bin（去掉 --no-build 重新编译）"
     if command -v file >/dev/null 2>&1 && ! file "$bin" | grep -q 'ELF'; then
         die "$bin 不是有效的 ELF 可执行文件"
@@ -140,6 +141,7 @@ trap 'rm -rf "$STAGE"' EXIT
 echo "==> 复制文件到 $STAGE"
 install -Dm755 "$BIN" "$STAGE/usr/bin/clv3000"
 install -Dm755 "$AGENT_BIN" "$STAGE/usr/bin/clv3000-agent"
+install -Dm755 "$DNS_BIN" "$STAGE/usr/bin/clv3000-dns"
 install -Dm644 assets/icons/icon_app.png \
     "$STAGE/usr/share/icons/hicolor/512x512/apps/clv3000.png"
 install -Dm644 assets/icons/icon_app.png "$STAGE/usr/share/pixmaps/clv3000.png"
@@ -232,6 +234,20 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
         rm -f /etc/systemd/system/clv3000-clamonacc.service
         systemctl daemon-reload >/dev/null 2>&1 || true
     fi
+    # SecureNet 的 DNS 服务同样由应用在运行期安装。停服务后它不会走 Drop 还原，
+    # 而是把 journal 留在 /var/lib/clv3000/osdns；用 root 副本 recover 一次，
+    # 把用户原来的 DNS 恢复回来，再删除 unit / 二进制 / journal。
+    if [ -x /usr/lib/clv3000/clv3000-dns ]; then
+        systemctl disable --now clv3000-dns.service >/dev/null 2>&1 || true
+        /usr/lib/clv3000/clv3000-dns recover >/dev/null 2>&1 || true
+    fi
+    if [ -f /etc/systemd/system/clv3000-dns.service ]; then
+        rm -f /etc/systemd/system/clv3000-dns.service
+        systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+    rm -f /usr/lib/clv3000/clv3000-dns
+    rm -rf /var/lib/clv3000/osdns
+    rm -f /run/clv3000/dns-status.json
     # 服务进程是 /usr/lib/clv3000 下由 root 拥有的引擎副本（安装脚本复制），
     # 包里的 /usr/bin 二进制删除后它不会自动消失。
     rm -f /usr/lib/clv3000/clv3000-agent

@@ -211,7 +211,7 @@ account.
 | **Custom scan** | Scan a file or folder from the GUI, drag-and-drop, or `clv3000 --scan-path <path>`. |
 | **Scheduled scans** | Boot scan plus daily/weekly schedules. Missed runs (laptop asleep) are caught up on the next start, up to 7 days back. |
 | **Heuristic analysis** | Opt-in daily + bytecode profile for generic and unknown variants, with a clear warning about the scan-time cost. |
-| **SecureNet DNS** | One click switches the system resolver to a malware-blocking preset; turning it off restores the previous resolver. |
+| **SecureNet DNS** | One click switches the system resolver to a malware-blocking preset; turning it off restores the previous resolver. A small root service keeps the choice applied even when NetworkManager or systemd-resolved later rewrite the resolver. |
 | **Quarantine** | Quarantine, restore or delete per detection. False positives can be ignored for 30 days and then expire automatically. |
 | **Signature diet** | Default to `daily.cvd` only: fastest startup and lowest memory. Switch to full `main + daily` or add bytecode heuristics when you need them. |
 | **Desktop notifications** | Real-time blocks, scheduled-scan results and database updates notify you even when the window is closed. Scan notifications carry counts; real-time alerts carry only a shortened path and the signature name. |
@@ -338,6 +338,18 @@ It blocks. Dangerous programs are denied before execution, and files that match 
 are quarantined automatically. Every action is recorded in **History** and, when the window
 is closed, surfaced as a desktop notification.
 
+**How does SecureNet stay applied?**
+The first time you enable it, CLV3000 installs a small root service (`clv3000-dns`) that
+holds the resolver through [`osdns`](https://github.com/orielhaim/osdns) and re-applies
+your choice when NetworkManager, systemd-resolved or DHCP rewrite it. Turning SecureNet off
+restores the resolver that was in place before it was enabled. The GUI still displays the
+*observed* state, so a VPN that adds its own resolver shows up as partially applied instead
+of a false "on".
+
+Some traffic cannot be protected by changing the system resolver: browsers with their own
+DNS-over-HTTPS setting, applications with a hard-coded resolver, and DNS tunnelled inside a
+VPN bypass it. SecureNet raises the baseline; it is not a firewall.
+
 **Does it work on Wayland?**
 Yes. The GUI uses eframe/winit and supports both X11 and Wayland.
 
@@ -366,8 +378,10 @@ sudo apt install build-essential pkg-config \
 cargo build --release
 ```
 
-Output: `target/release/clv3000` and `target/release/clv3000-agent`. Both binaries must
-sit in the same directory; the GUI starts the agent if it is not already running.
+Output: `target/release/clv3000`, `target/release/clv3000-agent` and
+`target/release/clv3000-dns`. All three must sit in the same directory; the GUI starts the
+agent if it is not already running, and installs a root copy of `clv3000-dns` the first
+time SecureNet is enabled.
 
 To build a `.deb`:
 
@@ -392,6 +406,10 @@ The GUI starts and manages `clv3000-agent`; its internal `--rtwatch` mode is run
 systemd service, not by hand. There is no tray icon: closing the window exits the GUI,
 not the protection.
 
+For SecureNet diagnostics, `/usr/lib/clv3000/clv3000-dns status` prints the live snapshot
+the GUI reads (backend, applied nameservers, conflicts); `sudo ... recover` restores DNS
+left behind by a crashed service.
+
 ## Files and paths
 
 | Path | Purpose |
@@ -400,8 +418,11 @@ not the protection.
 | `~/.config/CLV3000/` | Quarantine, cache, logs and runtime state |
 | `~/.config/autostart/clv3000-agent.desktop` | Login autostart entry |
 | `/etc/clv3000/rtwatch.toml` | Root-owned real-time service configuration |
+| `/etc/clv3000/dns.toml` | Root-owned SecureNet choice (written only through polkit) |
+| `/run/clv3000/dns-status.json` | Live SecureNet status written by the DNS service |
+| `/var/lib/clv3000/osdns/` | DNS journal and locks (used to restore the previous resolver) |
 | `/var/lib/clv3000/rtcache.tsv` | Persistent trust cache |
-| `/var/log/clv3000/` | Real-time service log |
+| `/var/log/clv3000/` | Real-time and DNS service logs |
 
 ## Security model
 

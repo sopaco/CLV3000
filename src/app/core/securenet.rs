@@ -1,11 +1,17 @@
 //! SecureNet 页面的跨帧状态。
 //!
-//! 开关/级别**不落盘**：每次进入页面或改完 DNS 都重新读 `/etc/resolv.conf`。
+//! 开关/级别**不落盘**：每次进入页面、改完 DNS、以及页面停留期间都重新读真实
+//! 状态（服务状态文件或 `/etc/resolv.conf`）。
 //! 这里只保存一次提权操作的进度、最近一次结果和用户在手动的兜底命令。
 
 use crate::securenet::{self, DnsStatus, Preset, Snapshot};
 use std::path::Path;
 use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
+
+/// 页面停留时重读真实状态的间隔。DNS 服务每 2 秒重算一次，界面跟着它走：
+/// VPN/DHCP 把 DNS 改掉后用户能直接看到"部分生效"，而不是停在进入页面那一刻。
+pub(crate) const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 
 /// 一次操作的结果提示。`error=true` 用警示色，否则用成功色。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +45,8 @@ pub(crate) struct SecureNetState {
     pub(crate) manual_command: Option<String>,
     /// 页面刚点下的选择：由 `AppCore` 的帧逻辑统一执行（UI 渲染不 spawn）。
     pub(crate) requested: Option<Option<Preset>>,
+    /// 上次重读真实状态的时间（见 [`SecureNetState::tick`]）。
+    refreshed_at: Instant,
     rx: Option<Receiver<Result<(), String>>>,
 }
 
@@ -50,6 +58,7 @@ impl Default for SecureNetState {
             message: None,
             manual_command: None,
             requested: None,
+            refreshed_at: Instant::now(),
             rx: None,
         }
     }
@@ -62,8 +71,18 @@ impl SecureNetState {
         state
     }
 
+    /// 页面可见时每帧调用：到点就重读真实状态。
+    ///
+    /// 提权命令在跑时跳过（结果回来会立刻 `refresh`，没必要读中间态）。
+    pub(crate) fn tick(&mut self) {
+        if !self.busy && self.refreshed_at.elapsed() >= REFRESH_INTERVAL {
+            self.refresh();
+        }
+    }
+
     /// 从系统配置重新读取真实状态。进入 SecureNet 页、或一次修改完成后调用。
     pub(crate) fn refresh(&mut self) {
+        self.refreshed_at = Instant::now();
         self.snapshot = securenet::read_snapshot(Path::new(securenet::DEFAULT_RESOLV_CONF));
     }
 
@@ -119,23 +138,38 @@ impl SecureNetState {
         let path = Path::new(securenet::DEFAULT_RESOLV_CONF);
         let original = std::fs::read_to_string(path).ok();
         let privilege = securenet::Privilege::detect();
-        let plan = match level {
-            Some(preset) => securenet::apply_plan(path, original.as_deref(), preset, &privilege),
-            None => securenet::disable_plan(path, &privilege),
-        };
 
-        let plan = match plan {
-            Ok(plan) => plan,
-            Err(err) => {
-                // 没有 pkexec：把可复制的命令留在页面里，别只给一条报错。
-                self.manual_command = Some(match level {
+        // 有 systemd 时优先走 root 小服务：它持有 osdns lease，网络管理器把
+        // DNS 改回去也会被重新应用。只有"关闭但服务从未安装过"或非 systemd
+        // 系统才退回老的直接写文件逻辑。
+        let service = crate::dnsd::supported().then(|| crate::dnsd::change_plan(level, &privilege));
+        let (plan, manual_command) = match service {
+            Some(Ok(Some(plan))) => (Ok(plan), crate::dnsd::manual_command(level)),
+            Some(Err(err)) => (Err(err), crate::dnsd::manual_command(level)),
+            Some(Ok(None)) | None => {
+                let plan = match level {
+                    Some(preset) => {
+                        securenet::apply_plan(path, original.as_deref(), preset, &privilege)
+                    }
+                    None => securenet::disable_plan(path, &privilege),
+                };
+                let manual = match level {
                     Some(preset) => securenet::manual_apply_command(
                         path,
                         original.as_deref().unwrap_or(""),
                         preset,
                     ),
                     None => securenet::manual_disable_command(path),
-                });
+                };
+                (plan, manual)
+            }
+        };
+
+        let plan = match plan {
+            Ok(plan) => plan,
+            Err(err) => {
+                // 没有 pkexec：把可复制的命令留在页面里，别只给一条报错。
+                self.manual_command = Some(manual_command);
                 self.message = Some(SecureNetMessage::error(if privilege.can_elevate() {
                     err
                 } else {
@@ -209,6 +243,33 @@ mod tests {
         };
         state.request(Some(Preset::Fast));
         assert!(state.requested.is_none());
+    }
+
+    #[test]
+    fn tick_refreshes_on_schedule_and_skips_while_busy() {
+        let mut state = SecureNetState::default();
+
+        // 间隔内不重复读盘（页面停留时每帧都会调 tick）。
+        state.refreshed_at = Instant::now();
+        let recent = state.refreshed_at;
+        state.tick();
+        assert_eq!(state.refreshed_at, recent, "间隔内不该重复刷新");
+
+        // 到点必须重读，并把计时器推进。
+        state.refreshed_at = recent - REFRESH_INTERVAL;
+        state.tick();
+        assert!(state.refreshed_at > recent, "到点必须重读真实状态");
+
+        // 提权命令在跑时跳过：结果回来会自己 refresh，读中间态只会闪一下。
+        let before = state.refreshed_at;
+        state.busy = true;
+        state.refreshed_at = before - REFRESH_INTERVAL;
+        state.tick();
+        assert_eq!(
+            state.refreshed_at,
+            before - REFRESH_INTERVAL,
+            "忙的时候不刷新"
+        );
     }
 
     #[test]

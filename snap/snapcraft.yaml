@@ -67,11 +67,13 @@ parts:
       - libwayland-egl1
     override-build: |
       craftctl default
-      # 两个可执行文件必须同目录：GUI 会按 exe_dir() 找 agent。
+      # 三个可执行文件必须同目录：GUI 按 exe_dir() 找 agent 和 DNS 服务。
       install -Dm755 "$CRAFT_PART_BUILD/target/release/clv3000" \
         "$CRAFT_PART_INSTALL/bin/clv3000"
       install -Dm755 "$CRAFT_PART_BUILD/target/release/clv3000-agent" \
         "$CRAFT_PART_INSTALL/bin/clv3000-agent"
+      install -Dm755 "$CRAFT_PART_BUILD/target/release/clv3000-dns" \
+        "$CRAFT_PART_INSTALL/bin/clv3000-dns"
 
   desktop-files:
     plugin: dump

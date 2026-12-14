@@ -64,6 +64,20 @@ impl Preset {
             .into_iter()
             .find(|preset| preset.nameserver() == ip)
     }
+
+    /// 配置/服务协议里的稳定键（`fast` / `daily` / `strict`）。
+    /// 只用于我们自己的文件与 JSON，不面向用户展示。
+    pub fn key(self) -> &'static str {
+        match self {
+            Preset::Fast => "fast",
+            Preset::Daily => "daily",
+            Preset::Strict => "strict",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Preset::ALL.into_iter().find(|preset| preset.key() == key)
+    }
 }
 
 /// 从 `/etc/resolv.conf` 读出来的真实状态。
@@ -162,7 +176,49 @@ fn find_pkexec() -> Option<PathBuf> {
 }
 
 /// 读取真实 DNS 状态。只读文件，不 spawn、不修改任何东西。
+///
+/// 服务已安装且存活时以服务写的状态文件为准（后端感知、能反映 Enforce 的
+/// 冲突）；否则退回直接读 `/etc/resolv.conf`——老版本、非 systemd 系统以及
+/// 服务刚崩溃但 DNS 仍然生效的情况都靠这条路径。
 pub fn read_snapshot(path: &Path) -> Snapshot {
+    if crate::dnsd::installed()
+        && let Some(report) = crate::dnsd::read_status(&crate::paths::dns_status())
+        && report.is_live()
+    {
+        return Snapshot {
+            status: status_from_report(&report),
+            symlink: false,
+        };
+    }
+    read_file_snapshot(path)
+}
+
+/// 把服务状态映射成 UI 使用的 [`DnsStatus`]。
+pub fn status_from_report(report: &crate::dnsd::StatusReport) -> DnsStatus {
+    let nameservers = report.nameservers.clone();
+    match report.state.as_str() {
+        "on" => match report.desired_preset() {
+            Some(preset) => DnsStatus::Active {
+                preset,
+                nameservers,
+            },
+            None => DnsStatus::Unknown {
+                message: "SecureNet reported an unknown preset.".to_string(),
+            },
+        },
+        "off" => DnsStatus::Disabled { nameservers },
+        "conflict" => DnsStatus::Mixed { nameservers },
+        _ => DnsStatus::Unknown {
+            message: report
+                .message
+                .clone()
+                .unwrap_or_else(|| "SecureNet could not apply the DNS change.".to_string()),
+        },
+    }
+}
+
+/// 直接读 `/etc/resolv.conf` 的老路径（服务不可用/未安装时使用）。
+pub fn read_file_snapshot(path: &Path) -> Snapshot {
     let symlink = std::fs::symlink_metadata(path)
         .map(|meta| meta.file_type().is_symlink())
         .unwrap_or(false);
@@ -261,7 +317,7 @@ pub fn manual_disable_command(path: &Path) -> String {
     format!("sudo /bin/sh -c {}", sh_quote(&disable_script(path)))
 }
 
-fn backup_path(path: &Path) -> PathBuf {
+pub fn backup_path(path: &Path) -> PathBuf {
     let mut os = path.as_os_str().to_os_string();
     os.push(BACKUP_SUFFIX);
     PathBuf::from(os)
@@ -345,7 +401,11 @@ fn disable_script(path: &Path) -> String {
     )
 }
 
-fn elevate(script: String, display: String, privilege: &Privilege) -> Result<CommandPlan, String> {
+pub(crate) fn elevate(
+    script: String,
+    display: String,
+    privilege: &Privilege,
+) -> Result<CommandPlan, String> {
     if privilege.is_root {
         return Ok(CommandPlan::new(
             PathBuf::from("/bin/sh"),
@@ -454,6 +514,54 @@ mod tests {
             Preset::Daily.nameserver()
         ));
         assert_eq!(status.active_preset(), Some(Preset::Daily));
+    }
+
+    #[test]
+    fn service_report_maps_to_ui_status() {
+        use crate::dnsd::{STATUS_SCHEMA, StatusReport};
+
+        let report = |state: &str, desired: &str, nameservers: &[&str], message: Option<&str>| {
+            StatusReport {
+                schema: STATUS_SCHEMA,
+                pid: 1,
+                version: "test".to_string(),
+                updated_unix: 0,
+                desired: desired.to_string(),
+                state: state.to_string(),
+                backend: Some("systemd-resolved".to_string()),
+                nameservers: nameservers.iter().map(|ip| ip.to_string()).collect(),
+                pending: 0,
+                message: message.map(str::to_string),
+            }
+        };
+
+        assert_eq!(
+            status_from_report(&report("on", "daily", &["114.114.114.119"], None)),
+            DnsStatus::Active {
+                preset: Preset::Daily,
+                nameservers: vec!["114.114.114.119".to_string()],
+            }
+        );
+        assert_eq!(
+            status_from_report(&report("off", "off", &["8.8.8.8"], None)),
+            DnsStatus::Disabled {
+                nameservers: vec!["8.8.8.8".to_string()],
+            }
+        );
+        // 服务报告冲突（例如 VPN 混入别的 DNS）必须是 Mixed，不能是 Active。
+        assert!(matches!(
+            status_from_report(&report(
+                "conflict",
+                "daily",
+                &["114.114.114.119", "8.8.8.8"],
+                None
+            )),
+            DnsStatus::Mixed { .. }
+        ));
+        assert!(matches!(
+            status_from_report(&report("error", "daily", &[], Some("boom"))),
+            DnsStatus::Unknown { message } if message == "boom"
+        ));
     }
 
     #[test]

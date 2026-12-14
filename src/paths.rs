@@ -525,6 +525,39 @@ pub fn realtime_service_unit() -> PathBuf {
     PathBuf::from("/etc/systemd/system/clv3000-clamonacc.service")
 }
 
+// ───────────────────────── SecureNet DNS 服务 ─────────────────────────
+
+/// SecureNet 的 systemd unit。由 GUI 首次开启时以 root 写入。
+pub fn dns_service_unit() -> PathBuf {
+    PathBuf::from("/etc/systemd/system/clv3000-dns.service")
+}
+
+/// SecureNet 的「用户意图」：用户选了哪个预设。root 拥有，只能经提权助手写入。
+pub fn dns_config() -> PathBuf {
+    PathBuf::from("/etc/clv3000/dns.toml")
+}
+
+/// 服务写给 GUI 的实际状态快照。放 tmpfs，重启后自然失效。
+pub fn dns_status() -> PathBuf {
+    PathBuf::from("/run/clv3000/dns-status.json")
+}
+
+/// osdns 的 journal / 锁状态。必须 root 拥有，不能放用户可写目录。
+pub fn dns_state_dir() -> PathBuf {
+    PathBuf::from("/var/lib/clv3000/osdns")
+}
+
+/// 安装到 root 目录里的 DNS 服务二进制（与 `clv3000-agent` 的
+/// `/usr/lib/clv3000/clv3000-agent` 同一布局）。
+pub fn dns_binary() -> PathBuf {
+    PathBuf::from("/usr/lib/clv3000/clv3000-dns")
+}
+
+/// DNS 服务日志。root 写、用户只读。
+pub fn dns_log() -> PathBuf {
+    PathBuf::from("/var/log/clv3000/dnsd.log")
+}
+
 /// 系统 clamd 的 socket：先看发行版惯例位置，再解析 `/etc/clamav/clamd.conf`
 /// 里的 `LocalSocket`（有些发行版会改到 `/run/clamd.<user>/`）。
 pub fn system_clamd_socket() -> Option<PathBuf> {

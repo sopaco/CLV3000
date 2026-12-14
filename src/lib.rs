@@ -15,6 +15,7 @@ pub mod autostart;
 pub mod clamav_info;
 pub mod cli;
 pub mod config;
+pub mod dnsd;
 pub mod folder_picker;
 pub mod freshclam;
 pub mod icon_data;

@@ -341,6 +341,12 @@ impl App {
         if scanning {
             ctx.request_repaint_after(Duration::from_millis(if visible { 250 } else { 500 }));
         }
+        // SecureNet 页开着时跟随 DNS 服务的实时状态：VPN/DHCP 换掉 DNS 后，
+        // 界面必须显示"部分生效/失败"，不能停在进入页面时的快照。
+        if self.core.page == Page::SecureNet {
+            self.core.securenet.tick();
+            ctx.request_repaint_after(crate::app::core::REFRESH_INTERVAL);
+        }
         // 安装进行中持续重绘，及时把 apt 的日志刷到弹窗里。
         if self.core.virus_db.is_installing() {
             ctx.request_repaint_after(Duration::from_millis(120));

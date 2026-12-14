@@ -2,6 +2,8 @@
 name = "clv3000"
 version = "0.7.9"
 edition = "2024"
+# osdns（SecureNet DNS 服务）要求 1.95+；项目本身也用到了 2024 edition。
+rust-version = "1.95"
 # `cargo run` / `cargo build` 默认产出 GUI；代理用 `--bin clv3000-agent` 单独构建。
 default-run = "clv3000"
 
@@ -19,6 +21,9 @@ image = { version = "0.25.10", default-features = false, features = ["png"] }
 libc = "0.2"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0"
+# 系统 DNS 的事务化读写（systemd-resolved / NetworkManager / openresolv /
+# resolv.conf）。只在 `clv3000-dns` 这个 root 小服务里使用，见 `src/dnsd.rs`。
+osdns = "0.3.1"
 sysinfo = "0.39.6"
 toml = "1.1.4"
 walkdir = "2.5.0"
@@ -28,6 +33,9 @@ walkdir = "2.5.0"
 # snapshot：把渲染结果落盘成图片做视觉回归（CPU 光栅化，不需要 wGPU/GPU）。
 [dev-dependencies]
 egui_kittest = { version = "0.36.1", default-features = false, features = ["snapshot"] }
+# 内存 DNS 后端 + 故障注入：让 `dnsd` 的状态机（apply/update/restore）无需 root
+# 也能测试，不碰测试机的真实 resolv.conf。
+osdns = { version = "0.3.1", features = ["test-util"] }
 
 # 老机器优先：release 构建体积/内存优化
 [profile.release]

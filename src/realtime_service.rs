@@ -195,41 +195,7 @@ pub fn unit_text(agent: &Path) -> String {
 /// 不可被其他人写。开发构建（`target/{debug,release}`）满足这些条件；`/tmp`
 /// 之类世界可写的目录会被拒绝。
 pub fn verify_agent_source(src: &Path) -> Result<(), String> {
-    use std::os::unix::fs::MetadataExt;
-    if !src.is_absolute() {
-        return Err(format!(
-            "refusing to install agent from a relative path: {}",
-            src.display()
-        ));
-    }
-    let meta = std::fs::symlink_metadata(src)
-        .map_err(|e| format!("could not inspect {}: {e}", src.display()))?;
-    if !meta.file_type().is_file() {
-        return Err(format!(
-            "agent source is not a regular file: {}",
-            src.display()
-        ));
-    }
-    // SAFETY: geteuid 无参数、无副作用。
-    let euid = unsafe { libc::geteuid() };
-    if meta.uid() != 0 && meta.uid() != euid {
-        return Err(format!(
-            "agent source is owned by uid {}, expected root or the current user",
-            meta.uid()
-        ));
-    }
-    let parent = src
-        .parent()
-        .ok_or_else(|| format!("agent source has no parent directory: {}", src.display()))?;
-    let parent_meta = std::fs::metadata(parent)
-        .map_err(|e| format!("could not inspect {}: {e}", parent.display()))?;
-    if parent_meta.mode() & 0o002 != 0 {
-        return Err(format!(
-            "refusing to install agent from a world-writable directory: {}",
-            parent.display()
-        ));
-    }
-    Ok(())
+    crate::system_setup::verify_install_source(src, "agent")
 }
 
 /// `agent_src` 是本次要安装到 `/usr/lib/clv3000/clv3000-agent` 的可执行文件。
@@ -472,7 +438,9 @@ fn shell_quote(value: &str) -> String {
 
 /// 用 base64 把内容嵌进 root shell 脚本：路径里的引号、换行、`$()` 都不会被
 /// shell 解释。写入后固定 0644/root:root，用户可读但不可改。
-fn write_file_script(path: &Path, content: &[u8]) -> String {
+///
+/// SecureNet 的 DNS 服务也用它写 `/etc/clv3000/dns.toml` 与 unit。
+pub(crate) fn write_file_script(path: &Path, content: &[u8]) -> String {
     format!(
         "printf %s '{payload}' | /usr/bin/base64 -d > {path}\n\
          /usr/bin/chmod 0644 {path}\n\

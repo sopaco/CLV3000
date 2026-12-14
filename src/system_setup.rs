@@ -448,6 +448,52 @@ pub fn is_apt_managed(path: &Path) -> bool {
         .any(|prefix| path.starts_with(prefix))
 }
 
+/// 校验准备安装到 root 目录的可执行文件。
+///
+/// 脚本以 root 运行 `install`，源路径若在他人可写的目录里，攻击者可以在校验
+/// 与复制之间把原件换掉，等于把任意代码装成 root 服务。
+///
+/// 只要求：绝对路径、常规文件（非符号链接）、属主是 root 或当前用户、父目录
+/// 不可被其他人写。开发构建（`target/{debug,release}`）满足这些条件；`/tmp`
+/// 之类世界可写的目录会被拒绝。
+pub fn verify_install_source(src: &Path, label: &str) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    if !src.is_absolute() {
+        return Err(format!(
+            "refusing to install {label} from a relative path: {}",
+            src.display()
+        ));
+    }
+    let meta = std::fs::symlink_metadata(src)
+        .map_err(|e| format!("could not inspect {}: {e}", src.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "{label} source is not a regular file: {}",
+            src.display()
+        ));
+    }
+    // SAFETY: geteuid 无参数、无副作用。
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != 0 && meta.uid() != euid {
+        return Err(format!(
+            "{label} source is owned by uid {}, expected root or the current user",
+            meta.uid()
+        ));
+    }
+    let parent = src
+        .parent()
+        .ok_or_else(|| format!("{label} source has no parent directory: {}", src.display()))?;
+    let parent_meta = std::fs::metadata(parent)
+        .map_err(|e| format!("could not inspect {}: {e}", parent.display()))?;
+    if parent_meta.mode() & 0o002 != 0 {
+        return Err(format!(
+            "refusing to install {label} from a world-writable directory: {}",
+            parent.display()
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn is_root() -> bool {
     // SAFETY: geteuid 只读当前进程的有效 UID，无参数、无副作用。
     unsafe { libc::geteuid() == 0 }

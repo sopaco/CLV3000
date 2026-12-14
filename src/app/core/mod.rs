@@ -10,7 +10,7 @@ mod virus_db;
 
 pub(crate) use crate::freshclam::UpdateOutcome;
 pub(crate) use scan_state::{ScanPageState, ScanPhase};
-pub(crate) use securenet::{SecureNetMessage, SecureNetState, status_headline};
+pub(crate) use securenet::{REFRESH_INTERVAL, SecureNetMessage, SecureNetState, status_headline};
 pub(crate) use settings_state::{
     PathListTarget, PendingPick, QuarantineConfirm, SettingsState, SettingsTab,
 };
