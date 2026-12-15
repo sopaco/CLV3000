@@ -350,6 +350,11 @@ pub(super) fn sidebar(ui: &mut egui::Ui, _ctx: &egui::Context, app: &mut App) {
             draw: |p, r, s| icons::database(p, r, s),
         },
         SidebarItem {
+            page: Page::AiAudit,
+            label: "AI Audit",
+            draw: |p, r, s| icons::spark(p, r, s),
+        },
+        SidebarItem {
             page: Page::History,
             label: "History",
             draw: |p, r, s| icons::clock(p, r, s),

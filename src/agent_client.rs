@@ -113,6 +113,62 @@ pub fn subscribe() -> Receiver<AgentEvent> {
     rx
 }
 
+/// 旧版本代理不认识新增的 AI 请求时，serde 会把 `unknown variant ...` 原样
+/// 塞回响应。GUI 在这里做一次自愈：干净地关掉旧代理（supervisor 对正常退出
+/// 也会退出），再从 GUI 同目录拉起新代理并重试一次。这样"升级了 GUI 但旧代理
+/// 还在跑"不需要用户手动 kill 进程。
+const STALE_AGENT_HINT: &str = "The background agent is an older build that does not support \
+     AI audits. Update CLV3000 (or run the agent binary that matches this GUI) and try again.";
+
+fn is_stale_agent_error(message: &str) -> bool {
+    message.contains("unknown variant")
+        && (message.contains("ProbeAi")
+            || message.contains("StartAiAudit")
+            || message.contains("CancelAiAudit"))
+}
+
+fn restart_stale_agent() -> Result<(), String> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    // 旧代理支持 Shutdown；supervisor 在 worker 正常退出（exit 0）后会一起退出，
+    // 不会把旧二进制再拉起来。
+    let _ = send(&Request::Shutdown);
+    let socket = paths::agent_socket();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if !socket.exists() && !socket_bound() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // supervisor 退出与 flock 释放有一小段窗口；第一次 ensure 可能抢不到锁。
+    ensure_running().or_else(|_| {
+        std::thread::sleep(Duration::from_millis(800));
+        ensure_running()
+    })
+}
+
+/// 发送 AI 相关请求；遇到旧代理时自动重启并重试一次。
+pub fn send_ai(request: &Request) -> Result<Response, String> {
+    match send(request) {
+        Ok(Response::Error(message)) | Ok(Response::Busy(message))
+            if is_stale_agent_error(&message) =>
+        {
+            restart_stale_agent()?;
+            match send(request) {
+                Ok(Response::Error(message)) | Ok(Response::Busy(message))
+                    if is_stale_agent_error(&message) =>
+                {
+                    Err(STALE_AGENT_HINT.to_string())
+                }
+                other => other,
+            }
+        }
+        other => other,
+    }
+}
+
 /// 确保代理在运行；没有就拉起同目录的 `clv3000-agent`。
 ///
 /// 用 `--supervise` 启动监督进程：代理之后崩溃/被杀会被它自动拉起来（见
@@ -247,5 +303,44 @@ pub fn realtime(
         Response::Ok => Ok(()),
         Response::Busy(msg) | Response::Error(msg) => Err(msg),
         Response::Status(_) => Ok(()),
+    }
+}
+
+/// 手动启动一次 AI 安全审计。未配置推理点时代理会返回可读的引导文案。
+pub fn start_ai_audit() -> Result<(), String> {
+    match send_ai(&Request::StartAiAudit)? {
+        Response::Ok => Ok(()),
+        Response::Busy(msg) | Response::Error(msg) => Err(msg),
+        Response::Status(_) => Ok(()),
+    }
+}
+
+pub fn cancel_ai_audit() {
+    let _ = send(&Request::CancelAiAudit);
+}
+
+/// 设置页「Test connection」：结果通过 `AgentEvent::AiProbeResult` 异步返回。
+pub fn probe_ai(config: clv3000_security_use::AiEngineConfig) -> Result<(), String> {
+    match send_ai(&Request::ProbeAi { config })? {
+        Response::Ok => Ok(()),
+        Response::Busy(msg) | Response::Error(msg) => Err(msg),
+        Response::Status(_) => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_stale_agent_errors_for_new_ai_requests() {
+        let probe = "bad request: unknown variant `ProbeAi`, expected one of `Ping`, `Status`";
+        let start = "bad request: unknown variant `StartAiAudit`, expected one of `Ping`";
+        assert!(is_stale_agent_error(probe));
+        assert!(is_stale_agent_error(start));
+        // 其它错误不能被误判成"旧代理"而触发重启。
+        assert!(!is_stale_agent_error("AI analysis is not configured yet"));
+        assert!(!is_stale_agent_error("unknown variant `Foo`"));
+        assert!(!is_stale_agent_error(""));
     }
 }

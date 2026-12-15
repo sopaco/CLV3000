@@ -1,5 +1,6 @@
 //! 设置页跨帧状态。
 
+use crate::config::AiOptions;
 use crate::folder_picker;
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
@@ -9,6 +10,8 @@ pub(crate) enum SettingsTab {
     Quarantine,
     Ignored,
     General,
+    /// AI 安全审计的推理点配置（OpenAI 兼容）。
+    Ai,
     Realtime,
     /// 应用 / 引擎 / 系统信息与项目链接（只读，放在最后）。
     About,
@@ -50,6 +53,14 @@ pub(crate) struct SettingsState {
     pub(crate) manual_entry: Option<(PathListTarget, String)>,
     /// 隔离区待确认的 `(条目下标, 动作)`；确认弹窗关闭后清空。
     pub(crate) quarantine_confirm: Option<(usize, QuarantineConfirm)>,
+    /// AI 设置的编辑草稿：`None` 表示尚未初始化，进入 tab 时从 config 复制。
+    /// 文本输入不能每帧直接写 config.toml，所以要有一个显式的 Save。
+    pub(crate) ai_draft: Option<AiOptions>,
+    pub(crate) ai_show_key: bool,
+    /// 「Test connection」的结果（异步探测完成后由代理事件填入）。
+    pub(crate) ai_probe: Option<Result<String, String>>,
+    /// 已经发出探测、还没收到结果。
+    pub(crate) ai_probe_pending: bool,
 }
 
 impl SettingsState {
@@ -61,6 +72,10 @@ impl SettingsState {
             picker: None,
             manual_entry: None,
             quarantine_confirm: None,
+            ai_draft: None,
+            ai_show_key: false,
+            ai_probe: None,
+            ai_probe_pending: false,
         }
     }
 

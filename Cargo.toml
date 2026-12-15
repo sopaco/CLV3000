@@ -9,6 +9,9 @@ default-run = "clv3000"
 
 [dependencies]
 blake3 = "1"   # 文件基因缓存：内容哈希，纯 Rust、跨平台、比 SHA-256 快很多
+# AI 安全审计引擎（adk-rust）：工具、预设指令与上下文注入都在这个 crate 里，
+# 主程序只消费它的类型与审计结果。
+clv3000-security-use = { path = "crates/clv3000-security-use" }
 directories = "6.0.0"
 # Linux 上 eframe 必须显式启用 x11 + wayland 两个后端：`default-features = false`
 # 会把它们一起关掉，窗口根本创建不出来。`links` 让 `egui::Hyperlink` /
@@ -36,6 +39,15 @@ egui_kittest = { version = "0.36.1", default-features = false, features = ["snap
 # 内存 DNS 后端 + 故障注入：让 `dnsd` 的状态机（apply/update/restore）无需 root
 # 也能测试，不碰测试机的真实 resolv.conf。
 osdns = { version = "0.3.1", features = ["test-util"] }
+
+# AI 审计引擎是独立 crate（adk-rust 的依赖图较重），用 workspace 组织；
+# 根包仍是 `clv3000`，GUI/代理/dns 三个二进制照常构建。
+[workspace]
+members = ["crates/clv3000-security-use"]
+# 默认成员包含新 crate：根目录 `cargo test` 也要跑 AI 引擎的单元测试，
+# 而不是只有显式 `-p` 才跑。
+default-members = [".", "crates/clv3000-security-use"]
+resolver = "3"
 
 # 老机器优先：release 构建体积/内存优化
 [profile.release]

@@ -1,6 +1,6 @@
-//! 设置页：五个 tab——General（应用级开关）、Real-time（实时监控）、
+//! 设置页：六个 tab——General（应用级开关）、AI（推理点配置）、Real-time（实时监控）、
 //! Quarantine（隔离区）、Ignored（忽略列表）和 About（版本 / 系统规格 / 链接）。
-//! 前两个是日常会调的开关，排在最前；隔离区/忽略列表是出事后才去翻的管理型内容，
+//! 日常会调的开关排在最前；隔离区/忽略列表是出事后才去翻的管理型内容，
 //! About 是只读信息页，放最后，且各自单独一页——两类条目字段和动作都不一样，
 //! 挤在同一页只能左右分栏，宽窗口下按钮被压到独立一行，留白很难看。
 //! 跟仪表盘/扫描页那种"内容居中"的视觉语言不同：这里是列表/开关为主的工具型
@@ -44,6 +44,10 @@ pub(super) fn settings_page(ui: &mut egui::Ui, app: &mut App) {
             app.core.settings.tab = SettingsTab::General;
         }
         ui.add_space(4.0);
+        if widgets::tab_button(ui, "AI", tab == SettingsTab::Ai) {
+            app.core.settings.tab = SettingsTab::Ai;
+        }
+        ui.add_space(4.0);
         if widgets::tab_button(ui, "Real-time", tab == SettingsTab::Realtime) {
             app.core.settings.tab = SettingsTab::Realtime;
         }
@@ -69,6 +73,7 @@ pub(super) fn settings_page(ui: &mut egui::Ui, app: &mut App) {
                 ui.set_width((ui.available_width() - widgets::PAGE_INSET).max(200.0));
                 match app.core.settings.tab {
                     SettingsTab::General => general_tab(ui, app),
+                    SettingsTab::Ai => ai_tab(ui, app),
                     SettingsTab::Realtime => realtime_tab(ui, app),
                     SettingsTab::Quarantine => quarantine_tab(ui, app),
                     SettingsTab::Ignored => ignored_tab(ui, app),
@@ -575,6 +580,208 @@ fn general_tab(ui: &mut egui::Ui, app: &mut App) {
 
 /// 带标题的分组卡片。标题在卡外（小号次级色），让"组"比"行"高一层级；
 /// 组与组之间留白大于组内行距，扫视时先分组再找开关。
+/// 「AI」tab：OpenAI 兼容推理点配置。
+///
+/// 文本字段不能每帧写 `config.toml`（会把磁盘写爆，也会让用户打字到一半被
+/// 代理读到半截 key），所以编辑先落在 `settings.ai_draft`，点 Save 才提交。
+/// 「Test connection」走代理异步探测：GUI 进程不直接发 HTTP 请求，保持
+/// "网络与引擎操作都在代理侧"的进程边界。
+fn ai_tab(ui: &mut egui::Ui, app: &mut App) {
+    let saved = app.core.config.ai.clone();
+    let mut draft = app
+        .core
+        .settings
+        .ai_draft
+        .clone()
+        .unwrap_or_else(|| saved.clone());
+    let env_fallback = draft.has_env_fallback();
+
+    settings_section(ui, "Reasoning endpoint", |ui| {
+        ui.label(
+            egui::RichText::new(
+                "CLV3000 sends the audit prompt and a compact evidence summary to an \
+                 OpenAI-compatible endpoint. No data leaves the machine until you run an audit.",
+            )
+            .color(colors::TEXT_SECONDARY)
+            .size(12.5),
+        );
+        ui.add_space(14.0);
+        ai_text_field(
+            ui,
+            "Base URL",
+            "https://host/v1",
+            &mut draft.base_url,
+            false,
+        );
+        ui.add_space(12.0);
+        ai_text_field(
+            ui,
+            "API key",
+            "sk-…",
+            &mut draft.api_key,
+            !app.core.settings.ai_show_key,
+        );
+        if ui
+            .checkbox(&mut app.core.settings.ai_show_key, "Show API key")
+            .changed()
+        {
+            // 仅切换可见性，不改变草稿。
+        }
+        ui.add_space(12.0);
+        ai_text_field(ui, "Model", "model-name", &mut draft.model, false);
+        ui.add_space(14.0);
+        row_divider(ui);
+        ui.add_space(14.0);
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    egui::RichText::new("Audit timeout")
+                        .color(colors::TEXT_PRIMARY)
+                        .size(13.0),
+                );
+                ui.label(
+                    egui::RichText::new(
+                        "Upper bound for one audit, including model reasoning and tool calls",
+                    )
+                    .color(colors::TEXT_SECONDARY)
+                    .small(),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add(
+                    egui::DragValue::new(&mut draft.timeout_minutes)
+                        .range(1..=60)
+                        .suffix(" min"),
+                );
+            });
+        });
+        if env_fallback {
+            ui.add_space(12.0);
+            ui.label(
+                egui::RichText::new(
+                    "Empty fields fall back to CLV3000_AI_URL / CLV3000_AI_K / \
+                     CLV3000_AI_MODELNAME from the agent's environment.",
+                )
+                .color(colors::TEXT_MUTED)
+                .small(),
+            );
+        }
+    });
+
+    settings_section(ui, "What the audit does", |ui| {
+        for line in [
+            "Runs only when you press Run audit — there is no background AI scanning.",
+            "Read-only tools inspect processes, sockets, autostart entries, cron, shell profiles, \
+             SUID files and file metadata.",
+            "ClamAV can be asked to scan a specific suspicious file, so signatures and reasoning \
+             complement each other.",
+            "The model cannot delete, quarantine or modify anything; you confirm each action in \
+             the audit result.",
+        ] {
+            ui.label(
+                egui::RichText::new(format!("• {line}"))
+                    .color(colors::TEXT_SECONDARY)
+                    .size(12.5),
+            );
+            ui.add_space(4.0);
+        }
+    });
+
+    // 先把最新草稿存回状态（即使没点 Save，切换 tab 后也不丢输入）。
+    app.core.settings.ai_draft = Some(draft.clone());
+
+    ui.horizontal(|ui| {
+        if widgets::primary_button(ui, "Save AI settings", icons::spark) {
+            let mut options = draft.clone();
+            options.base_url = options.base_url.trim().trim_end_matches('/').to_string();
+            options.api_key = options.api_key.trim().to_string();
+            options.model = options.model.trim().to_string();
+            options.timeout_minutes = options.timeout_minutes.clamp(1, 60);
+            app.core.config.ai = options.clone();
+            app.core.config.save();
+            app.core.settings.ai_draft = Some(options);
+            app.core.settings.ai_probe = None;
+            app.toast("AI settings saved");
+        }
+        ui.add_space(10.0);
+        if widgets::ghost_button(ui, "Test connection", false) {
+            match draft.clone().resolved() {
+                None => {
+                    app.core.settings.ai_probe_pending = false;
+                    app.core.settings.ai_probe = Some(Err(
+                        "Fill in the base URL, API key and model (or set the CLV3000_AI_* \
+                         environment variables) before testing."
+                            .to_string(),
+                    ));
+                }
+                Some(config) => {
+                    match crate::agent_client::ensure_running()
+                        .and_then(|()| crate::agent_client::probe_ai(config))
+                    {
+                        Ok(()) => {
+                            app.core.settings.ai_probe_pending = true;
+                            app.core.settings.ai_probe = None;
+                        }
+                        Err(error) => {
+                            app.core.settings.ai_probe_pending = false;
+                            app.core.settings.ai_probe = Some(Err(error));
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    ui.add_space(10.0);
+    if app.core.settings.ai_probe_pending {
+        ui.label(
+            egui::RichText::new("Contacting the endpoint…")
+                .color(colors::TEXT_MUTED)
+                .small(),
+        );
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(250));
+    } else if let Some(result) = app.core.settings.ai_probe.clone() {
+        match result {
+            Ok(message) => {
+                ui.label(egui::RichText::new(message).color(colors::GREEN).small());
+            }
+            Err(error) => {
+                ui.label(egui::RichText::new(error).color(colors::RED).small());
+            }
+        }
+    }
+
+    // 草稿与已保存配置不一致时给一个轻提示，避免用户以为已经生效。
+    // 用实时 config 比较（而不是进入函数时的快照），否则点完 Save 的这一帧
+    // 会短暂显示"Unsaved changes"。
+    if app.core.settings.ai_draft.as_ref() != Some(&app.core.config.ai) {
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new("Unsaved changes")
+                .color(colors::AMBER)
+                .small(),
+        );
+    }
+}
+
+/// AI 配置的单行文本框：标签 + 输入 + 可选密码遮罩。
+fn ai_text_field(ui: &mut egui::Ui, label: &str, hint: &str, value: &mut String, password: bool) {
+    ui.label(
+        egui::RichText::new(label)
+            .color(colors::TEXT_PRIMARY)
+            .size(13.0),
+    );
+    ui.add_space(4.0);
+    let mut edit = egui::TextEdit::singleline(value)
+        .hint_text(hint)
+        .desired_width(f32::INFINITY);
+    if password {
+        edit = edit.password(true);
+    }
+    ui.add(edit);
+}
+
 fn settings_section(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
     ui.label(
         egui::RichText::new(title)
@@ -1624,9 +1831,9 @@ mod tests {
     //! egui_kittest 驱动**真实**组件的 UI 测试（见 AGENTS.md「UI 代码验证流程」）。
 
     use super::{
-        RowAction, about_content, database_profile_row, day_label, ignored_row, next_run_label,
-        quarantine_confirm_modal, quarantine_row, realtime_status_row, realtime_tab,
-        scan_action_row, schedule_editor, settings_page,
+        RowAction, about_content, ai_tab, database_profile_row, day_label, ignored_row,
+        next_run_label, quarantine_confirm_modal, quarantine_row, realtime_status_row,
+        realtime_tab, scan_action_row, schedule_editor, settings_page,
     };
     use crate::app::App;
     use crate::app::core::{QuarantineConfirm, SettingsTab};
@@ -1636,6 +1843,53 @@ mod tests {
     use crate::localtime::Timestamp;
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
+
+    /// AI tab：三个字段与两个动作按钮必须在树上。这里不点 Save（会写真实
+    /// config.toml），也不点 Test connection（会走 IPC/网络）；保存与探测的
+    /// 分支由 `AiOptions` 单测和代理侧联调覆盖。
+    #[test]
+    fn ai_tab_renders_fields_and_actions() {
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(900.0, 800.0))
+            .with_max_steps(10)
+            .build_ui_state(
+                |ui, app: &mut Option<App>| {
+                    let app = app.get_or_insert_with(|| {
+                        let mut app = App::new(ui.ctx(), None);
+                        app.core.config = crate::config::AppConfig::default();
+                        app
+                    });
+                    ai_tab(ui, app);
+                },
+                None,
+            );
+        crate::theme::apply(&harness.ctx);
+        harness.run();
+
+        for label in [
+            "Base URL",
+            "API key",
+            "Model",
+            "Audit timeout",
+            "Save AI settings",
+            "Test connection",
+            "Show API key",
+        ] {
+            assert!(
+                harness.query_by_label(label).is_some(),
+                "AI 设置页缺少控件：{label}"
+            );
+        }
+        assert!(
+            harness
+                .query_by_label("No data leaves the machine until you run an audit.")
+                .is_some()
+                || harness
+                    .query_by_label_contains("No data leaves the machine until you run an audit.")
+                    .is_some(),
+            "应说明审计是手动触发、默认不外发数据"
+        );
+    }
 
     /// 病毒库档位选择器：三个 chip 都要在树上（读屏/键盘可达），点一下就要
     /// 返回新档位——这是"选中了但没生效"最容易出错的地方。只驱动纯渲染函数，

@@ -3,12 +3,14 @@
 //! 扫描/更新/实时防护的实际执行在 `clv3000-agent`；这里只保存 UI 状态，并把
 //! 代理事件流分发到对应页面。
 
+mod ai;
 mod scan_state;
 mod securenet;
 mod settings_state;
 mod virus_db;
 
 pub(crate) use crate::freshclam::UpdateOutcome;
+pub(crate) use ai::{AiAuditState, FindingAction};
 pub(crate) use scan_state::{ScanPageState, ScanPhase};
 pub(crate) use securenet::{REFRESH_INTERVAL, SecureNetMessage, SecureNetState, status_headline};
 pub(crate) use settings_state::{
@@ -40,6 +42,10 @@ pub(crate) struct AppCore {
     pub(crate) virus_db: VirusDbState,
     pub(crate) securenet: SecureNetState,
     pub(crate) settings: SettingsState,
+    /// AI 审计页面状态（进行中进度 + 最近一次报告）。
+    pub(crate) ai: AiAuditState,
+    /// 代理侧是否已解析出可用的 AI 配置（可能来自它的环境变量）。
+    pub(crate) ai_agent_configured: bool,
     /// 实时监控的只读视图：worker 在代理进程里，这里只镜像代理推送的快照。
     pub(crate) realtime: RealtimeView,
     /// 代理事件流（`Subscribe`）。GUI 退出时 receiver 被 drop，订阅线程随之结束。
@@ -60,6 +66,7 @@ impl AppCore {
         if config.prune_expired_ignores() {
             config.save();
         }
+        let ai_report = config.last_ai_audit.clone();
         Self {
             page: Page::Dashboard,
             config,
@@ -68,6 +75,8 @@ impl AppCore {
             virus_db: VirusDbState::new(),
             securenet: SecureNetState::new(),
             settings: SettingsState::new(),
+            ai: AiAuditState::new(ai_report),
+            ai_agent_configured: false,
             realtime: RealtimeView::new(),
             agent_events: Some(crate::agent_client::subscribe()),
             history_expanded: None,
@@ -162,6 +171,10 @@ impl AppCore {
             match event {
                 AgentEvent::Hello { status, realtime } => {
                     self.realtime.apply_snapshot(realtime);
+                    // 代理可能在上一次 GUI 运行期间启动/完成了 AI 审计：先按
+                    // Hello 恢复"进行中"状态，再用磁盘上的报告补齐结果。
+                    self.ai.apply_hello(status.ai_audit);
+                    self.ai_agent_configured = status.ai_configured;
                     // Hello 之前 GUI 可能已经读过一次配置（`AppCore::new`），
                     // 而代理在此期间可能写入了隔离记录/扫描历史。以磁盘为准
                     // 再同步一次，避免 GUI 的旧副本之后覆盖代理的写入。
@@ -248,6 +261,17 @@ impl AppCore {
                         toasts.push(format!("Protection file modified: {}", item.path));
                     }
                 }
+                AgentEvent::AiAudit { progress } => {
+                    self.ai.apply_progress(progress);
+                }
+                AgentEvent::AiAuditFinished { report } => {
+                    self.ai.apply_report(report);
+                    self.reload_config();
+                }
+                AgentEvent::AiProbeResult { result } => {
+                    self.settings.ai_probe_pending = false;
+                    self.settings.ai_probe = Some(result);
+                }
                 AgentEvent::Disconnected => {
                     // 与代理的连接断开意味着代理进程不在了，它拥有的扫描/更新
                     // 也随之中断：不要把界面永久卡在"进行中"。重连成功后
@@ -285,7 +309,22 @@ impl AppCore {
         if config.prune_expired_ignores() {
             config.save();
         }
+        self.ai.sync_report(config.last_ai_audit.clone());
         self.config = config;
+    }
+
+    /// 用户在 AI finding 卡片上确认的处置动作。成功后重新加载配置（隔离记录、
+    /// 忽略表与报告里的 findings 都由 `AppConfig::update` 落盘）。
+    pub(crate) fn run_ai_action(
+        &mut self,
+        index: usize,
+        action: FindingAction,
+    ) -> Result<String, String> {
+        let result = ai::apply_action(index, action, self.ai.report.as_ref());
+        if result.is_ok() {
+            self.reload_config();
+        }
+        result
     }
 }
 
@@ -305,6 +344,8 @@ mod tests {
             virus_db: VirusDbState::new(),
             securenet: SecureNetState::default(),
             settings: SettingsState::new(),
+            ai: AiAuditState::new(None),
+            ai_agent_configured: false,
             realtime: RealtimeView::default(),
             agent_events: None,
             history_expanded: None,

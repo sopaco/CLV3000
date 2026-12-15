@@ -4,6 +4,7 @@
 use crate::localtime::Timestamp;
 use crate::paths;
 use crate::scan::{ScanKind, ScanTrigger};
+use clv3000_security_use::{AiEngineConfig, AuditReport};
 use serde::{Deserialize, Serialize};
 
 /// 一次威胁发现的快照：隔离/忽略/文件被删后仍要留在历史里，供事后审计。
@@ -243,6 +244,83 @@ pub struct AppConfig {
     /// GUI 窗口尺寸/最大化状态。由 GUI 保存；代理不修改。
     #[serde(default)]
     pub window: WindowOptions,
+    /// AI 安全审计的推理点配置（OpenAI 兼容）。
+    #[serde(default)]
+    pub ai: AiOptions,
+    /// 最近一次 AI 审计结果。由代理写入；GUI 只读并在处置后更新 findings。
+    #[serde(default)]
+    pub last_ai_audit: Option<AuditReport>,
+}
+
+/// OpenAI 兼容推理点的用户配置。
+///
+/// 字段全部允许为空：空字段按 [`AiOptions::resolved`] 回落到
+/// `CLV3000_AI_URL` / `CLV3000_AI_K` / `CLV3000_AI_MODELNAME` 环境变量，
+/// 方便无 GUI 的测试与容器环境；三项都齐全才算配置完成。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiOptions {
+    #[serde(default)]
+    pub base_url: String,
+    /// API Key。config.toml 本身以 0600 落盘（见 `save_unlocked`）。
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub model: String,
+    /// 单次审计的超时（分钟）。默认 7 分钟：推理模型 + 多轮工具调用需要留余量。
+    #[serde(default = "default_ai_timeout_minutes")]
+    pub timeout_minutes: u32,
+}
+
+fn default_ai_timeout_minutes() -> u32 {
+    7
+}
+
+impl Default for AiOptions {
+    fn default() -> Self {
+        Self {
+            base_url: String::new(),
+            api_key: String::new(),
+            model: String::new(),
+            timeout_minutes: default_ai_timeout_minutes(),
+        }
+    }
+}
+
+impl AiOptions {
+    /// 解析出实际生效的推理点配置（配置字段优先，空字段用环境变量兜底）。
+    /// 三项齐全才返回 `Some`。
+    pub fn resolved(&self) -> Option<AiEngineConfig> {
+        let pick = |value: &str, key: &str| {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                trimmed.to_string()
+            } else {
+                std::env::var(key).unwrap_or_default().trim().to_string()
+            }
+        };
+        let config = AiEngineConfig {
+            base_url: pick(&self.base_url, "CLV3000_AI_URL"),
+            api_key: pick(&self.api_key, "CLV3000_AI_K"),
+            model: pick(&self.model, "CLV3000_AI_MODELNAME"),
+        }
+        .normalized();
+        config.is_complete().then_some(config)
+    }
+
+    /// GUI 提示用：当前进程环境里是否提供了完整的兜底变量。
+    pub fn has_env_fallback(&self) -> bool {
+        ["CLV3000_AI_URL", "CLV3000_AI_K", "CLV3000_AI_MODELNAME"]
+            .iter()
+            .all(|key| {
+                std::env::var(key)
+                    .map(|value| !value.trim().is_empty())
+                    .unwrap_or(false)
+            })
+    }
+
+    pub fn timeout_secs(&self) -> u64 {
+        u64::from(self.timeout_minutes.clamp(1, 60)) * 60
+    }
 }
 
 /// 窗口偏好：允许用户缩放/最大化，并在下次启动时恢复。
@@ -966,6 +1044,8 @@ impl Default for AppConfig {
             realtime: RealtimeOptions::default(),
             setup: SetupOptions::default(),
             window: WindowOptions::default(),
+            ai: AiOptions::default(),
+            last_ai_audit: None,
         }
     }
 }
@@ -997,6 +1077,8 @@ impl AppConfig {
         config.last_scheduled_scan = disk.last_scheduled_scan;
         config.last_update_check = disk.last_update_check;
         config.quarantined = disk.quarantined;
+        // AI 审计结果由代理写入；GUI 保存设置时不能把它覆盖回旧副本。
+        config.last_ai_audit = disk.last_ai_audit;
         config.save_unlocked();
     }
 
@@ -1834,5 +1916,42 @@ last_quick_scan = { time = { year = 2026, month = 1, day = 1, hour = 0, minute =
         }];
         assert!(config.suppresses_detection("/home/u/Downloads/a.zip", "Eicar-Test-Signature"));
         assert!(!config.suppresses_detection("/home/u/Downloads/a.zip", "Win.Trojan.Other-1"));
+    }
+
+    /// AI 配置：三项齐全才可用，base URL 末尾斜杠要去掉，超时按分钟换算。
+    #[test]
+    fn ai_options_resolve_and_normalize() {
+        let mut ai = AiOptions {
+            base_url: " https://example.test/v1/ ".to_string(),
+            api_key: "secret".to_string(),
+            model: "model-x".to_string(),
+            timeout_minutes: 3,
+        };
+        let resolved = ai.resolved().expect("三项齐全应可用");
+        assert_eq!(resolved.base_url, "https://example.test/v1");
+        assert_eq!(resolved.api_key, "secret");
+        assert_eq!(resolved.model, "model-x");
+        assert_eq!(ai.timeout_secs(), 180);
+
+        // 超时被夹在 1..=60 分钟，避免误填成 0 或一个不合理的超长值。
+        ai.timeout_minutes = 0;
+        assert_eq!(ai.timeout_secs(), 60);
+        ai.timeout_minutes = 999;
+        assert_eq!(ai.timeout_secs(), 3600);
+    }
+
+    /// 老配置没有 ai / last_ai_audit 字段时必须能正常反序列化。
+    #[test]
+    fn old_config_without_ai_fields_still_loads() {
+        // 用默认配置生成一份完整 TOML，再删掉新字段模拟旧版本文件。
+        let full = toml::to_string_pretty(&AppConfig::default()).expect("默认配置可序列化");
+        let mut value: toml::Value = toml::from_str(&full).expect("TOML 可解析");
+        let table = value.as_table_mut().expect("顶层是 table");
+        table.remove("ai");
+        table.remove("last_ai_audit");
+        let config: AppConfig = value.try_into().expect("老配置应能加载");
+        assert!(config.ai.base_url.is_empty());
+        assert_eq!(config.ai.timeout_minutes, default_ai_timeout_minutes());
+        assert!(config.last_ai_audit.is_none());
     }
 }

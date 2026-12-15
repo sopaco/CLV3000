@@ -24,6 +24,7 @@ pub(crate) enum Page {
     SecureNet,
     QuickScan,
     VirusDb,
+    AiAudit,
     FullScan,
     History,
     Settings,

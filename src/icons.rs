@@ -401,3 +401,22 @@ pub fn close(painter: &Painter, rect: Rect, stroke: Stroke) {
     painter.line_segment([map(rect, 0.2, 0.2), map(rect, 0.8, 0.8)], stroke);
     painter.line_segment([map(rect, 0.8, 0.2), map(rect, 0.2, 0.8)], stroke);
 }
+
+/// AI 审计图标：四角星（sparkle）。四角星比"大脑/机器人"更容易在小尺寸下
+/// 保持可辨识，也和现有线性图标的笔画重量一致。
+pub fn spark(painter: &Painter, rect: Rect, stroke: Stroke) {
+    let center = rect.center();
+    let radius = rect.width().min(rect.height()) * 0.5;
+    let inner = radius * 0.24;
+    let points = [
+        Pos2::new(center.x, center.y - radius),
+        Pos2::new(center.x + inner, center.y - inner),
+        Pos2::new(center.x + radius, center.y),
+        Pos2::new(center.x + inner, center.y + inner),
+        Pos2::new(center.x, center.y + radius),
+        Pos2::new(center.x - inner, center.y + inner),
+        Pos2::new(center.x - radius, center.y),
+        Pos2::new(center.x - inner, center.y - inner),
+    ];
+    painter.add(polyline(&points, stroke, true));
+}

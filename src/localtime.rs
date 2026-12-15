@@ -55,6 +55,14 @@ impl Timestamp {
         }
     }
 
+    /// 从 UNIX 秒数构造**本地**时间（分钟精度）。
+    ///
+    /// AI 审计报告只带 `i64` 时间戳（引擎 crate 不依赖本模块），展示时统一
+    /// 转成本地时间，与扫描历史的口径一致。时区/夏令时由 `localtime_r` 处理。
+    pub fn from_unix(secs: i64) -> Option<Self> {
+        imp::from_unix(secs)
+    }
+
     /// 渲染成「Today 09:12」/「08/08 09:12」这种展示文案，`today` 用于判断是否是当天。
     pub fn display_relative_to(&self, today: &Timestamp) -> String {
         if self.year == today.year && self.month == today.month && self.day == today.day {
@@ -121,6 +129,24 @@ mod imp {
                 hour: tm.tm_hour as u16,
                 minute: tm.tm_min as u16,
             }
+        }
+    }
+
+    pub fn from_unix(secs: i64) -> Option<Timestamp> {
+        let when: libc::time_t = secs as libc::time_t;
+        // SAFETY: 同上，`localtime_r` 只写调用方提供的 `tm`。
+        unsafe {
+            let mut tm: libc::tm = std::mem::zeroed();
+            if libc::localtime_r(&when, &mut tm).is_null() {
+                return None;
+            }
+            Some(Timestamp {
+                year: (tm.tm_year + 1900) as u16,
+                month: (tm.tm_mon + 1) as u16,
+                day: tm.tm_mday as u16,
+                hour: tm.tm_hour as u16,
+                minute: tm.tm_min as u16,
+            })
         }
     }
 }

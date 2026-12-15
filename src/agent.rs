@@ -21,6 +21,9 @@ use crate::paths;
 use crate::realtime::{self, Detection, RealtimeManager, SkipRecord, Status};
 use crate::scan::{self, IncompleteReason, ScanEvent, ScanKind, ScanTrigger, Threat};
 use crate::selfprotect::{RequestClass, TamperInfo};
+use clv3000_security_use::{
+    AiEngineConfig, AuditEnvironment, AuditOptions, AuditProgress, AuditReport, ProgressFn, ScanFn,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -87,6 +90,14 @@ pub enum Request {
         action: RealtimeAction,
         options: RealtimeOptions,
     },
+    /// 手动触发一次 AI 安全审计（配置从代理侧 config.toml/env 解析）。
+    StartAiAudit,
+    /// 取消正在运行的 AI 审计（工具预算与事件流两处检查）。
+    CancelAiAudit,
+    /// 设置页「Test connection」：用给定配置探测推理点是否可达。
+    ProbeAi {
+        config: AiEngineConfig,
+    },
     Shutdown,
 }
 
@@ -138,6 +149,15 @@ pub struct AgentStatus {
     /// 关键文件被外部改动的记录。GUI 连接时通过 `Hello` 拿到当前集合。
     #[serde(default)]
     pub tamper: Vec<TamperInfo>,
+    /// 正在运行的 AI 审计进度；`None` 表示空闲。GUI 重连后靠它恢复"进行中"状态。
+    #[serde(default)]
+    pub ai_audit: Option<AuditProgress>,
+    /// 代理侧是否解析出了可用的推理点配置。
+    ///
+    /// GUI 自己的进程环境不一定和代理相同（例如只在 shell 里 export 了
+    /// CLV3000_AI_*）：用它判断"能不能跑 AI"，避免误显示未配置引导。
+    #[serde(default)]
+    pub ai_configured: bool,
 }
 
 /// 实时监控的只读快照：代理是唯一持有 `RealtimeManager` 的进程，GUI 通过它
@@ -230,6 +250,18 @@ pub enum AgentEvent {
     /// 关键文件被外部改动（config / autostart / 二进制 / unit 等）。
     TamperDetected {
         items: Vec<TamperInfo>,
+    },
+    /// AI 审计进度（阶段/最近工具/已用工具次数）。
+    AiAudit {
+        progress: AuditProgress,
+    },
+    /// AI 审计完成（报告已写入 config.toml，GUI 随后会收到 ConfigChanged）。
+    AiAuditFinished {
+        report: AuditReport,
+    },
+    /// 设置页「Test connection」的结果。
+    AiProbeResult {
+        result: Result<String, String>,
     },
 }
 
@@ -425,6 +457,15 @@ fn signal_scan_children(signal: i32) {
 
 // ───────────────────────────── 代理状态机 ─────────────────────────────
 
+/// 一次进行中的 AI 审计：引擎在独立线程里跑，主循环只收进度/最终报告。
+struct ActiveAiAudit {
+    progress_rx: Receiver<AuditProgress>,
+    result_rx: Receiver<AuditReport>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// 最近一次进度（随 `Status`/`Hello` 发给刚连上的 GUI）。
+    latest: AuditProgress,
+}
+
 struct ActiveScan {
     kind: ScanKind,
     trigger: ScanTrigger,
@@ -478,6 +519,10 @@ struct Agent {
     tamper: Vec<TamperInfo>,
     /// 已经告警过的篡改项，避免每轮重复弹通知。
     tamper_seen: HashSet<String>,
+    /// 进行中的 AI 审计。
+    ai: Option<ActiveAiAudit>,
+    /// 进行中的推理点连通性探测（设置页「Test connection」）。
+    probe_rx: Option<Receiver<Result<String, String>>>,
     exit: bool,
 }
 
@@ -515,6 +560,8 @@ impl Agent {
             last_integrity_check: None,
             tamper,
             tamper_seen,
+            ai: None,
+            probe_rx: None,
             exit: false,
         }
     }
@@ -529,6 +576,7 @@ impl Agent {
             self.poll_version();
             self.poll_realtime();
             self.poll_integrity();
+            self.poll_ai();
             self.schedule_auto_tasks();
             if self.exit {
                 break;
@@ -673,7 +721,25 @@ impl Agent {
                 self.apply_realtime_action(action, &options);
                 Response::Ok
             }
+            Request::StartAiAudit => match self.start_ai_audit() {
+                Ok(()) => Response::Ok,
+                Err(err) => Response::Busy(err),
+            },
+            Request::CancelAiAudit => {
+                if let Some(ai) = &self.ai {
+                    ai.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                Response::Ok
+            }
+            Request::ProbeAi { config } => {
+                self.probe_ai(config);
+                Response::Ok
+            }
             Request::Shutdown => {
+                // 审计线程可能正在等推理端点；置位取消让它尽快退出。
+                if let Some(ai) = &self.ai {
+                    ai.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
                 self.exit = true;
                 Response::Ok
             }
@@ -721,13 +787,201 @@ impl Agent {
         subscribers.retain(|tx| tx.send(event.clone()).is_ok());
     }
 
-    fn status(&self) -> AgentStatus {
+    fn status(&mut self) -> AgentStatus {
+        // 先解析配置（会按需重读 config.toml），再构造快照，避免在结构体
+        // 字面量里同时持有 `config_cache` 的独占借用。
+        let ai_configured = self.config_cache.get().ai.resolved().is_some();
         AgentStatus {
             scanning: self.scan.as_ref().map(|scan| scan.current.clone()),
             update_running: self.update_rx.is_some(),
             db_version: self.db_version.clone(),
             engine_version: self.engine_version.clone(),
             tamper: self.tamper.clone(),
+            ai_audit: self.ai.as_ref().map(|ai| ai.latest.clone()),
+            ai_configured,
+        }
+    }
+
+    /// 启动一次 AI 审计。配置与上下文都在代理侧解析/采集，GUI 只发一条请求。
+    fn start_ai_audit(&mut self) -> Result<(), String> {
+        if self.ai.is_some() {
+            return Err("An AI audit is already running".to_string());
+        }
+        if self.scan.is_some() {
+            return Err(
+                "Wait for the current ClamAV scan to finish before running an AI audit".to_string(),
+            );
+        }
+        let config = self.config_cache.get().clone();
+        let Some(engine) = config.ai.resolved() else {
+            return Err(
+                "AI analysis is not configured yet. Open Settings → AI and fill in the \
+                        endpoint, API key and model."
+                    .to_string(),
+            );
+        };
+        let environment = self.ai_environment(&config);
+        let options = AuditOptions {
+            // 模型可能并行调用多个工具，预算是"软上限"：超出的调用会收到错误并
+            // 被要求立即 report_findings，不会无限消耗端点。
+            max_tool_calls: 10,
+            timeout_secs: config.ai.timeout_secs(),
+            max_findings: 12,
+            scan_file: Some(clamav_scan_callback(config.scan_options.database_profile)),
+            cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let cancel = options.cancelled.clone();
+        let (progress_tx, progress_rx) = channel();
+        let (result_tx, result_rx) = channel();
+        let progress: ProgressFn = std::sync::Arc::new(move |event| {
+            let _ = progress_tx.send(event);
+        });
+        std::thread::Builder::new()
+            .name("clv3000-ai-audit".to_string())
+            .spawn(move || {
+                let report =
+                    clv3000_security_use::run_blocking(engine, environment, options, progress);
+                let _ = result_tx.send(report);
+            })
+            .map_err(|e| format!("cannot start the AI audit thread: {e}"))?;
+        self.ai = Some(ActiveAiAudit {
+            progress_rx,
+            result_rx,
+            cancel,
+            latest: AuditProgress {
+                phase: "preparing".to_string(),
+                message: "Starting the audit…".to_string(),
+                tool_calls: 0,
+            },
+        });
+        log("AI audit started");
+        Ok(())
+    }
+
+    /// 设置页「Test connection」：探测线程的返回值下一轮轮询时广播给 GUI。
+    fn probe_ai(&mut self, config: AiEngineConfig) {
+        if self.probe_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        std::thread::Builder::new()
+            .name("clv3000-ai-probe".to_string())
+            .spawn(move || {
+                let _ = tx.send(clv3000_security_use::probe_blocking(config, 45));
+            })
+            .ok();
+        self.probe_rx = Some(rx);
+    }
+
+    /// 排空 AI 审计/探测的完成结果并广播。报告落盘由代理负责（GUI 只读）。
+    fn poll_ai(&mut self) {
+        let mut events = Vec::new();
+        let mut finished = None;
+        if let Some(ai) = &mut self.ai {
+            while let Ok(progress) = ai.progress_rx.try_recv() {
+                ai.latest = progress.clone();
+                events.push(AgentEvent::AiAudit { progress });
+            }
+            if let Ok(report) = ai.result_rx.try_recv() {
+                finished = Some(report);
+            }
+        }
+        for event in events {
+            self.broadcast(event);
+        }
+        if let Some(report) = finished {
+            self.ai = None;
+            let stored = report.clone();
+            AppConfig::update(|config| {
+                config.last_ai_audit = Some(stored);
+            });
+            log(&format!(
+                "AI audit finished: status={:?}, findings={}, tool_calls={}",
+                report.status,
+                report.findings.len(),
+                report.tool_calls
+            ));
+            self.broadcast(AgentEvent::AiAuditFinished { report });
+            self.broadcast(AgentEvent::ConfigChanged);
+        }
+
+        if let Some(rx) = self.probe_rx.take() {
+            match rx.try_recv() {
+                Ok(result) => self.broadcast(AgentEvent::AiProbeResult { result }),
+                Err(TryRecvError::Empty) => self.probe_rx = Some(rx),
+                Err(TryRecvError::Disconnected) => self.broadcast(AgentEvent::AiProbeResult {
+                    result: Err("the probe thread stopped unexpectedly".to_string()),
+                }),
+            }
+        }
+    }
+
+    /// 采集注入给模型的机器上下文（ClamAV 状态、历史扫描、忽略/隔离路径）。
+    fn ai_environment(&self, config: &AppConfig) -> AuditEnvironment {
+        let os = std::fs::read_to_string("/etc/os-release")
+            .ok()
+            .and_then(|text| {
+                text.lines()
+                    .find(|line| line.starts_with("PRETTY_NAME="))
+                    .map(|line| {
+                        line.trim_start_matches("PRETTY_NAME=")
+                            .trim_matches('"')
+                            .to_string()
+                    })
+            })
+            .unwrap_or_else(|| "unknown Linux".to_string());
+        let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let mut ignored_paths: Vec<String> = config
+            .ignored
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect();
+        ignored_paths.sort();
+        ignored_paths.dedup();
+        let mut quarantined_paths: Vec<String> = config
+            .quarantined
+            .iter()
+            .map(|entry| entry.original_path.clone())
+            .collect();
+        quarantined_paths.sort();
+        quarantined_paths.dedup();
+        let recent_realtime = config
+            .realtime_history
+            .iter()
+            .take(6)
+            .map(|item| format!("{} — {}", item.path, item.virus_name))
+            .collect();
+        let last_scan = config.scan_history.first().map(|record| {
+            format!(
+                "{:?} scan at {:02}/{:02} {:02}:{:02}, {} files, {} threats",
+                record.kind,
+                record.time.month,
+                record.time.day,
+                record.time.hour,
+                record.time.minute,
+                record.scanned_count,
+                record.threats_found
+            )
+        });
+        AuditEnvironment {
+            os,
+            kernel,
+            hostname,
+            current_user: std::env::var("USER").unwrap_or_else(|_| "unknown".to_string()),
+            clamav_engine: self.engine_version.clone(),
+            clamav_db: self.db_version.clone(),
+            clamav_db_age: config
+                .last_update_check
+                .map(|time| time.display_relative_to(&Timestamp::now())),
+            last_scan,
+            ignored_paths,
+            quarantined_paths,
+            recent_realtime,
         }
     }
 
@@ -1593,6 +1847,59 @@ fn update_check_due(last: Option<&Timestamp>, now: &Timestamp) -> bool {
     };
     let elapsed = now.stamp() - last.stamp();
     elapsed < 0 || elapsed >= AUTO_UPDATE_INTERVAL.as_secs() as i64
+}
+
+/// 给 AI 的 ClamAV 单文件扫描回调：复用代理自己的扫描引擎（文件基因缓存 +
+/// clamd/clamscan），与按需扫描保持同一套病毒库档位与错误口径。
+fn clamav_scan_callback(profile: crate::config::DatabaseProfile) -> ScanFn {
+    std::sync::Arc::new(move |path: &std::path::Path| {
+        let (tx, rx) = channel();
+        let cancel = crate::scan::new_cancel_flag();
+        crate::scan::engine::run(
+            crate::scan::PathSource::InMemory(vec![path.to_path_buf()]),
+            tx,
+            cancel,
+            false,
+            true,
+            profile,
+        );
+        let mut infected = None;
+        let mut incomplete = None;
+        let mut error = None;
+        let mut saw_result = false;
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                ScanEvent::FileScanned {
+                    infected: Some(name),
+                    ..
+                } => {
+                    infected = Some(name);
+                    saw_result = true;
+                }
+                ScanEvent::FileScanned {
+                    incomplete: Some(reason),
+                    ..
+                } => {
+                    incomplete = Some(reason);
+                    saw_result = true;
+                }
+                ScanEvent::FileScanned { .. } => saw_result = true,
+                ScanEvent::Error(message) => error = Some(message),
+                _ => {}
+            }
+        }
+        if let Some(name) = infected {
+            Ok(format!("INFECTED: {name}"))
+        } else if let Some(message) = error {
+            Err(format!("scan engine error: {message}"))
+        } else if let Some(reason) = incomplete {
+            Ok(format!("not fully scanned: {reason:?}"))
+        } else if saw_result {
+            Ok("clean: no signature matched".to_string())
+        } else {
+            Err("the scan engine produced no result".to_string())
+        }
+    })
 }
 
 fn respond(mut stream: &UnixStream, response: &Response) {

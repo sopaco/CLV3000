@@ -484,6 +484,99 @@ fn render_ui_preview() {
     analysis::probe_modal_center(&img);
     with_app(&mut harness, |app| app.core.virus_db.close_install());
 
+    // 10c. AI 审计 · 已完成报告（严重度分组 + 文件类风险才有的处置按钮）
+    with_app(&mut harness, |app| {
+        app.core.page = Page::AiAudit;
+        app.core.config.ai = crate::config::AiOptions {
+            base_url: "https://api.example.com/v1".to_string(),
+            api_key: "preview-key".to_string(),
+            model: "example-model".to_string(),
+            timeout_minutes: 7,
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        app.core.ai.report = Some(clv3000_security_use::AuditReport {
+            status: clv3000_security_use::AuditStatus::Completed,
+            summary: "No active intrusion was found. Three items deserve a closer look: a \
+                      freshly dropped script in /tmp, a global login hook that evaluates \
+                      generated output, and an unusual outbound session."
+                .to_string(),
+            findings: vec![
+                clv3000_security_use::Finding {
+                    id: "preview-file".to_string(),
+                    severity: clv3000_security_use::Severity::High,
+                    category: clv3000_security_use::Category::File,
+                    title: "Executable script dropped in /tmp".to_string(),
+                    detail: "The file was created minutes ago and starts with a shell shebang."
+                        .to_string(),
+                    evidence: vec![
+                        "mtime: 2 minutes ago".to_string(),
+                        "mode: 0775, uid 1000".to_string(),
+                    ],
+                    paths: vec!["/tmp/install.sh".to_string()],
+                    pids: Vec::new(),
+                    recommendation: "Quarantine the file unless you recognize it.".to_string(),
+                    action: clv3000_security_use::SuggestedAction::QuarantineFile,
+                },
+                clv3000_security_use::Finding {
+                    id: "preview-config".to_string(),
+                    severity: clv3000_security_use::Severity::Medium,
+                    category: clv3000_security_use::Category::Config,
+                    title: "Login profile evaluates generated output".to_string(),
+                    detail: "A profile.d script runs eval on the output of a helper binary."
+                        .to_string(),
+                    evidence: vec!["eval $(/usr/bin/locale-check C.UTF-8)".to_string()],
+                    paths: vec!["/etc/profile.d/01-locale-fix.sh".to_string()],
+                    pids: Vec::new(),
+                    recommendation: "Verify the helper binary belongs to the distribution."
+                        .to_string(),
+                    action: clv3000_security_use::SuggestedAction::None,
+                },
+                clv3000_security_use::Finding {
+                    id: "preview-process".to_string(),
+                    severity: clv3000_security_use::Severity::Low,
+                    category: clv3000_security_use::Category::Process,
+                    title: "Unusual outbound session from a user process".to_string(),
+                    detail: "A background helper keeps an established connection to an \
+                             uncommon port."
+                        .to_string(),
+                    evidence: vec![
+                        "tcp 10.0.0.5:51234 -> 203.0.113.9:8443 ESTABLISHED".to_string(),
+                    ],
+                    paths: Vec::new(),
+                    pids: vec![4242],
+                    recommendation: "Confirm the process is expected.".to_string(),
+                    action: clv3000_security_use::SuggestedAction::None,
+                },
+            ],
+            model: "example-model".to_string(),
+            tool_calls: 9,
+            elapsed_secs: 96.0,
+            started_unix: now - 96,
+            finished_unix: now,
+            error: None,
+        });
+    });
+    settle(&mut harness);
+    let img = save(&mut harness, "10c-ai-audit-report");
+    analysis::ascii_preview("10c-ai-audit-report", &img);
+
+    // 10d. AI 审计 · 进行中（进度卡 + 取消）
+    with_app(&mut harness, |app| {
+        app.core.ai.running = true;
+        app.core.ai.started_at = Some(Instant::now() - Duration::from_secs(45));
+        app.core.ai.progress = clv3000_security_use::AuditProgress {
+            phase: "tool".to_string(),
+            message: "Running list_persistence…".to_string(),
+            tool_calls: 6,
+        };
+    });
+    settle(&mut harness);
+    let img = save(&mut harness, "10d-ai-audit-running");
+    analysis::ascii_preview("10d-ai-audit-running", &img);
+
     // 11. 设置页 · 隔离区（按日期分组：今天两条共用一个标题，昨天单独一组；
     //     条目行内不再显示日期）
     with_app(&mut harness, |app| {
