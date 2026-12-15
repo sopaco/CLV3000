@@ -73,7 +73,7 @@ Layers (top-down):
 
 …
 ## Tech Stack
-- **Language/build**: Rust `edition = "2024"`, `version 0.7.9`, `rust-version = "1.95"` (required by `osdns`); `build.rs` injects `CLV3000_BUILD_COMMIT` (short git hash, `unknown` without `.git`). Workspace members: root package + `crates/clv3000-security-use` (`default-members` includes both, so root `cargo test` runs AI engine tests).
+- **Language/build**: Rust `edition = "2024"`, `version 1.3.1`, `rust-version = "1.95"` (required by `osdns`); `build.rs` injects `CLV3000_BUILD_COMMIT` (short git hash, `unknown` without `.git`). Workspace members: root package + `crates/clv3000-security-use` (`default-members` includes both, so root `cargo test` runs AI engine tests).
 - **GUI**: `eframe 0.36.1` (`glow`, `links`, `x11` + `wayland`), `egui 0.36.1`; no native title bar; `image 0.25`.
 - **Serialization/config**: `serde` + `serde_json` (line JSON IPC, DNS status file), `toml 1.1` (`config.toml`, `rtwatch.toml`, `dns.toml`); new fields always `#[serde(default)]`.
 - **Traversal/hashing**: `walkdir 2.5`, `blake3 1` (content "file gene", quarantine names, keyed MAC).

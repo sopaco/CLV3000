@@ -9,7 +9,7 @@
 #
 # 可覆盖的环境变量：
 #   VERSION          覆盖 Cargo.toml 里的版本号
-#   DEB_REVISION     Debian 修订号，默认 1（最终版本形如 0.7.8-1）
+#   DEB_REVISION     Debian 修订号，默认 1（最终版本形如 1.3.1-1）
 #   DEB_ARCH         覆盖架构（默认 dpkg --print-architecture）
 #   DEB_MAINTAINER   维护者信息（默认取 git config，再退到占位值）
 #   DEB_HOMEPAGE     可选 Homepage 字段
@@ -43,7 +43,7 @@ CLV3000 .deb 打包脚本（Debian / Ubuntu）
 
 可覆盖的环境变量：
   VERSION          覆盖 Cargo.toml 里的版本号
-  DEB_REVISION     Debian 修订号，默认 1（最终版本形如 0.7.8-1）
+  DEB_REVISION     Debian 修订号，默认 1（最终版本形如 1.3.1-1）
   DEB_ARCH         覆盖架构（默认 dpkg --print-architecture）
   DEB_MAINTAINER   维护者信息（默认取 git config，再退到占位值）
   DEB_HOMEPAGE     可选 Homepage 字段
