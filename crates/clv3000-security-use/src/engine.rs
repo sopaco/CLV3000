@@ -113,6 +113,7 @@ async fn run_async(
         phase: "preparing".to_string(),
         message: "Preparing the audit…".to_string(),
         tool_calls: 0,
+        steps: Vec::new(),
     });
 
     let shared = Arc::new(AuditShared::new(
@@ -216,11 +217,7 @@ async fn run_async(
         }
     };
 
-    progress(AuditProgress {
-        phase: "thinking".to_string(),
-        message: "Analyzing the system…".to_string(),
-        tool_calls: 0,
-    });
+    shared.emit("thinking", "Analyzing the system…");
 
     let timeout = Duration::from_secs(options.timeout_secs.clamp(30, 1_800));
     // 取消要区分「事件流自然结束」与「用户取消」：只 break 循环会让 select 的
@@ -253,13 +250,29 @@ async fn run_async(
             {
                 provider_error = Some(message);
             }
+            // adk 默认 SSE 模式会把流式分片也作为事件吐出（partial=true），
+            // 每片只有几个字。只认每轮收尾那条完整事件，否则时间线会被
+            // "I / will / check / the …" 这样的碎片刷屏。
+            if event.llm_response.partial {
+                continue;
+            }
             if let Some(content) = &event.llm_response.content {
+                let mut turn_text = String::new();
                 for part in &content.parts {
                     if let Part::Text { text } = part
                         && !text.trim().is_empty()
                     {
-                        last_text = text.clone();
+                        if !turn_text.is_empty() {
+                            turn_text.push('\n');
+                        }
+                        turn_text.push_str(text);
                     }
+                }
+                if !turn_text.trim().is_empty() {
+                    last_text = turn_text.clone();
+                    // 模型这一轮的可见文本压成一条"推理"步骤：用户能看到它
+                    // 正在往哪个方向查，而不是只有一个笼统的进度条。
+                    shared.note_reasoning(&turn_text);
                 }
             }
         }
@@ -342,15 +355,14 @@ async fn run_async(
         ),
     };
 
-    progress(AuditProgress {
-        phase: "done".to_string(),
-        message: match status {
-            AuditStatus::Completed => "Audit complete".to_string(),
-            AuditStatus::Failed => "Audit failed".to_string(),
-            AuditStatus::Cancelled => "Audit cancelled".to_string(),
+    shared.emit(
+        "done",
+        match status {
+            AuditStatus::Completed => "Audit complete",
+            AuditStatus::Failed => "Audit failed",
+            AuditStatus::Cancelled => "Audit cancelled",
         },
-        tool_calls,
-    });
+    );
 
     AuditReport {
         status,

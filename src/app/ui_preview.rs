@@ -21,6 +21,7 @@ use crate::localtime::Timestamp;
 use crate::scan::{ScanKind, Threat};
 use crate::sysmon::ResourceSample;
 use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -563,16 +564,54 @@ fn render_ui_preview() {
     let img = save(&mut harness, "10c-ai-audit-report");
     analysis::ascii_preview("10c-ai-audit-report", &img);
 
-    // 10d. AI 审计 · 进行中（进度卡 + 取消）
+    // 10d. AI 审计 · 进行中（spinner + 可展开的活动时间线 + 取消）
     with_app(&mut harness, |app| {
+        // 只显示进行中的卡片：上一份报告会把它挤到窗口外，看不清时间线。
+        app.core.ai.report = None;
         app.core.ai.running = true;
         app.core.ai.started_at = Some(Instant::now() - Duration::from_secs(45));
         app.core.ai.progress = clv3000_security_use::AuditProgress {
             phase: "tool".to_string(),
-            message: "Running list_persistence…".to_string(),
+            message: "Reviewing autostart and persistence entries…".to_string(),
             tool_calls: 6,
+            steps: vec![
+                clv3000_security_use::AuditStep {
+                    seq: 1,
+                    kind: clv3000_security_use::AuditStepKind::Reasoning,
+                    label: "Start from the baseline snapshot, then check outbound connections"
+                        .to_string(),
+                    status: clv3000_security_use::AuditStepStatus::Succeeded,
+                    input: None,
+                    output: Some(
+                        "The baseline shows 214 processes and 87 sockets. I'll look at \
+                         established outbound sessions first."
+                            .to_string(),
+                    ),
+                },
+                clv3000_security_use::AuditStep {
+                    seq: 2,
+                    kind: clv3000_security_use::AuditStepKind::Tool,
+                    label: "Review network connections".to_string(),
+                    status: clv3000_security_use::AuditStepStatus::Succeeded,
+                    input: Some("{\n  \"limit\": 150\n}".to_string()),
+                    output: Some("Reviewed 87 of 87 sockets".to_string()),
+                },
+                clv3000_security_use::AuditStep {
+                    seq: 3,
+                    kind: clv3000_security_use::AuditStepKind::Tool,
+                    label: "Review autostart and persistence entries".to_string(),
+                    status: clv3000_security_use::AuditStepStatus::Running,
+                    input: None,
+                    output: None,
+                },
+            ],
         };
     });
+    settle(&mut harness);
+    // 展开一条工具步骤：截图里同时呈现"默认一句话"和"点开看入参/输出"两种形态。
+    harness
+        .get_by_label_contains("Review network connections")
+        .click();
     settle(&mut harness);
     let img = save(&mut harness, "10d-ai-audit-running");
     analysis::ascii_preview("10d-ai-audit-running", &img);

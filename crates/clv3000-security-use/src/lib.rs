@@ -21,8 +21,8 @@ mod types;
 pub use engine::{AuditOptions, probe_blocking, run_blocking};
 pub use shared::{ProgressFn, ScanFn};
 pub use types::{
-    AiEngineConfig, AuditEnvironment, AuditProgress, AuditReport, AuditStatus, Category, Finding,
-    Severity, SuggestedAction,
+    AiEngineConfig, AuditEnvironment, AuditProgress, AuditReport, AuditStatus, AuditStep,
+    AuditStepKind, AuditStepStatus, Category, Finding, Severity, SuggestedAction,
 };
 
 /// GUI 侧处置前的最后一道保护：系统目录里的文件不允许「永久删除」建议

@@ -41,6 +41,7 @@ pub(in crate::app) fn ai_audit_page(ui: &mut egui::Ui, app: &mut App) {
                             phase: "preparing".to_string(),
                             message: "Starting the audit…".to_string(),
                             tool_calls: 0,
+                            steps: Vec::new(),
                         };
                     }
                     Err(error) => {
@@ -238,46 +239,158 @@ fn progress_card(ui: &mut egui::Ui, state: &AiAuditState) {
     card_frame().show(ui, |ui| {
         ui.set_min_width(ui.available_width());
         ui.horizontal(|ui| {
-            let (resp, painter) = ui.allocate_painter(Vec2::splat(34.0), egui::Sense::hover());
-            painter.rect_filled(resp.rect, crate::theme::radius::SM, colors::ACCENT_BLUE_BG);
-            icons::spark(
-                &painter,
-                resp.rect.shrink(8.0),
-                Stroke::new(1.8, colors::ACCENT_BLUE),
-            );
+            // 转圈进度：egui 自带的 Spinner 每帧请求重绘，节奏稳定；不再用
+            // 自绘横条假装知道总进度。
+            ui.add(egui::Spinner::new().size(28.0).color(colors::ACCENT_BLUE));
             ui.add_space(12.0);
             ui.vertical(|ui| {
                 title(ui, "Analyzing the system…");
-                muted(
-                    ui,
-                    &format!(
-                        "{} · {} tool call(s) · {}",
-                        phase_label(&state.progress.phase),
-                        state.progress.tool_calls,
-                        elapsed_label(state.elapsed_secs())
-                    ),
-                );
+                muted(ui, &progress_meta(state));
             });
         });
         ui.add_space(10.0);
-        muted(
-            ui,
-            if state.progress.message.is_empty() {
-                "Waiting for the first model response…"
-            } else {
-                state.progress.message.as_str()
-            },
-        );
-        ui.add_space(6.0);
-        // 进度条不假装知道总步数：用不确定态（来回扫动的填充）表达"正在进行"。
-        let width = ui.available_width();
-        let (bar, painter) = ui.allocate_painter(Vec2::new(width, 4.0), egui::Sense::hover());
-        let t = ui.input(|i| i.time) as f32;
-        let motion = (t * 0.6).sin() * 0.5 + 0.5;
-        let filled = bar.rect.shrink2(Vec2::new((width * 0.45) * motion, 0.0));
-        painter.rect_filled(bar.rect, 2.0, colors::BORDER);
-        painter.rect_filled(filled, 2.0, colors::ACCENT_BLUE);
+        ui.separator();
+        ui.add_space(8.0);
+        if state.progress.steps.is_empty() {
+            // 还没有第一条活动记录：用阶段文案兜底，避免空列表让人以为卡住。
+            muted(
+                ui,
+                if state.progress.message.is_empty() {
+                    "Waiting for the first step…"
+                } else {
+                    &state.progress.message
+                },
+            );
+            return;
+        }
+        // 时间线按发生顺序排列；每条都可展开看输入参数与输出摘要。
+        // 不套内层 ScrollArea：页面本身就是滚动容器，审计步骤多了直接往下长，
+        // 不用维护嵌套滚动的可视高度。
+        for step in &state.progress.steps {
+            step_row(ui, step);
+        }
     });
+}
+
+/// 标题右侧的副标题：阶段 + 已用时长 + 工具调用次数。
+fn progress_meta(state: &AiAuditState) -> String {
+    let calls = state.progress.tool_calls;
+    let calls = match calls {
+        1 => "1 tool call".to_string(),
+        other => format!("{other} tool calls"),
+    };
+    format!(
+        "{} · {calls} · {}",
+        phase_label(&state.progress.phase),
+        elapsed_label(state.elapsed_secs())
+    )
+}
+
+/// 一条活动记录：默认折叠成一句语意化标签，点开看工具入参与返回摘要。
+///
+/// 没有可展开内容的步骤（例如刚发起、入参为空且尚未返回的工具）只显示一行，
+/// 进行中的那一行带一个小转圈，用户能一眼看到"现在走到哪一步"。
+fn step_row(ui: &mut egui::Ui, step: &clv3000_security_use::AuditStep) {
+    use clv3000_security_use::{AuditStepKind, AuditStepStatus};
+    // 颜色区分"模型推理"与"工具取证"：推理是灰白的叙述句，工具是蓝色的动宾短语。
+    let color = match step.kind {
+        AuditStepKind::Reasoning => colors::TEXT_SECONDARY,
+        AuditStepKind::Tool => colors::ACCENT_BLUE,
+    };
+    let suffix = match step.status {
+        AuditStepStatus::Running => "…",
+        AuditStepStatus::Failed => " — failed",
+        AuditStepStatus::Succeeded => "",
+    };
+    let color = if step.status == AuditStepStatus::Failed {
+        colors::RED
+    } else {
+        color
+    };
+    let text = format!("{}{suffix}", step.label);
+    let running = step.status == AuditStepStatus::Running;
+    if step.input.is_none() && step.output.is_none() {
+        // 没有可展开的内容：只占一行，进行中时右侧带小转圈。
+        ui.horizontal(|ui| {
+            ui.add_space(ui.spacing().indent);
+            ui.add(egui::Label::new(egui::RichText::new(text).size(12.5).color(color)).truncate());
+            if running {
+                ui.add(egui::Spinner::new().size(13.0).color(colors::ACCENT_BLUE));
+            }
+        });
+        return;
+    }
+    let id = ui.make_persistent_id(("ai-step", step.seq));
+    let mut collapsing =
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false);
+    // 手搓 header 而不是 `CollapsingHeader::new`：默认实现把整行放在水平布局里，
+    // 长句会横向溢出；这里用可点击 + truncate 的 Label，窄窗口下自动省略号，
+    // 完整内容在展开区里看。
+    let header = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            collapsing.show_toggle_button(ui, egui::collapsing_header::paint_default_icon);
+            let response = ui.add(
+                egui::Label::new(egui::RichText::new(text.clone()).size(12.5).color(color))
+                    .truncate()
+                    // 只要点击、不要焦点：label 获得焦点会画一条下划线，
+                    // 看起来像超链接，和"展开一行日志"的语义不符。键盘用户
+                    // 仍可通过左侧三角按钮聚焦展开。
+                    .sense(egui::Sense::CLICK),
+            );
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, text.clone())
+            });
+            if running {
+                ui.add_space(6.0);
+                ui.add(egui::Spinner::new().size(13.0).color(colors::ACCENT_BLUE));
+            }
+            if response.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if response.clicked() {
+                collapsing.toggle(ui);
+            }
+            response
+        })
+        .response;
+    collapsing.show_body_indented(&header, ui, |ui| {
+        if let Some(input) = &step.input {
+            detail_block(ui, "Input", input);
+        }
+        if let Some(output) = &step.output {
+            detail_block(ui, "Output", output);
+        }
+    });
+}
+
+/// 折叠面板里的等宽详情块：JSON/长文本自动换行，不把卡片撑破。
+fn detail_block(ui: &mut egui::Ui, label: &str, text: &str) {
+    ui.add_space(4.0);
+    ui.label(
+        egui::RichText::new(label)
+            .size(11.0)
+            .strong()
+            .color(colors::TEXT_MUTED),
+    );
+    egui::Frame::default()
+        .fill(colors::BG_APP)
+        .corner_radius(crate::theme::radius::SM)
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            // 撑满可用宽度：短内容（如一句摘要）不会缩成一个孤零零的小方块。
+            ui.set_min_width(ui.available_width());
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(text)
+                        .monospace()
+                        .small()
+                        .color(colors::TEXT_SECONDARY),
+                )
+                .wrap(),
+            );
+        });
+    ui.add_space(4.0);
 }
 
 fn phase_label(phase: &str) -> &'static str {
@@ -726,11 +839,37 @@ mod tests {
         Harness<'static, AiAuditState>,
         Arc<Mutex<Vec<AiPageAction>>>,
     ) {
+        let (mut harness, actions) = build_harness(state, configured);
+        harness.run();
+        (harness, actions)
+    }
+
+    /// 运行中的页面里有 `Spinner`，它每帧都会请求重绘；`run()` 会一直跑到
+    /// "不再请求重绘"为止，因此必然撞上 max_steps。这里改成固定跑几帧。
+    fn animated_harness(
+        state: AiAuditState,
+        configured: bool,
+    ) -> (
+        Harness<'static, AiAuditState>,
+        Arc<Mutex<Vec<AiPageAction>>>,
+    ) {
+        let (mut harness, actions) = build_harness(state, configured);
+        harness.run_steps(6);
+        (harness, actions)
+    }
+
+    fn build_harness(
+        state: AiAuditState,
+        configured: bool,
+    ) -> (
+        Harness<'static, AiAuditState>,
+        Arc<Mutex<Vec<AiPageAction>>>,
+    ) {
         let actions: Arc<Mutex<Vec<AiPageAction>>> = Arc::new(Mutex::new(Vec::new()));
         let sink = actions.clone();
         let collected = Collected(actions.clone());
         // Harness 需要持有 state；动作收集用 Arc 共享，闭包里 extend。
-        let mut harness = Harness::builder()
+        let harness = Harness::builder()
             .with_size(egui::Vec2::new(900.0, 600.0))
             .with_max_steps(10)
             .build_ui_state(
@@ -741,7 +880,6 @@ mod tests {
                 state,
             );
         crate::theme::apply(&harness.ctx);
-        harness.run();
         (harness, sink)
     }
 
@@ -818,17 +956,68 @@ mod tests {
     }
 
     #[test]
-    fn running_state_shows_progress_and_cancel() {
+    fn running_state_shows_progress_timeline_and_cancel() {
+        use clv3000_security_use::{AuditStep, AuditStepKind, AuditStepStatus};
         let mut state = AiAuditState::new(None);
         state.apply_progress(AuditProgress {
             phase: "tool".to_string(),
-            message: "Running list_processes…".to_string(),
+            message: "Scan the running process list…".to_string(),
             tool_calls: 3,
+            steps: vec![
+                AuditStep {
+                    seq: 1,
+                    kind: AuditStepKind::Reasoning,
+                    label: "Start with the process list and listening sockets".to_string(),
+                    status: AuditStepStatus::Succeeded,
+                    input: None,
+                    output: Some("I'll start by checking processes and sockets.".to_string()),
+                },
+                AuditStep {
+                    seq: 2,
+                    kind: AuditStepKind::Tool,
+                    label: "Review network connections".to_string(),
+                    status: AuditStepStatus::Succeeded,
+                    input: Some("{\n  \"limit\": 150\n}".to_string()),
+                    output: Some("Reviewed 87 of 87 sockets".to_string()),
+                },
+                AuditStep {
+                    seq: 3,
+                    kind: AuditStepKind::Tool,
+                    label: "Scan the running process list".to_string(),
+                    status: AuditStepStatus::Running,
+                    input: None,
+                    output: None,
+                },
+            ],
         });
-        let (harness, _actions) = harness(state, true);
+        let (mut harness, _actions) = animated_harness(state, true);
         assert!(harness.query_by_label("Analyzing the system…").is_some());
-        assert!(harness.query_by_label("Running list_processes…").is_some());
         assert!(harness.query_by_label("Cancel").is_some());
+        assert!(
+            harness
+                .query_by_label_contains("Review network connections")
+                .is_some(),
+            "时间线里应出现语意化的工具步骤"
+        );
+        assert!(
+            harness
+                .query_by_label_contains("Start with the process list")
+                .is_some(),
+            "时间线里应出现推理步骤"
+        );
+
+        // 点开工具步骤：能看到入参与输出摘要。
+        harness
+            .get_by_label_contains("Review network connections")
+            .click();
+        harness.run_steps(6);
+        assert!(harness.query_by_label("Input").is_some());
+        assert!(harness.query_by_label("Output").is_some());
+        assert!(
+            harness
+                .query_by_label_contains("Reviewed 87 of 87 sockets")
+                .is_some()
+        );
     }
 
     #[test]

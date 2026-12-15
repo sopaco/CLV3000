@@ -852,6 +852,7 @@ impl Agent {
                 phase: "preparing".to_string(),
                 message: "Starting the audit…".to_string(),
                 tool_calls: 0,
+                steps: Vec::new(),
             },
         });
         log("AI audit started");

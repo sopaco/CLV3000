@@ -104,6 +104,7 @@ impl AiAuditState {
             phase: "done".to_string(),
             message: String::new(),
             tool_calls: self.progress.tool_calls,
+            steps: Vec::new(),
         };
         self.selected = None;
         self.confirm = None;
@@ -238,6 +239,7 @@ mod tests {
             phase: "tool".to_string(),
             message: "x".to_string(),
             tool_calls: 1,
+            steps: Vec::new(),
         });
         assert!(state.running);
         assert!(state.started_at.is_some());
@@ -245,6 +247,7 @@ mod tests {
             phase: "done".to_string(),
             message: "done".to_string(),
             tool_calls: 2,
+            steps: Vec::new(),
         });
         assert!(!state.running);
         assert!(state.started_at.is_none());
@@ -257,6 +260,7 @@ mod tests {
             phase: "tool".to_string(),
             message: "x".to_string(),
             tool_calls: 1,
+            steps: Vec::new(),
         });
         // 旧报告在磁盘上仍是"上一份完成结果"；同步它可以反映用户刚处置掉的
         // finding，而不会碰到进行中的新审计。
@@ -266,6 +270,7 @@ mod tests {
             phase: "done".to_string(),
             message: String::new(),
             tool_calls: 1,
+            steps: Vec::new(),
         });
         state.sync_report(None);
         assert!(state.report.is_none());

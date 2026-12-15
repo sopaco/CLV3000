@@ -1,11 +1,14 @@
-//! 工具运行期共享状态：预算、取消、findings 收集与进度上报。
+//! 工具运行期共享状态：预算、取消、findings、活动时间线与进度上报。
 //!
 //! 工具是异步闭包，但内部做的是阻塞的文件/`/proc` 读取，统一用
 //! `spawn_blocking` 执行；共享状态用原子量 + Mutex，避免在工具里再起线程。
+//!
+//! 「活动时间线」是给用户看的：每次工具调用/模型推理都追加一条 [`AuditStep`]，
+//! 进度事件携带整份快照（含步骤），GUI 重连后能从 `Status` 直接恢复。
 
-use crate::types::{AuditProgress, Finding};
+use crate::types::{AuditProgress, AuditStep, AuditStepKind, AuditStepStatus, Finding};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// ClamAV 单文件扫描回调：由代理进程注入（引擎不直接依赖主程序的 ClamAV 封装）。
@@ -28,6 +31,11 @@ pub(crate) struct AuditShared {
     /// 的提示。硬超时（tokio timeout）会直接中断推理请求，来不及把已发现的
     /// 风险落盘；软截止先逼模型交付结论。
     soft_deadline: Option<std::time::Instant>,
+    /// 活动时间线；`next_seq` 从 1 开始递增。
+    steps: Mutex<Vec<AuditStep>>,
+    next_seq: AtomicU64,
+    phase: Mutex<String>,
+    message: Mutex<String>,
     pub(crate) progress: ProgressFn,
     pub(crate) scan_file: Option<ScanFn>,
     pub(crate) cancelled: Arc<AtomicBool>,
@@ -50,6 +58,10 @@ impl AuditShared {
             tool_calls: AtomicUsize::new(0),
             max_tool_calls: max_tool_calls.max(1),
             soft_deadline,
+            steps: Mutex::new(Vec::new()),
+            next_seq: AtomicU64::new(0),
+            phase: Mutex::new("preparing".to_string()),
+            message: Mutex::new(String::new()),
             progress,
             scan_file,
             cancelled,
@@ -62,6 +74,130 @@ impl AuditShared {
 
     pub(crate) fn tool_calls(&self) -> usize {
         self.tool_calls.load(Ordering::SeqCst)
+    }
+
+    /// 更新阶段文案并广播一份完整快照。
+    pub(crate) fn emit(&self, phase: &str, message: impl Into<String>) {
+        let message = message.into();
+        {
+            *self.phase.lock().unwrap() = phase.to_string();
+            *self.message.lock().unwrap() = message;
+        }
+        self.emit_current();
+    }
+
+    /// 只广播当前快照（步骤状态变化时用，不改变阶段文案）。
+    pub(crate) fn emit_current(&self) {
+        let phase = self.phase.lock().unwrap().clone();
+        let message = self.message.lock().unwrap().clone();
+        let steps = self.steps.lock().unwrap().clone();
+        (self.progress)(AuditProgress {
+            phase,
+            message,
+            tool_calls: self.tool_calls(),
+            steps,
+        });
+    }
+
+    /// 开启一条进行中的工具步骤，返回 `seq`（完成时用它回填结果）。
+    pub(crate) fn begin_step(
+        &self,
+        kind: AuditStepKind,
+        label: String,
+        input: Option<String>,
+    ) -> u64 {
+        let seq = self.next_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        {
+            let mut steps = self.steps.lock().unwrap();
+            steps.push(AuditStep {
+                seq,
+                kind,
+                label: label.clone(),
+                status: AuditStepStatus::Running,
+                input,
+                output: None,
+            });
+        }
+        let phase = match kind {
+            AuditStepKind::Tool => "tool",
+            AuditStepKind::Reasoning => "thinking",
+        };
+        self.emit(phase, label);
+        seq
+    }
+
+    /// 回填步骤结果（成功/失败 + 输出摘要）。
+    pub(crate) fn finish_step(&self, seq: u64, status: AuditStepStatus, output: Option<String>) {
+        {
+            let mut steps = self.steps.lock().unwrap();
+            if let Some(step) = steps.iter_mut().find(|step| step.seq == seq) {
+                step.status = status;
+                step.output = output;
+            }
+        }
+        self.emit_current();
+    }
+
+    /// 直接追加一条已完成的步骤（预算耗尽/取消等没有真正执行的情况）。
+    pub(crate) fn push_finished_step(
+        &self,
+        kind: AuditStepKind,
+        label: String,
+        input: Option<String>,
+        status: AuditStepStatus,
+        output: Option<String>,
+    ) -> u64 {
+        let seq = self.next_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        {
+            let mut steps = self.steps.lock().unwrap();
+            steps.push(AuditStep {
+                seq,
+                kind,
+                label: label.clone(),
+                status,
+                input,
+                output,
+            });
+        }
+        let phase = match kind {
+            AuditStepKind::Tool => "tool",
+            AuditStepKind::Reasoning => "thinking",
+        };
+        self.emit(phase, label);
+        seq
+    }
+
+    /// 记录一段模型文本作为"推理"步骤。
+    ///
+    /// 推理端点只暴露 assistant 的可见文本（不暴露隐藏思维链），我们把它按
+    /// 轮次压成一句话标签，完整正文放到展开区域。连续重复的文本去重，避免
+    /// 流式分片把同一段话追加成很多行。
+    pub(crate) fn note_reasoning(&self, text: &str) {
+        let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if normalized.is_empty() {
+            return;
+        }
+        let label = clip(&normalized, 110);
+        let output = clip(text.trim(), 2_000);
+        let seq = self.next_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        {
+            let mut steps = self.steps.lock().unwrap();
+            if let Some(last) = steps.last()
+                && last.kind == AuditStepKind::Reasoning
+                && last.output.as_deref() == Some(output.as_str())
+            {
+                return;
+            }
+            steps.push(AuditStep {
+                seq,
+                kind: AuditStepKind::Reasoning,
+                label: label.clone(),
+                status: AuditStepStatus::Succeeded,
+                input: None,
+                output: Some(output),
+            });
+        }
+        self.emit("thinking", label);
     }
 
     /// 每次工具调用先过预算：超预算/已取消时返回错误文本，模型会看到并收尾。
@@ -89,11 +225,6 @@ impl AuditShared {
                 self.max_tool_calls
             ));
         }
-        (self.progress)(AuditProgress {
-            phase: "tool".to_string(),
-            message: format!("Running {tool}…"),
-            tool_calls: count,
-        });
         Ok(count)
     }
 
@@ -138,4 +269,16 @@ impl AuditShared {
     pub(crate) fn reported(&self) -> bool {
         self.reported.load(Ordering::SeqCst)
     }
+}
+
+fn clip(text: &str, max: usize) -> String {
+    let mut out = String::new();
+    for (index, ch) in text.chars().enumerate() {
+        if index >= max {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
 }

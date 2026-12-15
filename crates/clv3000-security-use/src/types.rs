@@ -225,9 +225,46 @@ pub struct AuditReport {
     pub error: Option<String>,
 }
 
+/// 审计过程中可展示给用户的一条活动记录。
+///
+/// 不是给模型看的工具日志，而是给用户看的"正在做什么"：`label` 是语意化的
+/// 一句话，`input/output` 供用户点开后核对证据。推理步骤与工具步骤共用这个
+/// 结构，按 `seq` 排列成时间线。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditStepKind {
+    Reasoning,
+    Tool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditStepStatus {
+    Running,
+    Succeeded,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditStep {
+    /// 递增序号，同时用于 UI 的折叠状态标识（同一次审计内唯一）。
+    pub seq: u64,
+    pub kind: AuditStepKind,
+    /// 语意化描述，例如 "Inspect process 4242" / "Review network connections"。
+    pub label: String,
+    pub status: AuditStepStatus,
+    /// 工具入参（格式化 JSON）；推理步骤没有入参。
+    #[serde(default)]
+    pub input: Option<String>,
+    /// 工具输出摘要或推理正文。
+    #[serde(default)]
+    pub output: Option<String>,
+}
+
 /// 审计过程中的进度快照。
 ///
-/// 代理把它塞进 `AgentEvent::AiAudit` 推给 GUI；GUI 不需要自己推断阶段。
+/// 代理把它塞进 `AgentEvent::AiAudit` 推给 GUI；`steps` 是完整时间线，GUI 直接
+/// 替换本地列表，因此重连后也能从 `Status` 里恢复出已经发生的步骤。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AuditProgress {
     /// `preparing` / `thinking` / `tool` / `reporting` / `done`
@@ -237,6 +274,8 @@ pub struct AuditProgress {
     pub message: String,
     #[serde(default)]
     pub tool_calls: usize,
+    #[serde(default)]
+    pub steps: Vec<AuditStep>,
 }
 
 /// OpenAI 兼容推理点的配置。

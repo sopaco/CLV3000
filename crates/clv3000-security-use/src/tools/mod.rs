@@ -13,13 +13,13 @@ mod procfs;
 pub(crate) mod util;
 
 use crate::shared::AuditShared;
-use crate::types::{Category, Finding, Severity, SuggestedAction};
+use crate::types::{AuditStepKind, AuditStepStatus, Category, Finding, Severity, SuggestedAction};
 use adk_rust::prelude::async_trait;
 use adk_rust::prelude::{Result as AdkResult, Tool, ToolContext};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-use util::{arg_str, error, sanitize, truncate};
+use util::{arg_str, arg_u64, error, sanitize, truncate};
 
 type Handler = fn(&AuditShared, Value) -> Value;
 
@@ -53,14 +53,32 @@ impl Tool for SecurityTool {
 
     async fn execute(&self, _ctx: Arc<dyn ToolContext>, args: Value) -> AdkResult<Value> {
         let shared = self.shared.clone();
+        let label = step_label(self.name, &args);
+        let input = step_input(&args);
         // 预算在这里统一扣：模型即便循环调用同一个工具，最终也会收到"预算耗尽，
-        // 立即 report_findings"的可读错误，而不是无限消耗推理端点。
+        // 立即 report_findings"的可读错误，而不是无限消耗推理端点。被预算挡下的
+        // 调用也会出现在活动时间线里，用户能看到"为什么没继续查"。
         if let Err(message) = shared.begin_tool(self.name) {
+            shared.push_finished_step(
+                AuditStepKind::Tool,
+                label,
+                input,
+                AuditStepStatus::Failed,
+                Some(truncate(&message, 400)),
+            );
             return Ok(error(message));
         }
+        let seq = shared.begin_step(AuditStepKind::Tool, label, input);
         let handler = self.handler;
-        let joined = tokio::task::spawn_blocking(move || handler(&shared, args)).await;
-        Ok(joined.unwrap_or_else(|e| error(format!("tool panicked: {e}"))))
+        let worker_shared = shared.clone();
+        let result = match tokio::task::spawn_blocking(move || handler(&worker_shared, args)).await
+        {
+            Ok(value) => value,
+            Err(e) => error(format!("tool panicked: {e}")),
+        };
+        let (status, output) = summarize_result(self.name, &result);
+        shared.finish_step(seq, status, Some(output));
+        Ok(result)
     }
 }
 
@@ -327,6 +345,108 @@ pub(crate) fn baseline_snapshot() -> String {
     truncate(&encoded, 4_500)
 }
 
+// ─────────────────────── 活动时间线的语意化描述 ───────────────────────
+
+/// 给用户看的一句话标签。用"检查/扫描/读取 + 对象"的动宾结构，而不是工具名。
+fn step_label(tool: &str, args: &Value) -> String {
+    let path = arg_str(args, "path").map(|path| truncate(path, 70));
+    let directory = arg_str(args, "directory").map(|dir| truncate(dir, 70));
+    match tool {
+        "system_overview" => "Read the system overview".to_string(),
+        "list_processes" => match arg_str(args, "name_contains") {
+            Some(needle) => format!("Scan processes matching “{}”", truncate(needle, 40)),
+            None => "Scan the running process list".to_string(),
+        },
+        "inspect_process" => match arg_u64(args, "pid") {
+            Some(pid) => format!("Inspect process {pid}"),
+            None => "Inspect a process".to_string(),
+        },
+        "list_network_connections" => "Review network connections".to_string(),
+        "list_persistence" => "Review autostart and persistence entries".to_string(),
+        "list_recent_files" => match directory {
+            Some(directory) => format!("Look for recent changes in {directory}"),
+            None => "Look for recently modified files".to_string(),
+        },
+        "inspect_file" => match path {
+            Some(path) => format!("Inspect {path}"),
+            None => "Inspect a file".to_string(),
+        },
+        "read_text_file" => match path {
+            Some(path) => format!("Read {path}"),
+            None => "Read a configuration file".to_string(),
+        },
+        "list_special_files" => match directory {
+            Some(directory) => format!("Check special-permission files in {directory}"),
+            None => "Check setuid and world-writable files".to_string(),
+        },
+        "scan_with_clamav" => match path {
+            Some(path) => format!("Scan {path} with ClamAV"),
+            None => "Scan a file with ClamAV".to_string(),
+        },
+        "report_findings" => "Submit the audit findings".to_string(),
+        _ => "Run a read-only check".to_string(),
+    }
+}
+
+/// 折叠面板里的入参：无参数的调用（如系统概况）不显示空的 `{}`。
+fn step_input(args: &Value) -> Option<String> {
+    let empty = args.is_null() || args.as_object().is_some_and(|map| map.is_empty());
+    if empty {
+        return None;
+    }
+    let pretty = serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string());
+    Some(truncate(&pretty, 1_400))
+}
+
+/// 把工具 JSON 结果压成一句可读的完成摘要；`error` 字段视为失败。
+fn summarize_result(tool: &str, value: &Value) -> (AuditStepStatus, String) {
+    if let Some(message) = value.get("error").and_then(Value::as_str) {
+        return (
+            AuditStepStatus::Failed,
+            format!("Failed: {}", truncate(message, 220)),
+        );
+    }
+    let number = |key: &str| value.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let text = |key: &str| value.get(key).and_then(Value::as_str).unwrap_or("unknown");
+    let summary = match tool {
+        "system_overview" => format!("{} · kernel {}", text("os"), text("kernel")),
+        "list_processes" => format!(
+            "Listed {} of {} processes",
+            number("returned"),
+            number("total")
+        ),
+        "inspect_process" => format!(
+            "{} (pid {}), {} open file descriptors",
+            text("name"),
+            number("pid"),
+            number("open_fds")
+        ),
+        "list_network_connections" => format!(
+            "Reviewed {} of {} sockets",
+            number("returned"),
+            number("total")
+        ),
+        "list_persistence" => format!("Collected {} persistence entries", number("returned")),
+        "list_recent_files" => format!(
+            "Found {} recent files in {}",
+            number("returned"),
+            text("directory")
+        ),
+        "inspect_file" => format!(
+            "{} · {} bytes · mode {}",
+            text("type"),
+            number("size"),
+            text("mode")
+        ),
+        "read_text_file" => format!("Read {} bytes", number("bytes_read")),
+        "list_special_files" => format!("Found {} special-permission files", number("returned")),
+        "scan_with_clamav" => text("verdict").to_string(),
+        "report_findings" => format!("Recorded {} finding(s)", number("recorded")),
+        _ => truncate(&value.to_string(), 220),
+    };
+    (AuditStepStatus::Succeeded, summary)
+}
+
 fn system_overview(shared: &AuditShared, _args: Value) -> Value {
     procfs::system_overview(shared)
 }
@@ -417,11 +537,7 @@ fn report_findings(shared: &AuditShared, args: Value) -> Value {
     match shared.record_findings(parsed) {
         Ok(count) => {
             shared.mark_reported();
-            (shared.progress)(crate::types::AuditProgress {
-                phase: "reporting".to_string(),
-                message: format!("Recording {count} finding(s)…"),
-                tool_calls: shared.tool_calls(),
-            });
+            shared.emit("reporting", format!("Recording {count} finding(s)…"));
             json!({ "recorded": count, "status": "ok — stop investigating now and reply with a one-line summary" })
         }
         Err(e) => error(e),

@@ -17,6 +17,7 @@ Key constraints:
 - **Self-protection is user-space only**: IPC peer auth and an integrity baseline, no root defence.
 - **No assumed state**: the GUI renders observed resolver status, so a stale file or a VPN resolver shows as partial, never as "on".
 - **AI findings are advisory**: the model only has read-only tools and never executes or modifies anything; the GUI confirms any quarantine/delete on file findings.
+
 ## Architecture
 Three executables share the root library crate (`src/lib.rs`): the GUI client, the privileged agent, and a root DNS service for SecureNet. The agent binary also carries a root-only real-time engine and a supervisor mode (`--supervise`, `src/supervisor.rs`). The workspace adds `crates/clv3000-security-use`, the AI security-audit engine consumed by the root package (types by the GUI, engine/tools only by the agent).
 
@@ -83,6 +84,7 @@ Layers (top-down):
 - **Testing**: `egui_kittest 0.36.1` for headless UI; `dnsd` runs against `osdns`' in-memory `FakeDns` (feature `test-util`); `src/app/ui_preview.rs` renders whole windows to PNG (`CLV3000_PREVIEW_SCALE` 1–4), now including AI audit report/running states; `crates/clv3000-security-use/tests/live_audit.rs` is an opt-in live audit test.
 - **Packaging**: `packaging/build-deb.sh` ships all three binaries, `snap/snapcraft.yaml` builds a `core26` **classic** snap; release is size-first (`opt-level="s"`, `lto=true`, `panic="abort"`, `strip=true`).
 - **External programs**: ClamAV suite (`clamscan` / `freshclam` / `clamd` / `clamdscan`; `clamonacc` legacy only), `pkexec`, `systemctl`, `apt-get`, `notify-send`.
+
 ## System Boundaries
 | Boundary | Interaction | Trust and constraints |
 |---|---|---|
@@ -111,5 +113,3 @@ Layers (top-down):
 | Real-time state and watcher | `src/realtime.rs` (`Status`, `SkipRecord`, `parse_skip`), `src/rtwatch.rs` (`WatchConfig`, `EXEC_WORKERS_MAX`) | `Degraded` ≠ `Failed`; fail-open exec pool is logged |
 | SecureNet service | `src/dnsd.rs` (`change_plan`, `plan_kind`, `StatusReport`, `classify`), `src/bin/clv3000-dns.rs`, `src/paths.rs` (`dns_*`) | schema 1; `is_live()` = pid + <30 s |
 | Resolver state for the GUI | `src/securenet.rs` (`DnsStatus`, `Mixed`, `read_snapshot`), `src/app/c
-
-…

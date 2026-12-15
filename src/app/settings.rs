@@ -878,7 +878,10 @@ fn schedule_editor(ui: &mut egui::Ui, sched: &mut crate::config::ScheduleConfig)
         .corner_radius(crate::theme::radius::SM)
         .inner_margin(egui::Margin::symmetric(14, 12))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            // "Runs on" + 「每天」预设 + 星期多选放在同一行：把星期 chips 单独
+            // 换行会让卡片中间空出一大块，看起来像漏了内容。用
+            // `horizontal_wrapped` 是为了窄窗口下自然折行，而不是横向溢出。
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
                     egui::RichText::new("Runs on")
                         .color(colors::TEXT_SECONDARY)
@@ -890,20 +893,16 @@ fn schedule_editor(ui: &mut egui::Ui, sched: &mut crate::config::ScheduleConfig)
                     sched.daily = !sched.daily;
                     changed = true;
                 }
-                ui.add_space(6.0);
-            });
-            if !sched.daily {
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(widgets::measure_text_width(ui, "Runs on", 12.5) + 8.0);
+                if !sched.daily {
+                    ui.add_space(6.0);
                     for (i, (short, name)) in WEEKDAYS.iter().enumerate() {
                         if widgets::toggle_chip(ui, short, name, sched.includes_day(i as u8)) {
                             sched.days_mask ^= 1 << i;
                             changed = true;
                         }
                     }
-                });
-            }
+                }
+            });
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 ui.label(
@@ -2289,6 +2288,57 @@ mod tests {
         harness.run();
         assert!(!harness.state().daily);
         assert!(harness.query_by_label("Monday").is_some());
+    }
+
+    /// 布局回归：「每天」预设与周一到周日必须在同一行，不再各占一行留下
+    /// 一大块空白。
+    #[test]
+    fn schedule_preset_and_weekdays_share_one_row() {
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(900.0, 600.0))
+            .with_max_steps(10)
+            .build_ui_state(
+                |ui, sched: &mut ScheduleConfig| {
+                    schedule_editor(ui, sched);
+                },
+                ScheduleConfig {
+                    days_mask: 1 << 0,
+                    hour: 9,
+                    minute: 0,
+                    scan_full: false,
+                    daily: false,
+                },
+            );
+        crate::theme::apply(&harness.ctx);
+        harness.run();
+
+        let every = harness.get_by_label("Every day").rect();
+        let monday = harness.get_by_label("Monday").rect();
+        assert!(
+            (every.center().y - monday.center().y).abs() <= 1.0,
+            "「Every day」与星期 chip 应同一行：every y={:.1}，monday y={:.1}",
+            every.center().y,
+            monday.center().y
+        );
+        assert!(
+            monday.left() >= every.right(),
+            "星期 chip 应紧跟在「Every day」右侧，而不是另起一行"
+        );
+        for name in [
+            "Tuesday",
+            "Wednesday",
+            "Thursday",
+            "Friday",
+            "Saturday",
+            "Sunday",
+        ] {
+            let rect = harness.get_by_label(name).rect();
+            assert!(
+                (rect.center().y - monday.center().y).abs() <= 1.0,
+                "{name} 应与其他星期在同一行，实际 y={:.1}",
+                rect.center().y
+            );
+        }
     }
 
     /// 回归：用下拉框改小时/分钟后，`schedule_editor` 必须报告"有改动"，
