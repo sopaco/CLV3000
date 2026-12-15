@@ -21,7 +21,9 @@ disable protection unless its executable is trusted.
 
 The client half (`agent_client.rs`) lives in the GUI and is the mirror image: it sends
 requests, maintains a long-lived subscription connection, and runs a watchdog that restarts
-a dead agent.
+a dead agent. It also hosts the optional AI audit: the agent resolves the endpoint config,
+collects ClamAV history context, runs `clv3000-security-use` on a background thread, and
+persists the resulting `AuditReport` so the GUI can render findings after reconnects.
 
 ---
 
@@ -41,6 +43,9 @@ a dead agent.
    service, tails the detection log, and broadcasts `RealtimeSnapshot`s.
 7. **Integrity checks** — periodic `selfprotect::verify_all` runs and `TamperDetected`
    events.
+8. **AI audit coordination** — `start_ai_audit` spawns `clv3000-ai-audit` with resolved
+   `AiOptions` and an `AuditEnvironment`; `poll_ai` relays progress, persists
+   `last_ai_audit`, and handles the "Test connection" `probe_ai` thread.
 
 ---
 
@@ -53,14 +58,16 @@ three things a reader needs to understand the module.
 | Component / Type | File path | Core responsibility |
 |---|---|---|
 | `Request` / `Response` | `src/agent.rs` | IPC verbs and replies; `Request::class` maps to authorization tier |
-| `AgentEvent` | `src/agent.rs` | Push events: scan progress, finish, db version, realtime, tamper |
-| `AgentStatus` | `src/agent.rs` | Current scan/update state returned by `Status` |
+| `AgentEvent` | `src/agent.rs` | Push events: scan progress, finish, db version, realtime, tamper, AI audit |
+| `AgentStatus` | `src/agent.rs` | Current scan/update state plus `ai_audit` progress and `ai_configured` |
 | `ScanOutcome` | `src/agent.rs` | Final scan result including auto-handled count |
 | `Agent` | `src/agent.rs` | Owns all agent state; only the main loop mutates it |
 | `Agent::start_scan` / `poll_scan` / `finish_scan` | `src/agent.rs` | Scan lifecycle |
 | `Agent::start_update` | `src/agent.rs` | Update mode selection and freshclam thread |
+| `ActiveAiAudit` / `Agent::start_ai_audit` / `poll_ai` | `src/agent.rs` | AI audit thread, progress relay, report persistence |
+| `Agent::ai_environment` / `clamav_scan_callback` | `src/agent.rs` | Collects audit context and injects ClamAV single-file scanning |
 | `run_rtwatch` | `src/agent.rs` | Entry for the root watcher mode |
-| `agent_client::send` / `subscribe` | `src/agent_client.rs` | GUI-side request and event channels |
+| `agent_client::send` / `subscribe` / `send_ai` | `src/agent_client.rs` | GUI-side request channels and stale-agent retry |
 | `ensure_running` / `start_watchdog` | `src/agent_client.rs` | Spawn supervisor; restart if the agent dies |
 | `AutoScanState` | `src/auto_scan.rs` | Boot/weekly scheduling and catch-up |
 
@@ -84,16 +91,20 @@ flowchart TD
     E -->|StartScan| F["spawn clv3000-agent-scan"]
     E -->|UpdateDatabase| G["spawn update thread"]
     E -->|Realtime| H["RealtimeManager command"]
+    E -->|StartAiAudit| AI["spawn clv3000-ai-audit"]
     E -->|Subscribe| I["keep connection open"]
     F --> J["mpsc ScanEvent"]
     G --> K["mpsc UpdateResult"]
     H --> L["mpsc RealtimeEvent"]
+    AI --> A2["mpsc AuditProgress / AuditReport"]
     J --> M["poll_scan on tick"]
     K --> N["poll_update"]
     L --> O["poll_realtime"]
+    A2 --> A3["poll_ai"]
     M --> P["AgentEvent fan-out"]
     N --> P
     O --> P
+    A3 --> P
     P --> I
 ```
 
@@ -139,6 +150,7 @@ both binaries are forced to agree at compile time.
 | ClamAV integration | depends on | `freshclam::run_freshclam`, `clamav_info::probe` | Update and version threads |
 | Quarantine | depends on | `quarantine_file` | Applies `ScanAction` and real-time policy |
 | Self-protection | depends on | `peer`, `policy`, `verify_all`, `TamperInfo` | Auth and integrity |
+| AI audit | depends on | `clv3000_security_use::{run_blocking, probe_blocking}` | Runs read-only audits and persists reports |
 | Config & paths | depends on | `AppConfig`, `paths::*` | Persists history and last-scan fields |
 | Desktop integration | depends on | `notify::send` | Unattended result notifications |
 | GUI application | depended on by | `agent_client` | The only client |
@@ -164,6 +176,13 @@ unavailable, the same manager falls back to the legacy `clamonacc` path.
 detection; `poll_realtime` tails the log and calls `handle_detection`, which quarantines the
 file, appends to `realtime_history`, broadcasts a toast, and sends a notification if the GUI
 is not visible.
+
+**In the AI Audit workflow**, the agent is the executor and sole writer of the report. It
+checks that no ClamAV scan or prior audit is running, injects `AuditEnvironment` (scan and
+realtime history, ignores, quarantine entries, ClamAV versions) and a ClamAV single-file scan
+callback, then polls the background thread. Progress is fanned out as `AgentEvent::AiAudit`;
+on completion the `AuditReport` is stored in `last_ai_audit` and `AiAuditFinished` plus
+`ConfigChanged` are broadcast.
 
 ---
 

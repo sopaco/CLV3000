@@ -32,8 +32,8 @@ binary store.
 2. **Cross-process safety** — `ConfigLock` takes an advisory `flock` around every
    read-modify-write.
 3. **Atomic writes** — a 0600 temporary file is written and renamed over the target.
-4. **Agent-owned field preservation** — `save()` copies history, last-scan and quarantine
-   fields from disk before writing, so the GUI cannot clobber them.
+4. **Agent-owned field preservation** — `save()` copies history, last-scan, quarantine and
+   `last_ai_audit` fields from disk before writing, so the GUI cannot clobber them.
 5. **Exclusion rules** — `default_realtime_exclude_names` and
    `is_generated_excluded_path` implement the generated-tree policy.
 6. **History caps** — `MAX_HISTORY` bounds scan and real-time lists.
@@ -55,12 +55,13 @@ real-time scope, or the filesystem.
 | `ScanAction` | `src/config.rs` | Quarantine / Delete / Report, applied only to user-initiated scans |
 | `DatabaseProfile` | `src/config.rs` | Daily / Full / Bytecode signature selection |
 | `ScheduleConfig` | `src/config.rs` | Days mask, hour, minute, full-vs-quick |
+| `AiOptions` | `src/config.rs` | OpenAI-compatible endpoint, key, model, timeout and env fallback |
+| `AuditReport` (`last_ai_audit`) | `src/config.rs` | Agent-written latest AI audit report |
 | `ScanRecord` | `src/config.rs` | One scan summary with incomplete/skipped counts |
 | `QuarantineEntry` / `IgnoredEntry` | `src/config.rs` | Quarantine index and 30-day ignore list |
 | `ConfigLock` | `src/config.rs` | Advisory file lock shared by both processes |
 | `AppConfig::load/save/update` | `src/config.rs` | Read, atomic write, locked read-modify-write |
-| `paths::*` | `src/paths.rs` | XDG resolution, binary and database discovery |
-| `Timestamp` / `localtime` | `src/localtime.rs` | Local-time schedule arithmetic |
+| `Timestamp` / `localtime` | `src/localtime.rs` | Local-time schedule arithmetic and `Timestamp::from_unix` for AI report times |
 
 `ScanAction` deserves a note because it encodes a policy, not just a value. It applies only
 to manual, file-manager and custom scans; scheduled and boot scans always report rather than
@@ -83,7 +84,7 @@ flowchart TD
     D --> E
     E --> F["ConfigLock::acquire<br/>flock config.lock"]
     F --> G["re-read disk copy<br/>save() only"]
-    G --> H["copy agent-owned fields<br/>history, last scan, quarantine"]
+    G --> H["copy agent-owned fields<br/>history, last scan, quarantine, last_ai_audit"]
     H --> I["write 0600 temp file"]
     I --> J["rename over config.toml"]
     J --> K["release lock"]
@@ -131,6 +132,7 @@ configuration files keep loading because serde fills missing fields from the def
 | Real-time watcher | depended on by | `RealtimeOptions`, exclusion helpers | Watch roots and generated-tree rules |
 | Quarantine | depended on by | `QuarantineEntry`, quarantine path | Index and storage |
 | Self-protection | depended on by | `paths::config_file_path` | Tracked file list |
+| AI audit | depended on by | `AiOptions`, `AuditReport` (`last_ai_audit`) | Endpoint config and persisted report |
 | All modules | depended on by | `paths::*` | Every file location |
 
 The breadth of this table is the module's risk: a bug here can affect anything. That is why
@@ -153,6 +155,13 @@ only when the install script writes the root-owned file.
 **In the Settings workflow**, the GUI edits watch paths and exclusions. Because the agent also
 writes config, the GUI's save merges agent-owned fields from disk. This is what makes it safe
 for the settings page and a background scan to be open at the same time.
+
+**In the AI Audit workflow**, the GUI edits `[ai]` in an `AiOptions` draft and saves it as
+user settings, while the agent is the only writer of `last_ai_audit`. When the user confirms
+a finding disposition, `AppConfig::update` removes that finding from the stored report under
+the lock and updates the ignore or quarantine lists in the same transaction; the GUI's
+`save()` merge copies `last_ai_audit` back from disk so a stale UI copy cannot resurrect a
+disposed finding.
 
 ---
 

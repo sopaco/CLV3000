@@ -29,20 +29,24 @@ container (`core/mod.rs`), with page renderers in `pages/` and a settings page i
 ## Core Features
 
 1. **Page rendering and navigation** — `Page` selects among Dashboard, Scan, Virus
-   Database, SecureNet and History; `run_ui` draws the chrome and delegates to the page
-   renderer.
+   Database, AI Audit, SecureNet and History; `run_ui` draws the chrome and delegates to the
+   page renderer.
 2. **Event dispatch** — `App::poll_background` drains `AgentEvent`s from the subscription
    channel and applies them to `AppCore`, scheduling a repaint only when something changed.
 3. **Scan state machine** — `ScanPageState` and `ScanPhase` model idle, enumerating,
    scanning, paused and done. `apply_scan_event` is a pure function, which is why the scan
    UI can be tested without a window or an engine.
-4. **Settings with five tabs** — `SettingsTab::{Quarantine, Ignored, General, Realtime, About}`
+4. **Settings with six tabs** — `SettingsTab::{Quarantine, Ignored, General, Ai, Realtime, About}`
    edit `AppConfig`, launch folder pickers, and confirm quarantine restore/delete actions.
-   The last tab is read-only: application and ClamAV versions, system specifications and
+   The AI tab edits endpoint settings in a draft with an explicit Save and a "Test connection"
+   probe; the last tab is read-only: application and ClamAV versions, system specifications and
    project links, with the whole brand card and each link row opening a URL.
-5. **Forwarded-request handling** — `app/events.rs` consumes `--scan-path` requests pushed
+5. **AI Audit page** — `ai_audit_page` renders run/cancel controls, progress phases and
+   severity-ordered finding cards, opening a configuration guide when no endpoint is set and a
+   confirmation modal before any quarantine, delete or ignore action.
+6. **Forwarded-request handling** — `app/events.rs` consumes `--scan-path` requests pushed
    by the single-instance socket and opens the scan page for that target.
-6. **Realtime mirroring** — the GUI renders `RealtimeSnapshot` values but never owns the
+7. **Realtime mirroring** — the GUI renders `RealtimeSnapshot` values but never owns the
    root watcher; `RealtimeView` is a read-only façade.
 
 ---
@@ -62,11 +66,13 @@ that mutate the slice of state they are handed.
 | `apply_scan_event` | `src/app/core/scan_state.rs` | Pure reducer from `ScanEvent` to UI state |
 | `SettingsState` / `SettingsTab` | `src/app/core/settings_state.rs` | Settings tab selection, pending picker, confirmation dialog |
 | `RealtimeView` | `src/realtime_view.rs` | Read-only snapshot of real-time status for display |
+| `AiAuditState` / `FindingAction` | `src/app/core/ai.rs` | AI page progress/report state and confirmed dispositions |
 | `dashboard_page` | `src/app/pages/dashboard.rs` | Hero status, quick/full scan actions, recent activity |
+| `ai_audit_page` / `ai_audit_ui` | `src/app/pages/ai_audit.rs` | Run/cancel, progress, finding cards, guide and confirmation dialogs |
 | `scan_page` | `src/app/pages/scan.rs` | Progress ring, threat list, auto-handled summary, threat modal |
 | `history_page` | `src/app/pages/history.rs` | Scan and real-time detection history tabs |
-| `chrome` | `src/app/chrome.rs` | Borderless title bar, nav rail, resource strip, resize grips, clickable version label that jumps to Settings → About |
-| `settings_page` | `src/app/settings.rs` | General, Realtime, Quarantine, Ignored and About tabs |
+| `chrome` | `src/app/chrome.rs` | Borderless title bar, nav rail (including the AI Audit spark icon), resource strip, resize grips, clickable version label that jumps to Settings → About |
+| `settings_page` / `ai_tab` | `src/app/settings.rs` | General, AI, Realtime, Quarantine, Ignored and About tabs |
 | `SystemInfo` / `cached` | `src/system_info.rs` | Once-per-process OS, CPU, memory and disk summary for the About tab |
 
 The separation is intentional: a page function takes `&mut App` and draws, but the state
@@ -141,6 +147,7 @@ than by reaching into a module.
 | Config & paths | depends on | `AppConfig::load/save`, `paths::*` | GUI saves user intent; agent saves history |
 | Quarantine | depends on | `quarantine_file`, `restore_file`, `delete_permanently` | Settings page invokes these |
 | SecureNet | depends on | `securenet` status/apply via pkexec | Page owns its own state machine |
+| AI audit | depends on | `agent_client::{start_ai_audit, cancel_ai_audit, probe_ai}`, `clv3000_security_use` report types | Renders audit progress/findings; confirmed actions reuse `quarantine` and `AppConfig::update` |
 | ClamAV integration | depends on | `system_setup::CommandPlan` for install prompts | Install runs on a worker thread |
 | UI kit | depends on | `widgets::*`, `theme::apply`, `icons::*` | All drawing primitives |
 | Desktop integration | depends on | `sysmon`, `wakeup`, `folder_picker`, `notify` | Resource strip and pickers |
@@ -168,6 +175,12 @@ status, and the settings page explains what to do.
 config and calls `quarantine::restore_file` or `delete_permanently` after a confirmation
 dialog. The GUI is allowed to perform these because they touch user files in the user's
 own config directory, not privileged system state.
+
+**In the AI Audit workflow**, the GUI is the initiator, progress renderer and action
+confirmer. It sends `Request::StartAiAudit`, reduces `AgentEvent::AiAudit` through
+`AiAuditState::apply_progress`, renders the report from `AiAuditFinished`, and on a confirmed
+finding calls `AppCore::run_ai_action` → `core/ai.rs::apply_action` to quarantine, delete or
+ignore the path and re-sync the report from config.
 
 ---
 

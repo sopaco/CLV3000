@@ -71,6 +71,8 @@ source: .
   - packaging/
     - build-deb.sh
   - LICENSE
+  - crates/
+    - clv3000-security-use/
   - build.rs
   - Cargo.toml
   - Cargo.lock

@@ -2,9 +2,9 @@
   "project": "clv3000",
   "repo_path": ".",
   "output_file": "context.md",
-  "generated_at": "2026-12-14T10:00:47.163484180+00:00",
+  "generated_at": "2026-12-15T12:18:53.585018461+00:00",
   "section_count": 6,
-  "char_count": 13848,
-  "baseline_git_head": "b4cbca649cf2b75cc2a605a9d2c35019528751f1",
+  "char_count": 15060,
+  "baseline_git_head": "9c6f8874831aabdeab78c4ed37238792c0ff94e1",
   "language": "en"
 }
