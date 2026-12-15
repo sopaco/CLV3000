@@ -18,11 +18,13 @@ pub use app_shell::App;
 #[cfg(test)]
 pub(crate) use lifecycle_view::ABOUT_WINDOW_SIZE;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Page {
     Dashboard,
     QuickScan,
     VirusDb,
     FullScan,
+    AiAudit,
+    History,
     Settings,
 }

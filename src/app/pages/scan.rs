@@ -986,6 +986,7 @@ mod tests {
                 time: crate::localtime::Timestamp::now(),
                 threats_found: 0,
                 scanned_count: 342,
+                ..Default::default()
             });
         }
         harness.run();

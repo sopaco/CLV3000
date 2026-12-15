@@ -123,11 +123,13 @@ fn render_ui_preview() {
             time: past_timestamp(9, 12),
             threats_found: 0,
             scanned_count: 342,
+            ..Default::default()
         });
         app.core.config.last_full_scan = Some(ScanRecord {
             time: past_timestamp(8, 30),
             threats_found: 0,
             scanned_count: 128_450,
+            ..Default::default()
         });
     });
     settle(&mut harness);
@@ -141,6 +143,7 @@ fn render_ui_preview() {
             time: past_timestamp(9, 12),
             threats_found: 3,
             scanned_count: 128_450,
+            ..Default::default()
         });
     });
     settle(&mut harness);
@@ -155,6 +158,7 @@ fn render_ui_preview() {
             time: past_timestamp(9, 12),
             threats_found: 0,
             scanned_count: 342,
+            ..Default::default()
         });
     });
     settle(&mut harness);
@@ -219,6 +223,7 @@ fn render_ui_preview() {
             time: past_timestamp(8, 30),
             threats_found: 2,
             scanned_count: 128_450,
+            ..Default::default()
         });
     });
     settle(&mut harness);
@@ -251,7 +256,7 @@ fn render_ui_preview() {
     // 11. 设置页 · 隔离区/忽略列表（各造两条，看卡片样式）
     with_app(&mut harness, |app| {
         app.core.page = Page::Settings;
-        app.core.settings.tab = SettingsTab::QuarantineIgnore;
+        app.core.settings.tab = SettingsTab::Quarantine;
         app.core.config.quarantined = vec![
             QuarantineEntry {
                 original_path: r"C:\Users\saw\Downloads\crack.exe".to_string(),
@@ -300,6 +305,7 @@ fn render_ui_preview() {
             time: past_timestamp(9, 12),
             threats_found: 0,
             scanned_count: 342,
+            ..Default::default()
         });
         app.toasts.push(crate::widgets::Toast::new(
             "Finish the current scan before starting another",
@@ -366,6 +372,116 @@ fn render_ui_preview() {
         about.run_steps(8);
         save(&mut about, "17-about");
     }
+
+    // 18. 设置页 · AI（自绘输入框 / 复选框 / 超时步进器）。
+    //    关键看：输入框底色是深色 BG_APP 而不是浅色贴片，复选框/步进器与
+    //    General 页的自绘控件同一套语言。
+    with_app(&mut harness, |app| {
+        app.core.page = Page::Settings;
+        app.core.settings.tab = SettingsTab::Ai;
+        app.core.config.ai = crate::config::AiOptions {
+            base_url: "https://integrate.api.nvidia.com/v1".to_string(),
+            api_key: "sk-demo-key-0000000000000000".to_string(),
+            model: "minimaxai/minimax-m3.1-flash".to_string(),
+            timeout_minutes: 15,
+        };
+        app.core.settings.ai_draft = Some(app.core.config.ai.clone());
+        app.core.settings.ai_show_key = false;
+    });
+    settle(&mut harness);
+    let img = save(&mut harness, "18-settings-ai");
+    analysis::ascii_preview("18-settings-ai", &img);
+
+    // 19. AI Audit · 进行中：标题左侧是转圈 spinner（无横向进度条），下方是
+    //     语义化步骤时间线；第二条已展开显示 Input / Result 代码块。
+    with_app(&mut harness, |app| {
+        app.core.page = Page::AiAudit;
+        app.core.ai.running = true;
+        app.core.ai.started_at = Some(Instant::now() - Duration::from_secs(23));
+        app.core.ai.progress = clv3000_security_use::AuditProgress {
+            phase: "tool".to_string(),
+            message: "Running list_network_connections…".to_string(),
+            tool_calls: 2,
+        };
+        app.core.ai.steps = vec![
+            // 按引擎发生顺序（旧 → 新）存放；页面渲染时倒序（由近到远）。
+            crate::app::core::AiStep {
+                id: 1,
+                kind: "tool".to_string(),
+                label: "Reviewing the system overview".to_string(),
+                status: "done".to_string(),
+                input: String::new(),
+                output: String::new(),
+                duration_ms: 12,
+                expanded: false,
+            },
+            crate::app::core::AiStep {
+                id: 2,
+                kind: "reasoning".to_string(),
+                label: "Analyzing the system snapshot".to_string(),
+                status: "done".to_string(),
+                input: String::new(),
+                output: "I will check running processes and listening sockets first."
+                    .to_string(),
+                duration_ms: 3_200,
+                expanded: false,
+            },
+            crate::app::core::AiStep {
+                id: 3,
+                kind: "reasoning".to_string(),
+                label: "Thinking about what the evidence means".to_string(),
+                status: "done".to_string(),
+                input: String::new(),
+                output: String::new(),
+                duration_ms: 2_140,
+                expanded: false,
+            },
+            crate::app::core::AiStep {
+                id: 4,
+                kind: "tool".to_string(),
+                label: "Scanning for hidden or privileged files".to_string(),
+                status: "done".to_string(),
+                input: String::new(),
+                output: String::new(),
+                duration_ms: 28,
+                expanded: false,
+            },
+            crate::app::core::AiStep {
+                id: 5,
+                kind: "tool".to_string(),
+                label: "Listing running processes".to_string(),
+                status: "done".to_string(),
+                input: "{\n  \"limit\": 100\n}".to_string(),
+                output: "{\n  \"count\": 42,\n  \"suspicious\": [\n    \"svchost32.exe (PID 4821)\"\n  ]\n}"
+                    .to_string(),
+                duration_ms: 240,
+                expanded: true,
+            },
+            crate::app::core::AiStep {
+                id: 6,
+                kind: "tool".to_string(),
+                label: "Inspecting file /Users/saw/QuickBins/zero".to_string(),
+                status: "done".to_string(),
+                input: String::new(),
+                output: String::new(),
+                duration_ms: 37,
+                expanded: false,
+            },
+            crate::app::core::AiStep {
+                id: 7,
+                kind: "tool".to_string(),
+                label: "Checking network connections".to_string(),
+                status: "running".to_string(),
+                input: String::new(),
+                output: String::new(),
+                duration_ms: 0,
+                expanded: false,
+            },
+        ];
+    });
+    settle(&mut harness);
+    let img = save(&mut harness, "19-ai-audit-running");
+    analysis::ascii_preview("19-ai-audit-running", &img);
 }
 
 /// 纯 CPU 软件光栅化 `TestRenderer`：把 egui tessellate 出的三角形网格逐像素

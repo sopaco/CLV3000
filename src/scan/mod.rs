@@ -18,14 +18,40 @@ pub mod engine;
 pub mod full_scan;
 pub mod quick_scan;
 
+use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::time::Duration;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ScanKind {
+    #[default]
     Quick,
     Full,
+}
+
+/// 扫描触发来源——写进历史记录，让「自动扫描在后台做了什么」可审计。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ScanTrigger {
+    #[default]
+    Manual,
+    Boot,
+    Scheduled,
+    AfterUpdate,
+    /// 应用内「扫描文件/文件夹」或 `--scan-path` 指定的目标。
+    Custom,
+}
+
+impl ScanTrigger {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Manual => "Manual",
+            Self::Boot => "Startup",
+            Self::Scheduled => "Scheduled",
+            Self::AfterUpdate => "After update",
+            Self::Custom => "Custom",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

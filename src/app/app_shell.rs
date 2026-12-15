@@ -334,6 +334,8 @@ impl App {
                     Page::QuickScan => super::pages::quick_scan_page(ui, self),
                     Page::VirusDb => super::pages::virus_db_page(ui, self),
                     Page::FullScan => super::pages::full_scan_page(ui, self),
+                    Page::AiAudit => super::pages::ai_audit_page(ui, self),
+                    Page::History => super::pages::history_page(ui, self),
                     Page::Settings => super::settings::settings_page(ui, self),
                 }
             });

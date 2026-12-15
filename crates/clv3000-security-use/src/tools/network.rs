@@ -1,0 +1,376 @@
+//! 网络连接视图（Windows / macOS）：调用系统自带的只读网络工具并解析输出，
+//! 再把 pid 映射回进程名。
+//!
+//! - macOS：`lsof -nP -iTCP -iUDP`（带 pid/命令名与状态），不可用时退回 `netstat -an`；
+//! - Windows：`netstat -ano`（带 pid）。
+//!
+//! 只读、不执行 shell；解析函数独立可单测。
+
+use crate::tools::util::sanitize;
+use serde_json::{Value, json};
+use std::process::Command;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct RawConn {
+    proto: &'static str,
+    local: String,
+    remote: String,
+    state: String,
+    pid: Option<u32>,
+    command: Option<String>,
+}
+
+impl RawConn {
+    fn listening(&self) -> bool {
+        self.state == "LISTEN"
+    }
+    fn wildcard(&self) -> bool {
+        self.listening()
+            && (self.local.starts_with("0.0.0.0:")
+                || self.local.starts_with("[::]:")
+                || self.local.starts_with("*:")
+                || self.local.starts_with(":::"))
+    }
+    fn loopback(&self) -> bool {
+        self.local.starts_with("127.")
+            || self.local.starts_with("[::1]:")
+            || self.local.starts_with("::1:")
+            || self.local.starts_with("localhost:")
+    }
+}
+
+fn normalize_tcp_state(raw: &str) -> String {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "LISTENING" | "LISTEN" => "LISTEN".to_string(),
+        "ESTABLISHED" => "ESTABLISHED".to_string(),
+        "SYN_SENT" => "SYN_SENT".to_string(),
+        "SYN_RECV" | "SYN_RCVD" => "SYN_RECV".to_string(),
+        "FIN_WAIT1" | "FIN_WAIT_1" => "FIN_WAIT1".to_string(),
+        "FIN_WAIT2" | "FIN_WAIT_2" => "FIN_WAIT2".to_string(),
+        "TIME_WAIT" => "TIME_WAIT".to_string(),
+        "CLOSE_WAIT" => "CLOSE_WAIT".to_string(),
+        "LAST_ACK" => "LAST_ACK".to_string(),
+        "CLOSING" => "CLOSING".to_string(),
+        "CLOSED" | "CLOSE" => "CLOSE".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// 把 `127.0.0.1.8080` / `::1.8080` / `*.5353` 这类 netstat 形式转成 `addr:port`。
+fn normalize_netstat_addr(raw: &str) -> String {
+    if raw == "*.*" || raw == "*:*" {
+        return raw.replace('.', ":").to_string();
+    }
+    // 从最后一个 '.' 切出端口（macOS netstat 用点分隔端口）。
+    let Some((addr, port)) = raw.rsplit_once('.') else {
+        return raw.to_string();
+    };
+    if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+        return raw.to_string();
+    }
+    if addr.contains(':') && !addr.starts_with('[') {
+        format!("[{addr}]:{port}")
+    } else {
+        format!("{addr}:{port}")
+    }
+}
+
+/// 解析 `netstat -ano`（Windows）输出。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_netstat_windows(text: &str) -> Vec<RawConn> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 4 {
+            continue;
+        }
+        let proto = match fields[0].to_ascii_uppercase().as_str() {
+            "TCP" => "tcp",
+            "UDP" => "udp",
+            _ => continue,
+        };
+        let (state, pid_raw) = if proto == "tcp" {
+            if fields.len() < 5 {
+                continue;
+            }
+            (
+                normalize_tcp_state(fields[3]),
+                fields[4],
+            )
+        } else {
+            (String::new(), fields[3])
+        };
+        let Ok(pid) = pid_raw.parse::<u32>() else {
+            continue;
+        };
+        out.push(RawConn {
+            proto,
+            local: fields[1].to_string(),
+            remote: fields[2].to_string(),
+            state,
+            pid: Some(pid),
+            command: None,
+        });
+    }
+    out
+}
+
+/// 解析 `lsof -nP -iTCP -iUDP`（macOS）输出。
+fn parse_lsof_output(text: &str) -> Vec<RawConn> {
+    let mut out = Vec::new();
+    for line in text.lines().skip(1) {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.len() < 9 {
+            continue;
+        }
+        // 找 NODE 列（TCP/UDP/...），它后面紧跟 NAME。
+        let Some(node_idx) = tokens
+            .iter()
+            .position(|t| matches!(t.to_ascii_uppercase().as_str(), "TCP" | "UDP"))
+        else {
+            continue;
+        };
+        if node_idx + 1 >= tokens.len() {
+            continue;
+        }
+        let proto = if tokens[node_idx].eq_ignore_ascii_case("tcp") {
+            "tcp"
+        } else {
+            "udp"
+        };
+        let pid = tokens[1].parse::<u32>().ok();
+        let command = Some(tokens[0].to_string());
+        let mut name = tokens[node_idx + 1];
+        let mut state = String::new();
+        if name.contains('(') && !name.contains("->") {
+            // 少数 lsof 版本会把状态贴在 NAME 后面。
+            if let Some(idx) = name.rfind('(') {
+                state = name[idx..].trim_matches(['(', ')']).to_string();
+                name = name[..idx].trim();
+            }
+        } else if let Some(last) = tokens.last()
+            && last.starts_with('(')
+            && last.ends_with(')')
+        {
+            state = last.trim_matches(['(', ')']).to_string();
+        }
+        let (local, remote) = match name.split_once("->") {
+            Some((l, r)) => (l.to_string(), r.to_string()),
+            None => (name.to_string(), "*:*".to_string()),
+        };
+        out.push(RawConn {
+            proto,
+            local: local.clone(),
+            remote,
+            state: if state.is_empty() {
+                String::new()
+            } else {
+                normalize_tcp_state(&state)
+            },
+            pid,
+            command,
+        });
+    }
+    out
+}
+
+/// 解析 `netstat -an`（macOS）输出（无 pid）。
+fn parse_netstat_macos(text: &str) -> Vec<RawConn> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 5 {
+            continue;
+        }
+        let proto = match &fields[0][..fields[0].len().min(4)] {
+            p if p.starts_with("tcp") => "tcp",
+            p if p.starts_with("udp") => "udp",
+            _ => continue,
+        };
+        let state = if proto == "tcp" && fields.len() >= 6 {
+            normalize_tcp_state(fields[5])
+        } else {
+            String::new()
+        };
+        out.push(RawConn {
+            proto,
+            local: normalize_netstat_addr(fields[3]),
+            remote: normalize_netstat_addr(fields[4]),
+            state,
+            pid: None,
+            command: None,
+        });
+    }
+    out
+}
+
+fn run_tool(program: &str, args: &[&str]) -> Option<String> {
+    let output = Command::new(program).args(args).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+fn collect_raw() -> Vec<RawConn> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(text) = run_tool("lsof", &["-nP", "-iTCP", "-iUDP"]) {
+            let parsed = parse_lsof_output(&text);
+            if !parsed.is_empty() {
+                return parsed;
+            }
+        }
+        let mut out = Vec::new();
+        if let Some(text) = run_tool("netstat", &["-an", "-p", "tcp"]) {
+            out.extend(parse_netstat_macos(&text));
+        }
+        if let Some(text) = run_tool("netstat", &["-an", "-p", "udp"]) {
+            out.extend(parse_netstat_macos(&text));
+        }
+        out
+    }
+    #[cfg(windows)]
+    {
+        run_tool("netstat", &["-ano"])
+            .map(|text| parse_netstat_windows(&text))
+            .unwrap_or_default()
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        Vec::new()
+    }
+}
+
+pub(crate) fn list_connections(limit: usize) -> Value {
+    let raw = collect_raw();
+
+    // 只对出现过的 pid 查进程名，避免整表加载两次。
+    #[cfg(any(target_os = "macos", windows))]
+    let need_names: Vec<u32> = raw
+        .iter()
+        .filter_map(|c| c.pid)
+        .filter(|pid| *pid > 0)
+        .collect();
+
+    #[cfg(any(target_os = "macos", windows))]
+    let names: std::collections::HashMap<u32, String> = {
+        let sys = sysinfo::System::new_all();
+        let mut map = std::collections::HashMap::new();
+        for process in sys.processes().values() {
+            let pid = process.pid().as_u32();
+            if need_names.contains(&pid) {
+                map.insert(pid, process.name().to_string_lossy().to_string());
+            }
+        }
+        map
+    };
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let names: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
+
+    let total = raw.len();
+    let rows: Vec<Value> = raw
+        .into_iter()
+        .take(limit)
+        .map(|conn| {
+            let processes: Vec<Value> = conn
+                .pid
+                .map(|pid| {
+                    let name = conn
+                        .command
+                        .clone()
+                        .or_else(|| names.get(&pid).cloned())
+                        .unwrap_or_else(|| "?".to_string());
+                    vec![json!({ "pid": pid, "name": sanitize(&name) })]
+                })
+                .unwrap_or_default();
+            let listening = conn.listening();
+            let wildcard_bind = conn.wildcard();
+            let loopback = conn.loopback();
+            json!({
+                "proto": conn.proto,
+                "local": conn.local,
+                "remote": conn.remote,
+                "state": conn.state,
+                "listening": listening,
+                "wildcard_bind": wildcard_bind,
+                "loopback": loopback,
+                "uid": Value::Null,
+                "inode": Value::Null,
+                "processes": processes,
+            })
+        })
+        .collect();
+
+    json!({ "total": total, "returned": rows.len(), "truncated": total > rows.len(), "connections": rows })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_windows_netstat_tcp_and_udp() {
+        let sample = "\
+Active Connections
+
+  Proto  Local Address          Foreign Address        State           PID
+  TCP    0.0.0.0:135            0.0.0.0:0              LISTENING       1234
+  TCP    127.0.0.1:5000         127.0.0.1:51234        ESTABLISHED     4321
+  TCP    [::]:445               [::]:0                 LISTENING       4
+  UDP    0.0.0.0:5353           *:*                                    999
+";
+        let rows = parse_netstat_windows(sample);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].state, "LISTEN");
+        assert!(rows[0].wildcard());
+        assert_eq!(rows[0].pid, Some(1234));
+        assert_eq!(rows[1].state, "ESTABLISHED");
+        assert!(rows[1].loopback());
+        assert!(rows[2].wildcard());
+        assert_eq!(rows[3].proto, "udp");
+        assert!(!rows[3].listening());
+        assert_eq!(rows[3].pid, Some(999));
+    }
+
+    #[test]
+    fn parses_lsof_output_with_pids() {
+        let sample = "\
+COMMAND     PID   USER   FD   TYPE             DEVICE SIZE/OFF NODE NAME
+rapportd    495 alice    8u  IPv4 0x1234abc     0t0  TCP *:49152 (LISTEN)
+curl       4242 alice    5u  IPv4 0x5678def     0t0  TCP 127.0.0.1:5000->127.0.0.1:51234 (ESTABLISHED)
+mDNSRes    321 alice   12u  IPv6 0x999         0t0  UDP *:5353 
+";
+        let rows = parse_lsof_output(sample);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].pid, Some(495));
+        assert_eq!(rows[0].local, "*:49152");
+        assert_eq!(rows[0].state, "LISTEN");
+        assert!(rows[0].wildcard());
+        assert_eq!(rows[0].command.as_deref(), Some("rapportd"));
+        assert_eq!(rows[1].state, "ESTABLISHED");
+        assert_eq!(rows[1].remote, "127.0.0.1:51234");
+        assert!(rows[1].loopback());
+        assert_eq!(rows[2].proto, "udp");
+        assert!(!rows[2].listening());
+    }
+
+    #[test]
+    fn parses_macos_netstat_addresses() {
+        let sample = "\
+Proto Recv-Q Send-Q  Local Address          Foreign Address        (state)    
+tcp4       0      0  127.0.0.1.8080         *.*                    LISTEN     
+tcp6       0      0  ::1.8080               *.*                    LISTEN     
+udp4       0      0  *.5353                 *.*                               
+";
+        let rows = parse_netstat_macos(sample);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].local, "127.0.0.1:8080");
+        assert_eq!(rows[0].state, "LISTEN");
+        assert!(rows[0].loopback());
+        assert_eq!(rows[1].local, "[::1]:8080");
+        assert!(rows[1].loopback());
+        assert_eq!(rows[2].proto, "udp");
+        assert_eq!(rows[2].local, "*:5353");
+    }
+}

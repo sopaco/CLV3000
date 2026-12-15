@@ -3,13 +3,87 @@
 
 use crate::localtime::Timestamp;
 use crate::paths;
+use crate::scan::{ScanKind, ScanTrigger};
+use clv3000_security_use::{AiEngineConfig, AuditReport};
 use serde::{Deserialize, Serialize};
 
+/// 历史记录里保存的单条威胁快照（路径 + 病毒名）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ThreatSnapshot {
+    pub path: String,
+    pub virus_name: String,
+}
+
+/// 历史扫描记录上限（FIFO 淘汰）。
+pub const MAX_HISTORY: usize = 100;
+
+/// 单条记录里最多保留的威胁数——避免历史把 config.toml 撑到几 MB。
+pub const MAX_RECORDED_THREATS: usize = 200;
+
+/// 一次扫描的持久化摘要。新增字段一律 `#[serde(default)]`，保证老版本
+/// config.toml 仍能加载（见 `AppConfig::load`）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanRecord {
     pub time: Timestamp,
     pub threats_found: usize,
     pub scanned_count: usize,
+    #[serde(default)]
+    pub kind: ScanKind,
+    #[serde(default)]
+    pub trigger: ScanTrigger,
+    /// 扫描耗时（秒）。
+    #[serde(default)]
+    pub elapsed_secs: f64,
+    /// 因权限/读取错误等原因未能扫描的文件数（真实检测缺口）。
+    #[serde(default)]
+    pub incomplete_count: usize,
+    /// 因超过大小上限被策略性跳过的文件数（不是错误，但没有真正扫描）。
+    #[serde(default)]
+    pub skipped_count: usize,
+    /// 当次威胁清单快照（上限见 `MAX_RECORDED_THREATS`）。
+    #[serde(default)]
+    pub threats: Vec<ThreatSnapshot>,
+    /// 扫描目标（自定义扫描时非空）。
+    #[serde(default)]
+    pub target: Option<String>,
+    /// 自动处置之后仍需要用户处理的威胁数。老记录没有该字段：`None` 时按
+    /// `threats_found` 处理（保守地视为未处置）。
+    #[serde(default)]
+    pub unresolved: Option<usize>,
+    /// 本次扫描被取消（用户中止）。取消记录进历史，但不参与「上次扫描」状态。
+    #[serde(default)]
+    pub cancelled: bool,
+    /// 本次扫描被自动处置（隔离/删除）的威胁数。
+    #[serde(default)]
+    pub auto_handled: usize,
+}
+
+impl Default for ScanRecord {
+    fn default() -> Self {
+        Self {
+            time: Timestamp::now(),
+            threats_found: 0,
+            scanned_count: 0,
+            kind: ScanKind::Quick,
+            trigger: ScanTrigger::Manual,
+            elapsed_secs: 0.0,
+            incomplete_count: 0,
+            skipped_count: 0,
+            threats: Vec::new(),
+            target: None,
+            unresolved: None,
+            cancelled: false,
+            auto_handled: 0,
+        }
+    }
+}
+
+impl ScanRecord {
+    /// 仍待处理的威胁数。新记录用显式 `unresolved`；老记录退回 `threats_found`。
+    #[allow(dead_code)]
+    pub fn unresolved_count(&self) -> usize {
+        self.unresolved.unwrap_or(self.threats_found)
+    }
 }
 
 /// 数量加千分位：128450 → "128,450"。全盘扫描动辄几十万文件，不加分隔符
@@ -79,6 +153,75 @@ pub struct QuarantineEntry {
     pub stored_name: String,
 }
 
+/// OpenAI 兼容推理点的用户配置（AI Audit）。
+///
+/// 空字段回退到 `CLV3000_AI_URL` / `CLV3000_AI_K` / `CLV3000_AI_MODELNAME`
+/// 环境变量，方便无 GUI 的测试与命令行环境；三项都齐全才算配置完成。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiOptions {
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub model: String,
+    /// 单次审计的超时（分钟）。默认 7 分钟：推理模型 + 多轮工具调用需要留余量。
+    #[serde(default = "default_ai_timeout_minutes")]
+    pub timeout_minutes: u32,
+}
+
+fn default_ai_timeout_minutes() -> u32 {
+    7
+}
+
+impl Default for AiOptions {
+    fn default() -> Self {
+        Self {
+            base_url: String::new(),
+            api_key: String::new(),
+            model: String::new(),
+            timeout_minutes: default_ai_timeout_minutes(),
+        }
+    }
+}
+
+impl AiOptions {
+    /// 解析出实际生效的推理点配置（配置字段优先，空字段用环境变量兜底）。
+    /// 三项齐全才返回 `Some`。
+    pub fn resolved(&self) -> Option<AiEngineConfig> {
+        let pick = |value: &str, key: &str| {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                trimmed.to_string()
+            } else {
+                std::env::var(key).unwrap_or_default().trim().to_string()
+            }
+        };
+        let config = AiEngineConfig {
+            base_url: pick(&self.base_url, "CLV3000_AI_URL"),
+            api_key: pick(&self.api_key, "CLV3000_AI_K"),
+            model: pick(&self.model, "CLV3000_AI_MODELNAME"),
+        }
+        .normalized();
+        config.is_complete().then_some(config)
+    }
+
+    /// GUI 提示用：当前进程环境里是否提供了完整的兜底变量。
+    pub fn has_env_fallback(&self) -> bool {
+        ["CLV3000_AI_URL", "CLV3000_AI_K", "CLV3000_AI_MODELNAME"]
+            .iter()
+            .all(|key| {
+                std::env::var(key)
+                    .map(|value| !value.trim().is_empty())
+                    .unwrap_or(false)
+            })
+    }
+
+    pub fn timeout_secs(&self) -> u64 {
+        u64::from(self.timeout_minutes.clamp(1, 60)) * 60
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub last_quick_scan: Option<ScanRecord>,
@@ -106,6 +249,15 @@ pub struct AppConfig {
     /// 病毒库更新完成后自动跑一次扫描。
     #[serde(default)]
     pub auto_scan_after_update: bool,
+    /// 扫描历史（最新在前，FIFO 上限 `MAX_HISTORY`），History 页「Scans」标签的数据源。
+    #[serde(default)]
+    pub scan_history: Vec<ScanRecord>,
+    /// AI Audit 推理点配置。
+    #[serde(default)]
+    pub ai: AiOptions,
+    /// 最近一次 AI 审计结果。审计结束时由应用写入；处置 finding 后更新。
+    #[serde(default)]
+    pub last_ai_audit: Option<AuditReport>,
 }
 
 fn default_true() -> bool {
@@ -128,6 +280,9 @@ impl Default for AppConfig {
             auto_scan_on_boot: false,
             scheduled_scan: None,
             auto_scan_after_update: false,
+            scan_history: Vec::new(),
+            ai: AiOptions::default(),
+            last_ai_audit: None,
         }
     }
 }
@@ -173,6 +328,20 @@ impl AppConfig {
 
     pub fn add_quarantined(&mut self, entry: QuarantineEntry) {
         self.quarantined.push(entry);
+        self.save();
+    }
+
+    /// 追加一条扫描历史（最新在前，超过上限淘汰最旧记录）并落盘。
+    pub fn record_scan(&mut self, record: ScanRecord) {
+        self.scan_history.insert(0, record);
+        self.scan_history.truncate(MAX_HISTORY);
+        self.save();
+    }
+
+    /// 清空扫描历史（历史页的清理动作）。只删历史列表：`last_quick_scan` /
+    /// `last_full_scan` 与隔离区/忽略表都不动。
+    pub fn clear_scan_history(&mut self) {
+        self.scan_history.clear();
         self.save();
     }
 

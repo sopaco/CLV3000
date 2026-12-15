@@ -85,6 +85,12 @@ pub mod radius {
 
 /// 全局一次性设置：字体大小、圆角、间距、配色。
 pub fn apply(ctx: &Context) {
+    // 固定深色主题：应用自绘的界面是深色，但 TextEdit / checkbox / DragValue /
+    // ComboBox 等原生控件读的是 ctx 当前主题的 visuals。主题偏好默认跟随系统，
+    // 系统处于浅色外观时 `theme()` 解析成 Light；而 `set_visuals` 只写当前
+    // 主题那一份样式，系统主题事件一切换就退回 egui 内置的 light_style ——
+    // 深色卡片上冒出一块白底黑字的输入框（AI 设置页真实出现过）。
+    ctx.set_theme(egui::ThemePreference::Dark);
     let mut visuals = Visuals::dark();
     visuals.override_text_color = Some(colors::TEXT_PRIMARY);
     visuals.panel_fill = colors::BG_APP;
@@ -96,7 +102,16 @@ pub fn apply(ctx: &Context) {
     visuals.widgets.inactive.bg_fill = colors::BG_CARD;
     visuals.widgets.inactive.weak_bg_fill = colors::BG_CARD;
     visuals.widgets.hovered.bg_fill = colors::ACCENT_BLUE_BG;
+    visuals.widgets.hovered.weak_bg_fill = colors::ACCENT_BLUE_BG;
     visuals.widgets.active.bg_fill = colors::ACCENT_BLUE_BG;
+    visuals.widgets.active.weak_bg_fill = colors::ACCENT_BLUE_BG;
+    visuals.widgets.open.bg_fill = colors::BG_CARD;
+    visuals.widgets.open.weak_bg_fill = colors::BG_CARD;
+    // 原生控件的描边：内置 dark 的 bg_stroke 偏亮灰，跟我们的低对比边框语言
+    // 不搭。统一用 BORDER / BORDER_STRONG / ACCENT_BLUE 三档。
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, colors::BORDER);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, colors::BORDER_STRONG);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, colors::ACCENT_BLUE);
     visuals.selection.bg_fill = colors::ACCENT_BLUE_BG;
     visuals.selection.stroke = Stroke::new(1.0, colors::ACCENT_BLUE);
     // "取消扫描"那个链接默认会用 egui 自己的蓝，跟我们的品牌蓝不是同一个色号，
@@ -120,13 +135,15 @@ pub fn apply(ctx: &Context) {
     ] {
         w.corner_radius = CornerRadius::same(2);
     }
-    ctx.set_visuals(visuals);
+    // 注意用 `all_styles_mut` 把 visuals 写进 dark/light 两份样式，而不是
+    // `ctx.set_visuals`（后者只改当前主题那一份，另一个主题会保留 egui 内置值）。
 
     // `all_styles_mut` 同时设置 light_style（防御性）；本项目固定深色主题。
     // 字号层级：Small(12.5) 是正文 14 的下一档，专给说明文字/路径/徽标——
     // 2026-10 评审前 Small 被改成与 Body 同为 14，`.small()` 完全无效，
     // 页面所有文字一样大、层级全靠颜色硬撑。
     ctx.all_styles_mut(|style| {
+        style.visuals = visuals.clone();
         style.spacing.item_spacing = egui::vec2(10.0, 10.0);
         style.spacing.button_padding = egui::vec2(14.0, 8.0);
 
@@ -152,5 +169,38 @@ pub fn accent_for(cpu_or_mem_percent: f32) -> Color32 {
         colors::AMBER
     } else {
         colors::ACCENT_BLUE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 系统外观是浅色时，原生控件（TextEdit / checkbox / ComboBox）也不能退回
+    /// egui 内置的浅色样式：apply 必须固定深色主题，并把 visuals 写进两份样式。
+    #[test]
+    fn apply_forces_dark_visuals_regardless_of_system_theme() {
+        let ctx = Context::default();
+        ctx.options_mut(|options| {
+            options.theme_preference = egui::ThemePreference::System;
+        });
+        apply(&ctx);
+        assert_eq!(
+            ctx.options(|options| options.theme_preference),
+            egui::ThemePreference::Dark,
+            "主题偏好应被固定为 Dark，而不是跟随系统"
+        );
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            let style = ctx.style_of(theme);
+            assert_eq!(
+                style.visuals.extreme_bg_color,
+                colors::BG_SIDEBAR,
+                "输入框底色应使用深色主题 token"
+            );
+            assert_eq!(
+                style.visuals.override_text_color,
+                Some(colors::TEXT_PRIMARY)
+            );
+        }
     }
 }

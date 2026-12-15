@@ -1,12 +1,20 @@
+[workspace]
+members = [".", "crates/clv3000-security-use"]
+resolver = "3"
+
 [package]
 name = "clv3000"
 version = "0.7.8"
 edition = "2024"
 
 [dependencies]
+clv3000-security-use = { path = "crates/clv3000-security-use" }
 anyhow = "1.0.104"
 directories = "6.0.0"
-eframe = { version = "0.36.1", default-features = false, features = ["glow", "default_fonts"] }
+# links：egui 的 OpenUrl 命令只有在 egui-winit 的 links 特性开启时才会真的调
+# webbrowser 打开系统浏览器；关掉它（默认特性里包含）后 open_url 会被编译成空操作，
+# About 页的品牌卡 / GitHub / Website 点了没反应（曾出现的真实问题）。
+eframe = { version = "0.36.1", default-features = false, features = ["glow", "default_fonts", "links"] }
 egui = "0.36.1"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 muda = "0.19.3"
@@ -31,7 +39,7 @@ egui_kittest = { version = "0.36.1", default-features = false, features = ["snap
 # Win32_System_Registry：`autostart.rs`（HKCU\...\Run 开机自启动开关）和
 # `context_menu.rs`（HKCU\Software\Classes 右键"用 CLV3000 扫描"）共用同一个
 # feature，都是只读写 HKEY_CURRENT_USER，不需要管理员权限。
-windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_UI_Controls", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_System_ProcessStatus", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_Security", "Win32_Security_WinTrust", "Win32_Security_Cryptography", "Win32_System_SystemInformation", "Win32_System_Registry"] }
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_UI_Controls", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_System_ProcessStatus", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_Security", "Win32_Security_WinTrust", "Win32_Security_Cryptography", "Win32_System_SystemInformation", "Win32_System_Registry", "Win32_System_Time"] }
 # `windows_chrome.rs`：从 eframe/winit 借出 HWND 用于 Win32 窗体样式对齐。
 # 版本必须与 eframe/winit 锁定的 raw-window-handle 一致（当前 0.6），否则 trait 不匹配。
 raw-window-handle = "0.6"
@@ -50,6 +58,9 @@ objc2 = "0.6.4"
 objc2-app-kit = "0.3.2"
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSProcessInfo", "NSString", "NSNotification"] }
 block2 = "0.6"
+# `localtime.rs`：macOS 上用线程安全的 `localtime_r` 取本地时间（含夏令时），
+# 与 `date` 命令看到的一致。
+libc = "0.2"
 
 # 给 exe 嵌图标资源用的（见 build.rs）。
 #

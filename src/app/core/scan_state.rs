@@ -1,7 +1,7 @@
 //! 扫描页状态机：`ScanPhase` 与 `ScanPageState`，以及可单测的 `apply_scan_event`。
 
 use crate::config::AppConfig;
-use crate::scan::{self, CancelFlag, ScanEvent, ScanKind, Threat};
+use crate::scan::{self, CancelFlag, ScanEvent, ScanKind, ScanTrigger, Threat};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::Receiver;
@@ -42,6 +42,10 @@ pub(crate) struct ScanPageState {
     pub(crate) engine_loading_remaining: usize,
     pub(crate) walk_files_found: usize,
     pub(crate) engine_scanning_path: Option<String>,
+    /// 本次扫描的触发来源（写进历史记录）。
+    pub(crate) trigger: ScanTrigger,
+    /// 自定义扫描目标（普通扫描为 `None`）。
+    pub(crate) target: Option<String>,
     /// 威胁列表弹窗是否打开（弹窗渲染见 `pages/scan.rs::threats_modal`）。
     pub(crate) threats_modal_open: bool,
     #[allow(dead_code)]
@@ -185,6 +189,8 @@ impl ScanPageState {
             engine_loading_remaining: 0,
             walk_files_found: 0,
             engine_scanning_path: None,
+            trigger: ScanTrigger::Manual,
+            target: None,
             threats_modal_open: false,
             pending_force_quarantine: None,
             force_quarantine_rx: None,
@@ -200,9 +206,15 @@ impl ScanPageState {
     }
 
     pub(crate) fn start(&mut self, scan_removable: bool) {
+        self.start_with_trigger(scan_removable, ScanTrigger::Manual);
+    }
+
+    pub(crate) fn start_with_trigger(&mut self, scan_removable: bool, trigger: ScanTrigger) {
         if self.is_running() {
             return;
         }
+        self.trigger = trigger;
+        self.target = None;
         self.threats.clear();
         self.threats_modal_open = false;
         self.last_error = None;
@@ -241,6 +253,8 @@ impl ScanPageState {
         if self.is_running() {
             return;
         }
+        self.trigger = ScanTrigger::Custom;
+        self.target = Some(target.display().to_string());
         self.threats.clear();
         self.threats_modal_open = false;
         self.last_error = None;

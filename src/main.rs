@@ -18,6 +18,7 @@ mod quarantine;
 mod scan;
 mod single_instance;
 mod sysmon;
+mod system_info;
 mod theme;
 mod tray;
 mod wakeup;

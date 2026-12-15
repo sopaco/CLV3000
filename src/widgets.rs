@@ -42,6 +42,9 @@ pub fn page_header(
         );
         ui.add_space(12.0);
         ui.vertical(|ui| {
+            // 标题与副标题贴紧一档：默认 item_spacing.y=10 让页头虚高 ~7px，
+            // 各页首屏内容随之下移。
+            ui.spacing_mut().item_spacing.y = 3.0;
             bold_label(ui, title, 20.0, colors::TEXT_PRIMARY);
             ui.label(
                 egui::RichText::new(subtitle)
@@ -371,9 +374,6 @@ pub fn stat_card(
 /// 返回是否被用户切换（切换后 `checked` 已经是新值）。
 pub fn toggle_checkbox(ui: &mut Ui, checked: &mut bool, enabled: bool, label: &str) -> bool {
     const BOX: f32 = 18.0;
-    // 圆角走 SM 刻度（3px）：18px 的方框用 4px 已经有 22% 的圆，比"干练"
-    // 的整体基调差一档。
-    const RADIUS: f32 = crate::theme::radius::SM_PX;
 
     let (rect, response) = ui.allocate_exact_size(
         Vec2::splat(BOX),
@@ -391,8 +391,26 @@ pub fn toggle_checkbox(ui: &mut Ui, checked: &mut bool, enabled: bool, label: &s
         egui::WidgetInfo::labeled(egui::WidgetType::Checkbox, *checked, label.to_owned())
     });
 
-    let painter = ui.painter();
-    if *checked {
+    paint_checkbox(ui.painter(), rect, *checked, enabled, interact.hovered());
+
+    if enabled && interact.clicked() {
+        *checked = !*checked;
+        return true;
+    }
+    false
+}
+
+/// 复选框的绘制部分：18px 方框，勾选时品牌蓝实底 + 白色对勾，未勾选时描边。
+/// 提取出来给 `toggle_checkbox` 与 `toggle_checkbox_labeled` 共用。
+fn paint_checkbox(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    checked: bool,
+    enabled: bool,
+    hovered: bool,
+) {
+    const RADIUS: f32 = crate::theme::radius::SM_PX;
+    if checked {
         let fill = if enabled {
             colors::ACCENT_ACTION
         } else {
@@ -419,7 +437,7 @@ pub fn toggle_checkbox(ui: &mut Ui, checked: &mut bool, enabled: bool, label: &s
         ));
     } else {
         let stroke = if enabled {
-            if interact.hovered() {
+            if hovered {
                 colors::ACCENT_BLUE
             } else {
                 colors::BORDER_STRONG
@@ -434,7 +452,57 @@ pub fn toggle_checkbox(ui: &mut Ui, checked: &mut bool, enabled: bool, label: &s
             egui::epaint::StrokeKind::Inside,
         );
     }
+}
 
+/// 带可见标签的复选框：18px 方框 + 8px 间距 + 标签文字，整行都是点击目标。
+///
+/// 跟 `toggle_checkbox` 的区别：那个只画方框、标签要调用方另排（`ui.label`
+/// 会再生成一个同名文本节点，accesskit / kittest 按 label 查询时就撞名）；
+/// 这里文字直接由同一个 widget 绘制，只暴露一个 Checkbox 节点。
+/// 返回是否被用户切换（切换后 `checked` 已经是新值）。
+pub fn toggle_checkbox_labeled(
+    ui: &mut Ui,
+    checked: &mut bool,
+    enabled: bool,
+    label: &str,
+) -> bool {
+    const BOX: f32 = 18.0;
+    const GAP: f32 = 8.0;
+    const FONT: f32 = 12.5;
+    let height = 22.0;
+    let text_width = measure_text_width(ui, label, FONT);
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(BOX + GAP + text_width, height),
+        if enabled { Sense::click() } else { Sense::hover() },
+    );
+    let interact = if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    };
+    interact.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Checkbox, *checked, label.to_owned())
+    });
+    let box_rect = egui::Rect::from_min_size(
+        rect.min + Vec2::new(0.0, (height - BOX) * 0.5),
+        Vec2::splat(BOX),
+    );
+    paint_checkbox(ui.painter(), box_rect, *checked, enabled, interact.hovered());
+    ui.painter().text(
+        egui::pos2(box_rect.max.x + GAP, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(FONT),
+        if enabled {
+            if interact.hovered() {
+                colors::TEXT_PRIMARY
+            } else {
+                colors::TEXT_SECONDARY
+            }
+        } else {
+            colors::TEXT_MUTED
+        },
+    );
     if enabled && interact.clicked() {
         *checked = !*checked;
         return true;
@@ -840,18 +908,96 @@ pub enum ThreatAction {
 /// 常量——两边各写一份 14.0 迟早会漂移。
 const PILL_H_PAD: f32 = 14.0;
 
-/// 威胁卡片上"隔离"/"忽略"用的小胶囊按钮。不用 `egui::Button` 是因为想让两个按钮
-/// 的尺寸/圆角/居中方式完全统一可控（`egui::Button` 默认样式在深色红卡片背景上
-/// 对比度不太对，两个按钮风格也不一致）。`filled=true` 是红底白字的"隔离"，
-/// `filled=false` 是描边的"忽略"。`pub(crate)`：设置页（`app/settings.rs`）的
-/// "还原/删除/移除"按钮复用同一套样式，不重新造一套。
+/// 小胶囊按钮的语义配色。
+///
+/// 最初 `pill_button` 只服务威胁卡的"隔离/忽略"，所以只有一套红底/红边配色。
+/// 后来设置页、历史页把它当通用小按钮复用，中性的 "Restore/Cancel" 若沿用红边
+/// 会被读作"这是破坏性动作"。现在按语义拆开：只有真正的破坏性动作才用红。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PillTone {
+    /// 破坏性动作（隔离/删除）：红底或红边。
+    Danger,
+    /// 一屏里唯一的推进动作：品牌蓝实底 + 白字。
+    Primary,
+    /// 常规次要动作（Cancel/Remove/Restore）：透明底 + BORDER 描边。
+    Neutral,
+}
+
+/// 威胁卡片上"隔离"/"忽略"用的小胶囊按钮（危险配色）。不用 `egui::Button` 是因为
+/// 想让两个按钮的尺寸/圆角/居中方式完全统一可控（`egui::Button` 默认样式在深色
+/// 红卡片背景上对比度不太对，两个按钮风格也不一致）。`filled=true` 是红底白字的
+/// "隔离"，`filled=false` 是红边描边的"忽略"。
+///
+/// 非危险动作请用 `pill_button_tone(..., PillTone::Neutral/Primary)`。
 pub(crate) fn pill_button(ui: &mut Ui, label: &str, filled: bool) -> bool {
+    pill_button_tone(ui, label, filled, PillTone::Danger)
+}
+
+/// `pill_button_tone` 的配色决策（纯函数，便于单测回归）。
+fn pill_colors(tone: PillTone, filled: bool, hovered: bool) -> (Color32, Stroke) {
+    match (tone, filled) {
+        // 危险实底按钮用 RED_ACTION（深一档，白字 ≥4.5:1），不用状态红 RED。
+        (PillTone::Danger, true) => (
+            if hovered {
+                colors::RED_ACTION_HOVER
+            } else {
+                colors::RED_ACTION
+            },
+            Stroke::NONE,
+        ),
+        (PillTone::Danger, false) => (
+            if hovered {
+                colors::BG_CARD
+            } else {
+                Color32::TRANSPARENT
+            },
+            Stroke::new(1.0, colors::RED_BORDER),
+        ),
+        // 主动作：与 primary_button 同一套品牌蓝。
+        (PillTone::Primary, true) => (
+            if hovered {
+                colors::ACCENT_ACTION_HOVER
+            } else {
+                colors::ACCENT_ACTION
+            },
+            Stroke::NONE,
+        ),
+        (PillTone::Primary, false) => (
+            if hovered {
+                colors::ACCENT_BLUE_BG
+            } else {
+                Color32::TRANSPARENT
+            },
+            Stroke::new(1.0, colors::ACCENT_BLUE),
+        ),
+        // 中性：卡片底 + BORDER 描边，和 ghost_button/action_button 同一族。
+        (PillTone::Neutral, true) => (
+            if hovered {
+                colors::ACCENT_BLUE_BG
+            } else {
+                colors::BG_CARD
+            },
+            Stroke::new(1.0, colors::BORDER),
+        ),
+        (PillTone::Neutral, false) => (
+            if hovered {
+                colors::BG_CARD
+            } else {
+                Color32::TRANSPARENT
+            },
+            Stroke::new(1.0, colors::BORDER),
+        ),
+    }
+}
+
+/// 同 `pill_button`，但可指定语义配色（见 `PillTone`）。
+pub(crate) fn pill_button_tone(ui: &mut Ui, label: &str, filled: bool, tone: PillTone) -> bool {
     const V_PAD: f32 = 7.0;
 
-    let text_color = if filled {
-        Color32::WHITE
-    } else {
-        colors::TEXT_SECONDARY
+    let text_color = match (tone, filled) {
+        (PillTone::Danger | PillTone::Primary, true) => Color32::WHITE,
+        (PillTone::Neutral, true) => colors::TEXT_PRIMARY,
+        (_, false) => colors::TEXT_SECONDARY,
     };
     let font_id = FontId::proportional(13.0);
     let galley = ui
@@ -874,22 +1020,7 @@ pub(crate) fn pill_button(ui: &mut Ui, label: &str, filled: bool) -> bool {
     interact.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.to_owned())
     });
-    let (fill, stroke) = if filled {
-        // 危险实底按钮用 RED_ACTION（深一档，白字 ≥4.5:1），不用状态红 RED。
-        let fill = if interact.hovered() {
-            colors::RED_ACTION_HOVER
-        } else {
-            colors::RED_ACTION
-        };
-        (fill, Stroke::NONE)
-    } else {
-        let fill = if interact.hovered() {
-            colors::BG_CARD
-        } else {
-            Color32::TRANSPARENT
-        };
-        (fill, Stroke::new(1.0, colors::RED_BORDER))
-    };
+    let (fill, stroke) = pill_colors(tone, filled, interact.hovered());
     let shape = egui::epaint::RectShape::new(
         bg_rect,
         // 圆角走 MD 刻度，不再是胶囊：同一弹窗里 primary_button/action_button
@@ -913,6 +1044,62 @@ pub(crate) fn pill_button(ui: &mut Ui, label: &str, filled: bool) -> bool {
 /// 模式同 `primary_button_width`）。
 pub(crate) fn pill_button_width(ui: &Ui, label: &str) -> f32 {
     PILL_H_PAD * 2.0 + measure_text_width(ui, label, 13.0)
+}
+
+/// 页面级 tab 胶囊按钮：当前 tab 用 `ACCENT_BLUE_BG` 填充高亮，跟侧栏 active 态
+/// 同一个视觉语言。设置页与历史页共用同一份实现（不要在页面里各抄一份，否则
+/// 两页的 tab 高度/圆角会漂移）。
+///
+/// 用"量尺寸 + 精确分配 + galley 居中绘制"这套（与 `pill_button_tone` 同源），
+/// 文字不进 accesskit 树，按钮本身补 `widget_info`：否则 kittest 查不到、屏幕
+/// 阅读器也读不出"这是个可切换的标签页"。
+pub fn tab_button(ui: &mut Ui, label: &str, active: bool) -> bool {
+    const H_PAD: f32 = 16.0;
+    const V_PAD: f32 = 8.0;
+    const FONT_SIZE: f32 = 14.0;
+
+    let text_color = if active {
+        colors::TEXT_PRIMARY
+    } else {
+        colors::TEXT_SECONDARY
+    };
+    let galley = ui.ctx().fonts_mut(|f| {
+        f.layout_no_wrap(
+            label.to_owned(),
+            FontId::proportional(FONT_SIZE),
+            text_color,
+        )
+    });
+    let text_size = galley.size();
+    let desired = Vec2::new(H_PAD * 2.0 + text_size.x, V_PAD * 2.0 + text_size.y);
+
+    let bg_idx = ui.painter().add(egui::Shape::Noop);
+    let (bg_rect, response) = ui.allocate_exact_size(desired, Sense::click());
+    let interact = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    interact.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.to_owned())
+    });
+    let fill = if active {
+        colors::ACCENT_BLUE_BG
+    } else if interact.hovered() {
+        colors::BG_CARD
+    } else {
+        Color32::TRANSPARENT
+    };
+    let shape = egui::epaint::RectShape::new(
+        bg_rect,
+        crate::theme::radius::MD,
+        fill,
+        Stroke::new(1.0, colors::BORDER),
+        egui::epaint::StrokeKind::Inside,
+    );
+    ui.painter().set(bg_idx, egui::Shape::Rect(shape));
+
+    let text_pos = bg_rect.center() - text_size / 2.0;
+    ui.painter()
+        .add(egui::epaint::TextShape::new(text_pos, galley, text_color));
+
+    interact.clicked()
 }
 
 /// 中性描边胶囊按钮（"Cancel Scan" 这类次要/退出动作）：透明底 + BORDER 描边 +

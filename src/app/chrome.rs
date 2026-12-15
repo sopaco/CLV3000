@@ -211,6 +211,16 @@ pub(super) fn sidebar(ui: &mut egui::Ui, _ctx: &egui::Context, app: &mut App) {
             draw: |p, r, s| icons::database(p, r, s),
         },
         SidebarItem {
+            page: Page::AiAudit,
+            label: "AI Audit",
+            draw: |p, r, s| icons::spark(p, r, s),
+        },
+        SidebarItem {
+            page: Page::History,
+            label: "History",
+            draw: |p, r, s| icons::clock(p, r, s),
+        },
+        SidebarItem {
             page: Page::Settings,
             label: "Settings",
             draw: |p, r, s| icons::gear(p, r, s),
@@ -231,29 +241,43 @@ pub(super) fn sidebar(ui: &mut egui::Ui, _ctx: &egui::Context, app: &mut App) {
     }
 
     // 底部版本号：填充图标列下方的大片留白，也让"关于"信息不必再挤在病毒库页。
+    // 它同时是 About 页的快捷入口：点一下直接跳到 Settings → About。
     ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
         ui.add_space(12.0);
         let version = format!("v{}", env!("CARGO_PKG_VERSION"));
-        if labeled {
+        let clicked = if labeled {
             ui.horizontal(|ui| {
                 // 与导航图标列左缘对齐（图标列起点 = SIDEBAR_INSET + 12）。
                 ui.add_space(12.0);
-                ui.label(
-                    egui::RichText::new(version)
-                        .color(colors::TEXT_MUTED)
-                        .small(),
-                );
-            });
+                version_label(ui, &version)
+            })
+            .inner
         } else {
-            ui.vertical_centered(|ui| {
-                ui.label(
-                    egui::RichText::new(version)
-                        .color(colors::TEXT_MUTED)
-                        .small(),
-                );
-            });
+            ui.vertical_centered(|ui| version_label(ui, &version)).inner
+        };
+        if clicked {
+            app.navigate(Page::Settings);
+            app.core.settings.tab = super::core::SettingsTab::About;
         }
     });
+}
+
+/// 侧栏底部的版本号：不只是静态文字，点一下跳到 Settings → About。
+///
+/// 用 `Label::sense(click)` 而不是自绘命中区：它能直接进 accesskit 树
+/// （读屏可聚焦、Enter/Space 可激活），同时保留小号弱化文字的观感。
+fn version_label(ui: &mut egui::Ui, version: &str) -> bool {
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(version)
+                .color(colors::TEXT_MUTED)
+                .small(),
+        )
+        .sense(egui::Sense::click()),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+    .on_hover_text("Open About")
+    .clicked()
 }
 
 /// 宽形态导航项：整行可点（图标 20 + 文字），active 行铺 ACCENT_BLUE_BG + 左缘
@@ -410,4 +434,65 @@ fn resource_meter(ui: &mut egui::Ui, label: &str, percent: f32, pct_text: &str) 
         painter.rect_filled(filled, 4.0, theme::accent_for(percent));
     }
     ui.label(egui::RichText::new(pct_text).color(colors::TEXT_PRIMARY));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::kittest::Queryable;
+
+    fn sidebar_harness() -> egui_kittest::Harness<'static, Option<App>> {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(Vec2::new(SIDEBAR_WIDE, 600.0))
+            .with_max_steps(10)
+            .build_ui_state(
+                |ui, app: &mut Option<App>| {
+                    let app = app.get_or_insert_with(|| {
+                        App::new(
+                            ui.ctx(),
+                            None,
+                            crate::lifecycle::InitialMode::ShowWindow,
+                        )
+                    });
+                    let ctx = ui.ctx().clone();
+                    sidebar(ui, &ctx, app);
+                },
+                None,
+            );
+        crate::theme::apply(&harness.ctx);
+        harness.run();
+        harness
+    }
+
+    /// 侧栏底部版本号是 About 页的快捷入口：点一下要跳到 Settings 并把 tab
+    /// 切到 About，而不是只换了页面、tab 还停在 General。
+    #[test]
+    fn clicking_sidebar_version_opens_settings_about_tab() {
+        let mut harness = sidebar_harness();
+        let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+        harness.get_by_label(&version).click();
+        harness.run();
+
+        let app = harness.state().as_ref().expect("App 已创建");
+        assert!(
+            app.core.page == Page::Settings,
+            "点版本号应跳到设置页，实际 page 不是 Settings"
+        );
+        assert!(
+            app.core.settings.tab == super::super::core::SettingsTab::About,
+            "点版本号应切到 About tab"
+        );
+    }
+
+    /// 侧栏必须能导航到 AI Audit 和 History 两个新页面。
+    #[test]
+    fn sidebar_navigates_to_ai_audit_and_history() {
+        let mut harness = sidebar_harness();
+        harness.get_by_label("AI Audit").click();
+        harness.run();
+        assert_eq!(harness.state().as_ref().unwrap().core.page, Page::AiAudit);
+        harness.get_by_label("History").click();
+        harness.run();
+        assert_eq!(harness.state().as_ref().unwrap().core.page, Page::History);
+    }
 }

@@ -1,0 +1,28 @@
+[package]
+name = "clv3000-security-use"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "AI security audit engine for CLV3000: adk-rust agent, tool use, preset instructions and context injection"
+
+[dependencies]
+# 只引入需要的 ADK 能力：OpenAI 兼容模型 + Agent/Runner/Session + 函数工具。
+# 不启用 server/telemetry/graph 等档位，避免把无关的重型依赖带进应用进程。
+adk-rust = { version = "3.0.0", default-features = false, features = [
+    "openai",
+    "agents",
+    "runner",
+    "sessions",
+    "tools",
+] }
+blake3 = "1"
+futures = "0.3"
+# 仅用于「Test connection」的最小探针；正式审计走 adk-rust 的模型客户端。
+# 保持最小特性集：不加 system-proxy —— 连接是直连的，不读系统/环境代理，
+# 避免把代理配置问题掺进探测结果（探针里显式 `.no_proxy()`）。
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# 进程/系统概况：跨平台只读采集（Windows / macOS），替代 Linux 专属的 /proc 读取。
+sysinfo = "0.39.6"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "net"] }

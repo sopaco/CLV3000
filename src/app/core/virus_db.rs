@@ -23,10 +23,11 @@ pub(crate) struct EngineProbe {
 pub(crate) struct VirusDbState {
     pub(crate) updating: bool,
     rx: Option<Receiver<Result<UpdateOutcome, String>>>,
-    version_rx: Option<Receiver<String>>,
+    version_rx: Option<Receiver<ClamAvInfo>>,
     /// 页面内容高度缓存（垂直居中用，见 `widgets::vertically_centered`）。
     pub(crate) content_height: f32,
     pub(crate) db_version: Option<String>,
+    pub(crate) engine_version: Option<String>,
     engine_probe: Option<EngineProbe>,
     /// 本次运行是否已经发起过一次自动检查。自动检查只在启动后做一次
     /// （结果与「上次检查」时间一起展示），不做高频轮询。
@@ -41,6 +42,7 @@ impl VirusDbState {
             version_rx: None,
             content_height: 0.0,
             db_version: None,
+            engine_version: None,
             engine_probe: None,
             auto_check_done: false,
         }
@@ -73,8 +75,8 @@ impl VirusDbState {
         let (tx, rx) = std::sync::mpsc::channel();
         self.version_rx = Some(rx);
         std::thread::spawn(move || {
-            let v = ClamAvInfo::database_version();
-            let _ = tx.send(v);
+            let info = ClamAvInfo::gather();
+            let _ = tx.send(info);
             ctx.request_repaint();
         });
     }
@@ -133,8 +135,13 @@ impl VirusDbState {
         };
 
         match self.version_rx.as_ref().map(|rx| rx.try_recv()) {
-            Some(Ok(v)) => {
-                self.db_version = Some(v);
+            Some(Ok(info)) => {
+                if !info.engine.is_empty() {
+                    self.engine_version = Some(info.engine);
+                }
+                if !info.database.is_empty() {
+                    self.db_version = Some(info.database);
+                }
                 self.version_rx = None;
             }
             Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {

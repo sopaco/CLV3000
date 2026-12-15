@@ -302,6 +302,63 @@ pub fn minimize(painter: &Painter, rect: Rect, stroke: Stroke) {
     painter.line_segment([map(rect, 0.2, 0.5), map(rect, 0.8, 0.5)], stroke);
 }
 
+/// "历史/时间"图标：圆表盘 + 时针分针，表达"过往的扫描记录"。侧边栏比
+/// `database`（病毒库）更需要区分度，别两个入口一个图标。
+pub fn clock(painter: &Painter, rect: Rect, stroke: Stroke) {
+    let c = rect.center();
+    let r = rect.width().min(rect.height()) * 0.38;
+    painter.circle_stroke(c, r, stroke);
+    // 分针指正上方、时针偏右下（约 5 点），比"两根针都朝上"更明确是钟表。
+    painter.line_segment([c, Pos2::new(c.x, c.y - r * 0.62)], stroke);
+    painter.line_segment([c, Pos2::new(c.x + r * 0.45, c.y + r * 0.26)], stroke);
+}
+
+/// 地球/网络图标：外圆 + 中央经线 + 两条纬线（About 页的链接行用）。用采样
+/// 折线画经线，避免依赖字体或 emoji。
+pub fn globe(painter: &Painter, rect: Rect, stroke: Stroke) {
+    let c = rect.center();
+    let r = rect.width().min(rect.height()) * 0.40;
+    painter.circle_stroke(c, r, stroke);
+
+    // 赤道
+    painter.line_segment([Pos2::new(c.x - r, c.y), Pos2::new(c.x + r, c.y)], stroke);
+
+    // 中央经线：一个竖着的椭圆（用参数方程采样）。
+    let pts: Vec<Pos2> = (0..=48)
+        .map(|i| {
+            let t = std::f32::consts::TAU * i as f32 / 48.0;
+            Pos2::new(c.x + r * 0.48 * t.sin(), c.y - r * t.cos())
+        })
+        .collect();
+    painter.add(Shape::line(pts, PathStroke::from(stroke)));
+
+    // 两条纬线：圆内的水平弦。
+    for dy in [-0.5_f32, 0.5] {
+        let y = c.y + r * dy;
+        let half = (r * r - (r * dy) * (r * dy)).sqrt();
+        painter.line_segment([Pos2::new(c.x - half, y), Pos2::new(c.x + half, y)], stroke);
+    }
+}
+
+/// AI 审计图标：四角星（sparkle）。四角星比"大脑/机器人"更容易在小尺寸下
+/// 保持可辨识，也和现有线性图标的笔画重量一致。
+pub fn spark(painter: &Painter, rect: Rect, stroke: Stroke) {
+    let center = rect.center();
+    let radius = rect.width().min(rect.height()) * 0.5;
+    let inner = radius * 0.24;
+    let points = [
+        Pos2::new(center.x, center.y - radius),
+        Pos2::new(center.x + inner, center.y - inner),
+        Pos2::new(center.x + radius, center.y),
+        Pos2::new(center.x + inner, center.y + inner),
+        Pos2::new(center.x, center.y + radius),
+        Pos2::new(center.x - inner, center.y + inner),
+        Pos2::new(center.x - radius, center.y),
+        Pos2::new(center.x - inner, center.y - inner),
+    ];
+    painter.add(polyline(&points, stroke, true));
+}
+
 /// 标题栏"关闭"按钮图标：一个 X。
 pub fn close(painter: &Painter, rect: Rect, stroke: Stroke) {
     painter.line_segment([map(rect, 0.2, 0.2), map(rect, 0.8, 0.8)], stroke);
