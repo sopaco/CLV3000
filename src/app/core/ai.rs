@@ -85,6 +85,8 @@ pub(crate) struct AiAuditState {
     pub(crate) confirm: Option<(usize, FindingAction)>,
     /// 未配置推理点时，用户点了 Run 弹出的引导。
     pub(crate) guide_open: bool,
+    /// 结果态点"Audit timeline"按钮后打开的时间线弹窗。
+    pub(crate) timeline_open: bool,
 }
 
 impl AiAuditState {
@@ -96,6 +98,9 @@ impl AiAuditState {
                 report
                     .trail
                     .iter()
+                    // 旧报告里可能保留"没有文本的推理步骤"（模型只发了工具调用）：
+                    // 不渲染没有内容的空卡片。
+                    .filter(|step| !(step.kind == "reasoning" && step.output.trim().is_empty()))
                     .map(|step| AiStep {
                         id: step.id,
                         kind: step.kind.clone(),
@@ -119,6 +124,7 @@ impl AiAuditState {
             selected: None,
             confirm: None,
             guide_open: false,
+            timeline_open: false,
         }
     }
 
@@ -133,14 +139,20 @@ impl AiAuditState {
         }
     }
 
-    /// 新一次审计开始前清空上一条时间线。
+    /// 新一次审计开始前清空上一条时间线（并收起可能还开着的旧时间线弹窗）。
     pub(crate) fn reset_steps(&mut self) {
         self.steps.clear();
+        self.timeline_open = false;
     }
 
     /// 应用一条步骤事件：同 id 原位更新（保留展开状态与开始时的输入），
     /// 新 id 追加到末尾。
     pub(crate) fn apply_step(&mut self, step: AuditStep) {
+        // 引擎撤销空推理步骤（模型只调用工具、没有叙述文本）。
+        if step.status == "skipped" {
+            self.steps.retain(|item| item.id != step.id);
+            return;
+        }
         if let Some(existing) = self.steps.iter_mut().find(|item| item.id == step.id) {
             existing.kind = step.kind;
             existing.label = step.label;
@@ -337,6 +349,8 @@ mod tests {
             tools_used: Vec::new(),
             truncated_results: false,
             trail: Vec::new(),
+            partial: false,
+            partial_reason: None,
         }
     }
 
@@ -354,6 +368,7 @@ mod tests {
             action: SuggestedAction::QuarantineFile,
             fingerprint: None,
             observed_unix: 0,
+            grounded: true,
         }
     }
 
@@ -441,8 +456,54 @@ mod tests {
         assert!(state.steps[0].expanded, "展开状态不应被后续更新重置");
         assert!(state.steps[0].is_error());
 
+        state.timeline_open = true;
         state.reset_steps();
         assert!(state.steps.is_empty());
+        assert!(!state.timeline_open, "新一次审计开始应收起旧的时间线弹窗");
+    }
+
+    #[test]
+    fn skipped_reasoning_step_is_removed_and_empty_legacy_trail_is_filtered() {
+        let mut state = AiAuditState::new(None);
+        state.apply_step(AuditStep {
+            id: 9,
+            kind: "reasoning".to_string(),
+            tool: String::new(),
+            label: "Thinking about what the evidence means".to_string(),
+            status: "running".to_string(),
+            input: String::new(),
+            output: String::new(),
+            duration_ms: 0,
+        });
+        assert_eq!(state.steps.len(), 1);
+        state.apply_step(AuditStep {
+            id: 9,
+            kind: "reasoning".to_string(),
+            tool: String::new(),
+            label: "Thinking about what the evidence means".to_string(),
+            status: "skipped".to_string(),
+            input: String::new(),
+            output: String::new(),
+            duration_ms: 5,
+        });
+        assert!(state.steps.is_empty(), "空推理步骤应被移除");
+
+        let mut legacy = report(vec![]);
+        legacy.trail = vec![AuditStep {
+            id: 1,
+            kind: "reasoning".to_string(),
+            tool: String::new(),
+            label: "Thinking about what the evidence means".to_string(),
+            status: "done".to_string(),
+            input: String::new(),
+            output: String::new(),
+            duration_ms: 10,
+        }];
+        let restored = AiAuditState::new(Some(legacy));
+        assert!(
+            restored.steps.is_empty(),
+            "旧报告里没有文本的推理步骤不应恢复成空卡片"
+        );
     }
 
     #[test]
@@ -475,11 +536,35 @@ mod tests {
             blake3: Some("0000".to_string()),
             size: 999,
             mtime_unix: 0,
+            full_coverage: true,
         });
         let rep = report(vec![stale]);
         let err = apply_action(0, FindingAction::Delete, Some(&rep), &mut config).unwrap_err();
         assert!(err.contains("stale evidence"), "{err}");
         assert!(path.exists(), "校验失败时不应删除文件");
+
+        // 缺少全量覆盖标记的指纹（旧报告/前缀哈希）同样拒绝处置。
+        let mut legacy = finding();
+        legacy.paths = vec![path.display().to_string()];
+        legacy.fingerprint = Some(clv3000_security_use::FileFingerprint {
+            blake3: Some(blake3::hash(b"original").to_hex().to_string()),
+            size: 8,
+            mtime_unix: 0,
+            full_coverage: false,
+        });
+        let rep = report(vec![legacy]);
+        let err = apply_action(0, FindingAction::Quarantine, Some(&rep), &mut config).unwrap_err();
+        assert!(err.contains("stale evidence"), "{err}");
+
+        // 未落地的 finding 不提供处置动作。
+        let mut ungrounded = finding();
+        ungrounded.paths = vec![path.display().to_string()];
+        ungrounded.grounded = false;
+        let rep = report(vec![ungrounded]);
+        let err = apply_action(0, FindingAction::Delete, Some(&rep), &mut config).unwrap_err();
+        assert!(err.contains("does not support file actions"), "{err}");
+        assert!(path.exists(), "未落地的 finding 不应触发删除");
+
         let _ = std::fs::remove_file(&path);
     }
 

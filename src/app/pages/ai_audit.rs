@@ -118,7 +118,11 @@ pub(crate) fn ai_audit_ui(
                     inset_row(ui, |ui| report_card(ui, report));
                     section_gap(ui);
                     if !state.steps.is_empty() {
-                        inset_row(ui, |ui| timeline_card(ui, state));
+                        inset_row(ui, |ui| {
+                            if timeline_button(ui, state.steps.len()) {
+                                state.timeline_open = true;
+                            }
+                        });
                         section_gap(ui);
                     }
                     if !report.findings.is_empty() {
@@ -145,9 +149,13 @@ pub(crate) fn ai_audit_ui(
                 }
                 _ => {}
             }
-            // 上一次尝试失败/取消但还没有完成报告时，仍保留它的时间线。
+            // 上一次尝试失败/取消但还没有完成报告时，仍保留它的时间线入口。
             if state.report.is_none() && !state.steps.is_empty() {
-                inset_row(ui, |ui| timeline_card(ui, state));
+                inset_row(ui, |ui| {
+                    if timeline_button(ui, state.steps.len()) {
+                        state.timeline_open = true;
+                    }
+                });
                 section_gap(ui);
             }
         });
@@ -156,6 +164,7 @@ pub(crate) fn ai_audit_ui(
     detail_modal(ui.ctx(), state);
     confirm_modal(ui.ctx(), state, &mut actions);
     guide_modal(ui.ctx(), state, &mut actions);
+    timeline_modal(ui.ctx(), state);
     actions
 }
 
@@ -257,37 +266,147 @@ fn attempt_notice_card(ui: &mut egui::Ui, notice: &str) {
         });
 }
 
-/// 完成/失败后保留的时间线：可展开查看每一步调用了什么、返回了什么（已脱敏）。
-fn timeline_card(ui: &mut egui::Ui, state: &mut AiAuditState) {
-    card_frame().show(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-        title(ui, "Audit timeline");
-        ui.add_space(4.0);
-        muted(
-            ui,
-            "Tool calls and parameters from this audit (secrets are redacted before display).",
-        );
-        ui.add_space(8.0);
-        let mut toggled = None;
-        egui::ScrollArea::vertical()
-            .id_salt("ai_audit_timeline_done")
-            .max_height(220.0)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                for (position, step) in state.steps.iter().rev().enumerate() {
-                    if position > 0 {
-                        ui.add_space(6.0);
+/// 结果态的时间线入口：一整行可点的次级按钮。点开后在独立弹窗里看完整
+/// 时间线——不再把嵌套列表压进页面卡片里的小滚动区（高度小、体验差）。
+fn timeline_button(ui: &mut egui::Ui, step_count: usize) -> bool {
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 40.0), egui::Sense::click());
+    let interact = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    interact.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Audit timeline")
+    });
+
+    let hovered = interact.hovered();
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        crate::theme::radius::LG,
+        colors::BG_CARD,
+        Stroke::new(
+            1.0,
+            if hovered {
+                colors::BORDER_STRONG
+            } else {
+                colors::BORDER
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+
+    // 左侧时钟图标，与时间线的"过往步骤"语义对应。
+    icons::clock(
+        painter,
+        egui::Rect::from_center_size(
+            egui::pos2(rect.left() + 22.0, rect.center().y),
+            Vec2::splat(16.0),
+        ),
+        Stroke::new(1.4, colors::TEXT_SECONDARY),
+    );
+    painter.text(
+        egui::pos2(rect.left() + 40.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        "Audit timeline",
+        egui::FontId::proportional(13.5),
+        colors::TEXT_PRIMARY,
+    );
+
+    // 右侧从外到内：进入箭头 → 步骤数。
+    let mut right = rect.right() - 18.0;
+    paint_chevron_right(painter, egui::pos2(right, rect.center().y));
+    right -= 14.0;
+    let count = format!(
+        "{step_count} step{}",
+        if step_count == 1 { "" } else { "s" }
+    );
+    painter.text(
+        egui::pos2(right, rect.center().y),
+        egui::Align2::RIGHT_CENTER,
+        &count,
+        egui::FontId::proportional(11.5),
+        colors::TEXT_MUTED,
+    );
+
+    interact.clicked()
+}
+
+/// 结果态的时间线弹窗：完整列出本次审计的每一步（由近到远），单行可展开
+/// 看输入参数与输出结果。尺寸随窗口自适应，列表独立滚动。
+fn timeline_modal(ctx: &egui::Context, state: &mut AiAuditState) {
+    if !state.timeline_open {
+        return;
+    }
+    if state.steps.is_empty() {
+        state.timeline_open = false;
+        return;
+    }
+
+    // 与威胁弹窗同一尺寸语言：宽约 60%（上限 620），列表区高度约 62%
+    // （下限 200 / 上限 500）——小屏不溢出、大屏能把时间线摊开看。
+    let screen = ctx.input(|i| i.viewport_rect());
+    let width = (screen.width() * 0.60).clamp(320.0, 620.0);
+    let list_height = (screen.height() * 0.62).clamp(200.0, 500.0);
+
+    let mut close = false;
+    let mut toggled = None;
+    let modal = egui::Modal::new(egui::Id::new("ai_audit_timeline"))
+        .backdrop_color(egui::Color32::from_black_alpha(120))
+        .frame(
+            egui::Frame::default()
+                .fill(colors::BG_CARD)
+                .stroke(Stroke::new(1.0, colors::BORDER))
+                .corner_radius(crate::theme::radius::LG)
+                .inner_margin(egui::Margin::same(22)),
+        )
+        .show(ctx, |ui| {
+            ui.set_width(width);
+            ui.horizontal(|ui| {
+                title(ui, "Audit timeline");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    muted(
+                        ui,
+                        &format!(
+                            "{} step{}",
+                            state.steps.len(),
+                            if state.steps.len() == 1 { "" } else { "s" }
+                        ),
+                    );
+                });
+            });
+            ui.add_space(4.0);
+            muted(
+                ui,
+                "Tool calls and parameters from this audit (secrets are redacted before display).",
+            );
+            ui.add_space(8.0);
+            egui::ScrollArea::vertical()
+                .id_salt("ai_audit_timeline_modal")
+                .max_height(list_height)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    for (position, step) in state.steps.iter().rev().enumerate() {
+                        if position > 0 {
+                            ui.add_space(6.0);
+                        }
+                        if step_row(ui, step) {
+                            toggled = Some(step.id);
+                        }
                     }
-                    if step_row(ui, step) {
-                        toggled = Some(step.id);
-                    }
+                    ui.add_space(2.0);
+                });
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if widgets::ghost_button(ui, "Close", true) {
+                    close = true;
                 }
             });
-        if let Some(id) = toggled {
-            state.toggle_step(id);
-        }
-    });
+        });
+    if let Some(id) = toggled {
+        state.toggle_step(id);
+    }
+    if close || modal.should_close() {
+        state.timeline_open = false;
+    }
 }
 
 /// 运行中的进度面板：头部固定（转圈 + "Analyzing the system…" + 阶段摘要），
@@ -444,17 +563,24 @@ fn step_row(ui: &mut egui::Ui, step: &AiStep) -> bool {
             let (line, _) = ui.allocate_exact_size(Vec2::new(width, 1.0), egui::Sense::hover());
             ui.painter().rect_filled(line, 0.0, colors::BORDER);
             ui.add_space(10.0);
-            step_detail_block(ui, "Input", &step.input, "No input parameters.", false);
-            ui.add_space(8.0);
+            let reasoning = step.kind == "reasoning";
+            // 推理步骤没有工具参数，不展示空的 Input 区块。
+            if !reasoning {
+                step_detail_block(ui, "Input", &step.input, "No input parameters.", false);
+                ui.add_space(8.0);
+            }
+            let empty_text = if reasoning {
+                "No text was returned for this turn."
+            } else if step.is_error() {
+                "No error detail was recorded."
+            } else {
+                "No output was recorded."
+            };
             step_detail_block(
                 ui,
-                "Result",
+                if reasoning { "Model output" } else { "Result" },
                 &step.output,
-                if step.is_error() {
-                    "No error detail was recorded."
-                } else {
-                    "No output was recorded."
-                },
+                empty_text,
                 step.is_error(),
             );
         }
@@ -512,6 +638,19 @@ fn paint_chevron(painter: &egui::Painter, center: egui::Pos2, expanded: bool) {
         center + Vec2::new(-4.0, -2.0 * dir),
         center + Vec2::new(0.0, 2.0 * dir),
         center + Vec2::new(4.0, -2.0 * dir),
+    ];
+    painter.add(egui::Shape::line(
+        points,
+        egui::epaint::PathStroke::from(Stroke::new(1.5, colors::TEXT_MUTED)),
+    ));
+}
+
+/// 指向右侧的箭头：表示"点开后还有内容"，用于打开弹窗的入口按钮。
+fn paint_chevron_right(painter: &egui::Painter, center: egui::Pos2) {
+    let points = vec![
+        center + Vec2::new(-2.0, -4.0),
+        center + Vec2::new(2.0, 0.0),
+        center + Vec2::new(-2.0, 4.0),
     ];
     painter.add(egui::Shape::line(
         points,
@@ -596,22 +735,27 @@ fn report_card(ui: &mut egui::Ui, report: &clv3000_security_use::AuditReport) {
         .stroke(Stroke::new(1.0, accent))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
+            // 头部只放标题与状态徽标；时间/工具次数单独一行并允许换行，
+            // 避免窄窗口下右侧元信息在横向布局里被裁掉。
+            ui.horizontal_wrapped(|ui| {
                 title(ui, "Last audit");
                 ui.add_space(8.0);
                 status_badge(ui, accent, label);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    muted(
-                        ui,
-                        &format!(
-                            "{} · {} tool calls · {:.0}s",
-                            finish_time(report),
-                            report.tool_calls,
-                            report.elapsed_secs
-                        ),
-                    );
-                });
+                if report.partial {
+                    ui.add_space(6.0);
+                    status_badge(ui, colors::AMBER, "Partial coverage");
+                }
             });
+            ui.add_space(4.0);
+            muted(
+                ui,
+                &format!(
+                    "{} · {} tool calls · {:.0}s",
+                    finish_time(report),
+                    report.tool_calls,
+                    report.elapsed_secs
+                ),
+            );
             ui.add_space(8.0);
             ui.label(
                 egui::RichText::new(if report.summary.trim().is_empty() {
@@ -624,6 +768,10 @@ fn report_card(ui: &mut egui::Ui, report: &clv3000_security_use::AuditReport) {
             if let Some(error) = &report.error {
                 ui.add_space(8.0);
                 ui.label(egui::RichText::new(error).color(colors::RED).small());
+            }
+            if let Some(reason) = &report.partial_reason {
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new(reason).color(colors::AMBER).small());
             }
             ui.add_space(6.0);
             muted(ui, &format!("Model: {}", report.model));
@@ -652,8 +800,13 @@ fn report_card(ui: &mut egui::Ui, report: &clv3000_security_use::AuditReport) {
                 ui.add_space(4.0);
                 muted(
                     ui,
-                    "No findings were reported for the surfaces probed above; unprobed \
-                     surfaces were not assessed.",
+                    if report.partial {
+                        "No findings were returned, but coverage was incomplete — do not \
+                         treat this as a clean result."
+                    } else {
+                        "No findings were reported for the surfaces probed above; unprobed \
+                         surfaces were not assessed."
+                    },
                 );
             }
         });
@@ -677,7 +830,8 @@ fn status_badge(ui: &mut egui::Ui, color: Color32, text: &str) {
 }
 
 fn findings_header(ui: &mut egui::Ui, report: &clv3000_security_use::AuditReport) {
-    ui.horizontal(|ui| {
+    // 说明文字较长：用可换行的横向布局，窄窗口下不会把内容顶出页面。
+    ui.horizontal_wrapped(|ui| {
         title(
             ui,
             &format!(
@@ -703,18 +857,25 @@ fn finding_card(
         .stroke(Stroke::new(1.0, accent))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
+            // 标题不能放在 `ui.horizontal` 里直接 `ui.label`：横向布局的默认
+            // wrap_mode 是 Extend，长标题会被当成单行无限展宽，把整张卡片撑出
+            // 窗口（正文随后按被撑宽的宽度排版，也被裁掉）。这里把徽标/分类
+            // 放一行，标题独占一行并显式换行。
             ui.horizontal(|ui| {
                 status_badge(ui, accent, finding.severity.label());
-                ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new(&finding.title)
-                        .color(colors::TEXT_PRIMARY)
-                        .strong(),
-                );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     muted(ui, finding.category.label());
                 });
             });
+            ui.add_space(6.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(&finding.title)
+                        .color(colors::TEXT_PRIMARY)
+                        .strong(),
+                )
+                .wrap(),
+            );
             ui.add_space(6.0);
             if !finding.detail.trim().is_empty() {
                 ui.label(egui::RichText::new(finding.detail.trim()).color(colors::TEXT_SECONDARY));
@@ -731,6 +892,14 @@ fn finding_card(
             if !finding.pids.is_empty() {
                 let pids: Vec<String> = finding.pids.iter().map(u32::to_string).collect();
                 muted(ui, &format!("PID {}", pids.join(", ")));
+            }
+            if !finding.grounded {
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new("Unverified · actions disabled")
+                        .color(colors::AMBER)
+                        .small(),
+                );
             }
             ui.add_space(8.0);
             // 最小窗口 440px（内容区 ~256px）下四个按钮放不下一行：wrapped 让
@@ -802,9 +971,19 @@ fn detail_modal(ctx: &egui::Context, state: &mut AiAuditState) {
                             severity_color(finding.severity),
                             finding.severity.label(),
                         );
-                        ui.add_space(8.0);
-                        widgets::bold_label(ui, &finding.title, 16.0, colors::TEXT_PRIMARY);
                     });
+                    ui.add_space(6.0);
+                    // 标题可能很长：独占一行按弹窗宽度换行（bold_label 是
+                    // layout_no_wrap，横向并排会溢出 380px 的弹窗）。
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&finding.title)
+                                .size(16.0)
+                                .strong()
+                                .color(colors::TEXT_PRIMARY),
+                        )
+                        .wrap(),
+                    );
                     ui.add_space(6.0);
                     muted(
                         ui,
@@ -822,6 +1001,13 @@ fn detail_modal(ctx: &egui::Context, state: &mut AiAuditState) {
                             &format!(
                                 "Evidence observed {when} · may be stale if the file changed"
                             ),
+                        );
+                    }
+                    if !finding.grounded {
+                        muted(
+                            ui,
+                            "Unverified · paths, PIDs or evidence could not be matched to \
+                             this audit's tool output; file actions are disabled.",
                         );
                     }
                     ui.add_space(10.0);
@@ -1031,6 +1217,7 @@ mod tests {
             action,
             fingerprint: None,
             observed_unix: 1_700_000_020,
+            grounded: true,
         }
     }
 
@@ -1048,6 +1235,8 @@ mod tests {
             tools_used: vec!["inspect_file".to_string()],
             truncated_results: false,
             trail: Vec::new(),
+            partial: false,
+            partial_reason: None,
         }
     }
 
@@ -1139,6 +1328,41 @@ mod tests {
             &[AiPageAction::Confirm(0, FindingAction::Quarantine)]
         );
         assert!(harness.state().confirm.is_none());
+    }
+
+    #[test]
+    fn ungrounded_finding_is_marked_unverified_without_action_buttons() {
+        let mut unverified = finding(Category::File, SuggestedAction::QuarantineFile);
+        unverified.grounded = false;
+        let state = AiAuditState::new(Some(report(vec![unverified])));
+        let (harness, _actions) = harness(state, true);
+        assert!(harness.query_by_label("Unverified · actions disabled").is_some());
+        assert_eq!(harness.query_all_by_label("Quarantine").count(), 0);
+        assert_eq!(harness.query_all_by_label("Delete").count(), 0);
+        assert!(harness.query_by_label("Details").is_some());
+    }
+
+    #[test]
+    fn partial_report_shows_coverage_warning_and_not_clean_message() {
+        let mut partial = report(Vec::new());
+        partial.partial = true;
+        partial.partial_reason = Some("Some tool results were truncated.".to_string());
+        let state = AiAuditState::new(Some(partial));
+        let (harness, _actions) = harness(state, true);
+        assert!(
+            harness
+                .query_by_label("Partial coverage")
+                .is_some(),
+            "部分覆盖必须在报告卡上标注"
+        );
+        assert!(harness.query_by_label("Some tool results were truncated.").is_some());
+        assert!(
+            harness
+                .query_by_label(
+                    "No findings were returned, but coverage was incomplete — do not treat this as a clean result."
+                )
+                .is_some()
+        );
     }
 
     #[test]
@@ -1377,6 +1601,120 @@ mod tests {
         );
     }
 
+    /// 结果态不再内嵌时间线列表：只显示 "Audit timeline" 按钮，点击后在独立
+    /// 弹窗里展示完整时间线，弹窗里仍可展开步骤看输入/输出。
+    #[test]
+    fn completed_audit_opens_timeline_in_modal_from_button() {
+        let mut saved = report(vec![finding(
+            Category::File,
+            SuggestedAction::QuarantineFile,
+        )]);
+        saved.trail = vec![
+            step(
+                1,
+                "tool",
+                "Listing running processes",
+                "done",
+                "{\"limit\": 50}",
+                "{\"count\": 12}",
+            ),
+            step(
+                2,
+                "tool",
+                "Checking network connections",
+                "done",
+                "{}",
+                "{}",
+            ),
+        ];
+        let state = AiAuditState::new(Some(saved));
+        let (mut harness, _actions) = harness(state, true);
+
+        assert!(
+            harness.query_by_label("Audit timeline").is_some(),
+            "结果态应显示 Audit timeline 按钮"
+        );
+        assert!(
+            harness.query_by_label("Listing running processes").is_none(),
+            "结果态不应把时间线步骤内嵌在页面里"
+        );
+
+        harness.get_by_label("Audit timeline").click();
+        harness.run();
+        assert!(harness.state().timeline_open, "点按钮应打开时间线弹窗");
+        assert!(
+            harness.query_by_label("Listing running processes").is_some(),
+            "弹窗里应列出时间线步骤"
+        );
+        assert!(
+            harness
+                .query_by_label(
+                    "Tool calls and parameters from this audit (secrets are redacted before display)."
+                )
+                .is_some(),
+            "弹窗应保留脱敏说明"
+        );
+
+        // 弹窗内同样由近到远排列。
+        let newer = harness.get_by_label("Checking network connections").rect();
+        let older = harness.get_by_label("Listing running processes").rect();
+        assert!(
+            newer.top() < older.top(),
+            "弹窗里最新步骤应排在上面：newer.top={} older.top={}",
+            newer.top(),
+            older.top()
+        );
+
+        // 弹窗里展开步骤仍能看输入/输出。
+        harness.get_by_label("Listing running processes").click();
+        harness.step();
+        harness.step();
+        assert!(harness.state().steps[0].expanded);
+        assert!(
+            harness.query_by_label_contains("\"limit\": 50").is_some(),
+            "弹窗里展开步骤应显示输入参数"
+        );
+
+        // 展开后弹窗高度变化，等位置动画稳定再点 Close（真实用户也点不到残影）。
+        harness.run();
+        harness.get_by_label("Close").click();
+        harness.run();
+        assert!(!harness.state().timeline_open, "点 Close 应关闭弹窗");
+        assert!(
+            harness.query_by_label("Listing running processes").is_none(),
+            "关闭弹窗后步骤不再显示"
+        );
+    }
+
+    /// 失败/取消且还没有完成报告时，时间线入口同样只显示按钮并可打开弹窗。
+    #[test]
+    fn failed_attempt_without_report_still_offers_timeline_button() {
+        let mut state = AiAuditState::new(None);
+        state.apply_attempt_failed("The audit was cancelled.".to_string());
+        state.apply_step(step(
+            1,
+            "tool",
+            "Listing running processes",
+            "done",
+            "{}",
+            "{}",
+        ));
+        let (mut harness, _actions) = harness(state, true);
+
+        assert!(harness.query_by_label("Audit timeline").is_some());
+        assert!(harness.query_by_label("Listing running processes").is_none());
+
+        harness.get_by_label("Audit timeline").click();
+        harness.run();
+        assert!(harness.state().timeline_open);
+        assert!(harness.query_by_label("Listing running processes").is_some());
+
+        // Esc 关闭弹窗。
+        harness.key_press(egui::Key::Escape);
+        harness.run();
+        assert!(!harness.state().timeline_open, "按 Esc 应关闭时间线弹窗");
+    }
+
     #[test]
     fn completed_report_renders_summary_and_one_risk() {
         let state = AiAuditState::new(Some(report(vec![finding(
@@ -1387,6 +1725,55 @@ mod tests {
         assert!(harness.query_by_label("Last audit").is_some());
         assert!(harness.query_by_label("Completed").is_some());
         assert!(harness.query_by_label("1 risk").is_some());
+    }
+
+    /// 长标题/长正文必须换行并留在页面宽度内（之前标题在 horizontal 里不换行，
+    /// 会把整张卡片撑出窗口，正文也被裁掉）。
+    #[test]
+    fn long_finding_text_wraps_inside_the_page() {
+        let mut long = finding(Category::Process, SuggestedAction::None);
+        long.title = "Unknown agentic gateway binary with LaunchAgent persistence and \
+                      unrestricted runtime permissions across multiple local endpoints"
+            .to_string();
+        long.detail = format!(
+            "The binary /Users/someone/QuickBins/zeroclaw runs with an unusually long \
+             command line and configuration override list: {}",
+            "/Users/someone/.zeroclaw/config.toml allowed_commands=[\"*\"] ".repeat(4)
+        );
+        let state = AiAuditState::new(Some(report(vec![long])));
+        let width = 300.0;
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(width, 700.0))
+            .with_max_steps(10)
+            .build_ui_state(
+                |ui, state: &mut AiAuditState| {
+                    ai_audit_ui(ui, true, state);
+                },
+                state,
+            );
+        crate::theme::apply(&harness.ctx);
+        harness.run();
+
+        let title = harness.get_by_label(
+            "Unknown agentic gateway binary with LaunchAgent persistence and unrestricted \
+             runtime permissions across multiple local endpoints",
+        );
+        assert!(
+            title.rect().right() <= width + 1.0,
+            "标题右边缘 {} 超出 {width}px 页面（长标题未换行）",
+            title.rect().right()
+        );
+        let detail_text = format!(
+            "The binary /Users/someone/QuickBins/zeroclaw runs with an unusually long \
+             command line and configuration override list: {}",
+            "/Users/someone/.zeroclaw/config.toml allowed_commands=[\"*\"] ".repeat(4)
+        );
+        let detail = harness.get_by_label(detail_text.trim());
+        assert!(
+            detail.rect().right() <= width + 1.0,
+            "正文右边缘 {} 超出 {width}px 页面（正文未换行）",
+            detail.rect().right()
+        );
     }
 
     /// 最小窗口 440px 时内容区只有 ~256px：四个动作按钮必须换行而不是被裁掉。

@@ -109,15 +109,20 @@ impl SuggestedAction {
 }
 
 /// 审计结束时记录的文件身份：处置动作执行前用它重验文件是否已变化。
+///
+/// `full_coverage` 必须为 `true` 才允许处置：旧版本报告或无法完成全量
+/// 哈希的文件一律拒绝动作，避免只比对前缀却放行被篡改过尾部的文件。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FileFingerprint {
-    /// BLAKE3（≤64MiB 全量；更大文件只覆盖前缀，见 `files::hash_file`）。
     #[serde(default)]
     pub blake3: Option<String>,
     #[serde(default)]
     pub size: u64,
     #[serde(default)]
     pub mtime_unix: i64,
+    /// `blake3` 是否覆盖了完整文件内容（而非被截断的前缀）。
+    #[serde(default)]
+    pub full_coverage: bool,
 }
 
 /// 一条 AI 风险发现。
@@ -151,6 +156,12 @@ pub struct Finding {
     /// 记录指纹的 UNIX 秒数；UI 用它提示"证据可能已过期"。
     #[serde(default)]
     pub observed_unix: i64,
+    /// 路径/PID/证据是否能在本轮工具输出中找到支撑（见 `AuditShared` 的落地校验）。
+    ///
+    /// 旧版本落库的报告没有该字段，反序列化为 `false`：无法追溯的 finding
+    /// 只展示、不提供处置动作。
+    #[serde(default)]
+    pub grounded: bool,
 }
 
 impl Finding {
@@ -165,7 +176,8 @@ impl Finding {
     /// 且模型建议的是隔离/删除时才给按钮。其它类别即便模型写了 action，也只
     /// 展示证据与建议，避免把「杀掉进程/改配置」做成一个点一下就生效的按钮。
     pub fn supports_file_action(&self) -> bool {
-        self.category == Category::File
+        self.grounded
+            && self.category == Category::File
             && self.action.is_file_action()
             && self
                 .primary_path()
@@ -252,6 +264,13 @@ pub struct AuditReport {
     /// 本次审计的步骤时间线（随报告持久化，供事后回看外发了什么）。
     #[serde(default)]
     pub trail: Vec<AuditStep>,
+    /// 覆盖或收尾不完整（基线/工具结果被截断，或模型提交 findings 后收尾失败/超时）。
+    /// `partial == true` 时，"无 findings"不能解读为"系统干净"。
+    #[serde(default)]
+    pub partial: bool,
+    /// `partial` 的人读原因。
+    #[serde(default)]
+    pub partial_reason: Option<String>,
 }
 
 /// 审计过程中的进度快照。
@@ -387,10 +406,16 @@ mod tests {
             action: SuggestedAction::QuarantineFile,
             fingerprint: None,
             observed_unix: 0,
+            grounded: true,
         };
         assert!(finding.supports_file_action());
         finding.ensure_id();
         assert_eq!(finding.id.len(), 16);
+
+        // 未落地的 finding 一律不提供处置按钮。
+        finding.grounded = false;
+        assert!(!finding.supports_file_action());
+        finding.grounded = true;
 
         // 进程类风险不应提供文件处置按钮。
         finding.category = Category::Process;
@@ -428,6 +453,7 @@ mod tests {
             action: SuggestedAction::None,
             fingerprint: None,
             observed_unix: 0,
+            grounded: true,
         };
         let mut a = base.clone();
         let mut b = base.clone();

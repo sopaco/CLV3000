@@ -51,6 +51,11 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// 供跨模块做路径相等性比较的规范化形式（Windows 小写+统一分隔符；macOS 小写）。
+pub(crate) fn normalize_for_compare(path: &str) -> String {
+    norm(path.trim())
+}
+
 /// 路径字符串规范化：Windows 下统一小写、统一分隔符并去掉 `\\?\` 前缀，
 /// 便于做前缀比较；其它平台保持原样。
 fn norm(path: &str) -> String {
@@ -177,6 +182,12 @@ pub(crate) fn temp_dirs() -> Vec<PathBuf> {
         dirs.push(PathBuf::from("/var/tmp"));
         dirs.push(PathBuf::from("/private/tmp"));
         dirs.push(PathBuf::from("/private/var/tmp"));
+        // macOS 的 std::env::temp_dir() 是 /var/folders/.../T（$TMPDIR）；
+        // 用户临时目录里的可疑文件同样属于审计面。
+        let env_temp = std::env::temp_dir();
+        if !env_temp.as_os_str().is_empty() && !dirs.contains(&env_temp) {
+            dirs.push(env_temp);
+        }
     }
     dirs
 }
@@ -191,66 +202,84 @@ fn roots_hit(s: &str, roots: &[String]) -> bool {
     })
 }
 
-/// 只读文本文件的允许范围：系统配置、日志、启动项与临时目录。
+/// 用户可审计面（位置维度）：系统配置、日志、启动项、临时目录、用户配置
+/// 目录（含任意一级 dotdir，如 `~/.zeroclaw/`）与常见用户资料目录。
 ///
-/// 不做成"任意文件可读"是刻意的：模型一旦被诱导去读 `~/.ssh/id_*`、钥匙串或
-/// 浏览器凭据，就会把密钥送进推理端点。工具只提供安全审计需要的配置面。
-pub(crate) fn text_read_allowed(path: &Path) -> bool {
-    let s = norm(&path.to_string_lossy());
-    if is_secret_material(&s) {
+/// 位置只是第一层判据：凭据材料由 [`is_secret_material_path`] 另行拦截。
+/// `text_read_allowed`、`list_recent_files`、`list_special_files` 共用这同
+/// 一份定义，避免"列得出来却读不了"或"换个工具就能读到"的割裂。
+pub(crate) fn audit_surface_allows(path: &Path) -> bool {
+    audit_surface_allows_norm(&norm(&path.to_string_lossy()))
+}
+
+fn audit_surface_allows_norm(s: &str) -> bool {
+    if s.is_empty() {
         return false;
     }
     #[cfg(windows)]
     {
-        if roots_hit(&s, &windows_read_roots()) {
+        if roots_hit(s, &windows_surface_roots()) {
             return true;
         }
         if let Some(home) = home_dir() {
             let h = norm(&home.to_string_lossy());
-            const EXACT: [&str; 11] = [
+            const USER_FILES: [&str; 11] = [
                 "\\.bashrc",
                 "\\.bash_profile",
                 "\\.profile",
                 "\\.zshrc",
                 "\\.zprofile",
+                "\\.zshenv",
+                "\\.zlogin",
+                "\\.bash_login",
+                "\\.login",
                 "\\documents\\windowspowershell\\profile.ps1",
                 "\\documents\\powershell\\profile.ps1",
-                "\\.ssh\\authorized_keys",
-                "\\.ssh\\config",
-                "\\.ssh\\known_hosts",
-                "\\appdata\\roaming\\microsoft\\windows\\start menu\\programs\\startup\\",
             ];
-            if EXACT
-                .iter()
-                .any(|suffix| s == format!("{h}{suffix}") || s.starts_with(&format!("{h}{suffix}")))
-            {
+            if USER_FILES.iter().any(|file| s == format!("{h}{file}")) {
+                return true;
+            }
+            if is_home_dotdir(s, &h, '\\') {
+                return true;
+            }
+            // Windows 启动文件夹（Startup / StartUp）也是用户执行面。
+            if s.starts_with(&format!(
+                "{h}\\appdata\\roaming\\microsoft\\windows\\start menu\\programs\\startup"
+            )) {
                 return true;
             }
         }
-        return false;
+        false
     }
     #[cfg(not(windows))]
     {
-        if roots_hit(&s, &macos_read_roots()) {
+        if roots_hit(s, &unix_surface_roots()) {
             return true;
         }
         if let Some(home) = home_dir() {
             let h = norm(&home.to_string_lossy());
-            const USER_FILES: [&str; 5] = [
+            const USER_FILES: [&str; 9] = [
                 "/.bashrc",
                 "/.bash_profile",
                 "/.profile",
                 "/.zshrc",
                 "/.zprofile",
+                "/.zshenv",
+                "/.zlogin",
+                "/.bash_login",
+                "/.login",
             ];
             if USER_FILES.iter().any(|file| s == format!("{h}{file}")) {
                 return true;
             }
-            const USER_DIRS: [&str; 4] = [
-                "/.config/",
-                "/.local/bin/",
+            const USER_DIRS: [&str; 7] = [
                 "/library/launchagents/",
+                "/library/launchdaemons/",
                 "/library/application support/",
+                "/library/preferences/",
+                "/downloads/",
+                "/desktop/",
+                "/documents/",
             ];
             if USER_DIRS
                 .iter()
@@ -258,16 +287,41 @@ pub(crate) fn text_read_allowed(path: &Path) -> bool {
             {
                 return true;
             }
-            const SSH_FILES: [&str; 3] = ["authorized_keys", "known_hosts", "config"];
-            if let Some(name) = s.strip_prefix(&format!("{h}/.ssh/"))
-                && !name.contains('/')
-                && SSH_FILES.contains(&name)
-            {
+            // 任意一级用户 dotdir（`.config`/`.local`/`.zeroclaw`/`.ssh`…）都
+            // 属于用户配置面；凭据文件会在读取前由 is_secret_material 拦截。
+            if is_home_dotdir(s, &h, '/') {
                 return true;
             }
         }
         false
     }
+}
+
+/// `s` 是否位于 `h` 下的一个一级 dotdir（`h/.<name>/...`）中。
+fn is_home_dotdir(s: &str, h: &str, sep: char) -> bool {
+    let Some(rest) = s.strip_prefix(&format!("{h}{sep}")) else {
+        return false;
+    };
+    let Some(first) = rest.split(sep).next() else {
+        return false;
+    };
+    first.len() > 1
+        && first.starts_with('.')
+        && (rest.len() == first.len() || rest[first.len()..].starts_with(sep))
+}
+
+/// 只读文本文件的允许范围：位置在审计面内，且不属于凭据材料。
+pub(crate) fn text_read_allowed(path: &Path) -> bool {
+    let s = norm(&path.to_string_lossy());
+    if is_secret_material(&s) {
+        return false;
+    }
+    audit_surface_allows_norm(&s)
+}
+
+/// 凭据/密钥材料判定（读取、inspect 预览与列表共用同一口径）。
+pub(crate) fn is_secret_material_path(path: &Path) -> bool {
+    is_secret_material(&norm(&path.to_string_lossy()))
 }
 
 /// 密钥/凭据类文件：审计不需要它们的内容，一旦被读取就会外泄。
@@ -298,6 +352,16 @@ fn is_secret_material(s: &str) -> bool {
     {
         return true;
     }
+    // `.ssh/` 里只放行 authorized_keys / known_hosts / config；其余按凭据处理。
+    for sep in ['/', '\\'] {
+        let prefix = format!("{sep}.ssh{sep}");
+        if let Some(rest) = s.split(&prefix).nth(1) {
+            let name = rest.split(sep).next().unwrap_or("");
+            if !matches!(name, "authorized_keys" | "known_hosts" | "config") {
+                return true;
+            }
+        }
+    }
     // Windows SAM / SYSTEM 注册表 hive。
     if s.contains("\\windows\\system32\\config\\sam")
         || s.contains("\\windows\\system32\\config\\system")
@@ -317,8 +381,18 @@ fn env_roots(vars: &[&str]) -> Vec<String> {
 }
 
 #[cfg(windows)]
-fn windows_read_roots() -> Vec<String> {
-    let mut roots = env_roots(&["WINDIR", "SYSTEMROOT", "TEMP", "TMP", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)"]);
+fn windows_surface_roots() -> Vec<String> {
+    let mut roots = env_roots(&[
+        "WINDIR",
+        "SYSTEMROOT",
+        "TEMP",
+        "TMP",
+        "PROGRAMDATA",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "APPDATA",
+        "LOCALAPPDATA",
+    ]);
     let mut extra = Vec::new();
     for r in &roots {
         extra.push(format!("{r}\\temp"));
@@ -338,27 +412,38 @@ fn windows_read_roots() -> Vec<String> {
 }
 
 #[cfg(not(windows))]
-fn macos_read_roots() -> Vec<String> {
-    [
+fn unix_surface_roots() -> Vec<String> {
+    let mut roots: Vec<String> = temp_dirs()
+        .into_iter()
+        .map(|path| norm(&path.to_string_lossy()))
+        .collect();
+    for root in [
         "/etc",
         "/private/etc",
         "/var/log",
         "/private/var/log",
         "/var/spool/cron",
         "/private/var/spool/cron",
-        "/tmp",
-        "/private/tmp",
-        "/var/tmp",
-        "/private/var/tmp",
-        "/usr/local/etc",
-        "/library/launchagents",
-        "/library/launchdaemons",
-        "/private/var/db/launchd.db",
+        "/usr/local",
+        "/usr/bin",
+        "/usr/sbin",
+        "/usr/libexec",
+        "/bin",
+        "/sbin",
+        "/opt",
+        "/library",
+        "/system/library/launchagents",
+        "/system/library/launchdaemons",
+        "/var/at",
+        "/private/var/at",
+        "/etc/emond.d",
+        "/private/etc/emond.d",
         "/var/db/launchd.db",
-    ]
-    .into_iter()
-    .map(str::to_string)
-    .collect()
+        "/private/var/db/launchd.db",
+    ] {
+        roots.push(root.to_string());
+    }
+    roots
 }
 
 /// 模型建议「永久删除」时不允许落在这些位置：删掉系统文件比留下可疑文件更糟。
@@ -450,6 +535,24 @@ mod tests {
         assert!(!text_read_allowed(Path::new(
             "/Library/Keychains/System.keychain"
         )));
+        // .ssh 里除三类白名单文件外一律按凭据处理。
+        assert!(!text_read_allowed(Path::new("/Users/alice/.ssh/custom_key")));
+    }
+
+    #[test]
+    fn user_dotdirs_are_part_of_the_audit_surface() {
+        let Some(home) = home_dir() else {
+            return;
+        };
+        let zc = home.join(".zeroclaw/config.json");
+        assert!(audit_surface_allows(&home.join(".zeroclaw")));
+        assert!(audit_surface_allows(&zc), "user dotdirs must be auditable");
+        assert!(text_read_allowed(&zc));
+        assert!(text_read_allowed(&home.join(".ssh/authorized_keys")));
+        assert!(!text_read_allowed(&home.join(".ssh/id_ed25519")));
+        assert!(!text_read_allowed(&home.join(".aws/credentials")));
+        // 非 dotdir 的普通用户资料目录也在面内，但凭据仍被拦截。
+        assert!(audit_surface_allows(&home.join("Downloads/x.sh")));
     }
 
     #[cfg(not(windows))]

@@ -165,7 +165,7 @@ pub struct AiOptions {
     pub api_key: String,
     #[serde(default)]
     pub model: String,
-    /// 单次审计的超时（分钟）。默认 12 分钟：20 次工具调用 + 多轮推理需要留余量。
+    /// 单次审计的超时（分钟）。默认 30 分钟：50 次工具调用 + 多轮推理需要留余量。
     #[serde(default = "default_ai_timeout_minutes")]
     pub timeout_minutes: u32,
 }
@@ -182,7 +182,7 @@ impl std::fmt::Debug for AiOptions {
 }
 
 fn default_ai_timeout_minutes() -> u32 {
-    12
+    30
 }
 
 impl Default for AiOptions {

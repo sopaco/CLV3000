@@ -165,8 +165,8 @@ fn description(name: &str) -> &'static str {
              folders, missing executables, hidden names, or odd parent/child chains."
         }
         "inspect_process" => {
-            "Deep-dive one pid: executable, command line, cwd/root, uid, memory and the \
-             parent process chain."
+            "Deep-dive one pid: executable, command line, cwd/root, uid/gid, memory, \
+             open-fd count, code signature status and the parent process chain."
         }
         "list_network_connections" => {
             "List TCP/UDP sockets with local/remote address, state and owning pid when \
@@ -182,7 +182,8 @@ fn description(name: &str) -> &'static str {
         }
         "list_recent_files" => {
             "List files modified within the last N hours under one directory (depth-limited). \
-             Use it on temp folders, startup folders and the user's config/bin folders."
+             Use it on temp folders, startup folders, user config folders (including dotdirs \
+             such as ~/.zeroclaw) and the user's config/bin folders."
         }
         "inspect_file" => {
             "Inspect a file: type, size, permissions, owner, mtime, BLAKE3 hash and a printable \
@@ -190,8 +191,9 @@ fn description(name: &str) -> &'static str {
         }
         "read_text_file" => {
             "Read up to max_bytes of a text file under system config, logs, startup folders, \
-             temp folders or the user's config dirs. Use it on a specific config/script, \
-             not for bulk reads."
+             temp folders, user config folders (including dotdirs such as ~/.zeroclaw) or \
+             paths already surfaced by this audit. Use it on a specific config/script, not \
+             for bulk reads."
         }
         "list_special_files" => {
             "Find privileged or hidden persistence candidates: on macOS setuid/setgid or \
@@ -320,10 +322,15 @@ fn schema(name: &str) -> Value {
 ///
 /// 快照只放"已经值得解释"的条目（临时目录里的可执行进程、非回环监听、
 /// 可疑持久化行、临时目录里新出现的可执行文件），总量截断到 ~4.5KB。
-pub(crate) fn baseline_snapshot() -> String {
+///
+/// 返回 `(文本, 是否截断)`：截断必须由引擎计入 `truncated_results`，否则
+/// 模型/用户会把"没看全"当成"没风险"。同时把快照值登记到 `shared` 的
+/// 观测集合里，基线中出现过的路径/pids 才允许作为 finding 的落地依据。
+pub(crate) fn baseline_snapshot(shared: &AuditShared) -> (String, bool) {
     let processes = processes::suspicious_processes(12);
 
     let connections = network::list_connections(400);
+    let mut truncated = value_truncated(&connections);
     let interesting_connections: Vec<Value> = connections
         .get("connections")
         .and_then(Value::as_array)
@@ -353,6 +360,7 @@ pub(crate) fn baseline_snapshot() -> String {
         .unwrap_or_default();
 
     let persistence = persist::list_persistence();
+    truncated |= value_truncated(&persistence);
     let persistence_entries: Vec<Value> = persistence
         .get("entries")
         .and_then(Value::as_array)
@@ -364,11 +372,12 @@ pub(crate) fn baseline_snapshot() -> String {
         if recent_executables.len() >= 12 {
             break;
         }
-        let value = files::list_recent_files(&json!({
+        let value = files::list_recent_files(shared, &json!({
             "directory": directory.display().to_string(),
             "hours": 48,
             "limit": 40,
         }));
+        truncated |= value_truncated(&value);
         if let Some(rows) = value.get("files").and_then(Value::as_array) {
             for row in rows {
                 if row
@@ -389,8 +398,23 @@ pub(crate) fn baseline_snapshot() -> String {
         "persistence": persistence_entries,
         "recent_executables_in_temp": recent_executables,
     });
+    // 登记到观测集合/证据语料：用脱敏后的副本，保证语料与模型实际看到的内容一致。
+    let mut observed = snapshot.clone();
+    redact::redact_value(&mut observed);
+    shared.observe_value(&observed);
     let encoded = serde_json::to_string(&snapshot).unwrap_or_default();
-    truncate(&redact::redact_text(&encoded), 4_500)
+    let redacted = redact::redact_text(&encoded);
+    truncated |= redacted.chars().count() > 4_500;
+    (truncate(&redacted, 4_500), truncated)
+}
+
+fn value_truncated(value: &Value) -> bool {
+    ["truncated", "walk_truncated"].iter().any(|key| {
+        value
+            .get(*key)
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    })
 }
 
 /// 给步骤列表用的语义化标签：用户不展开也能看出"现在在干什么"。
@@ -463,20 +487,20 @@ fn list_persistence(_shared: &AuditShared, _args: Value) -> Value {
     persist::list_persistence()
 }
 
-fn list_recent_files(_shared: &AuditShared, args: Value) -> Value {
-    files::list_recent_files(&args)
+fn list_recent_files(shared: &AuditShared, args: Value) -> Value {
+    files::list_recent_files(shared, &args)
 }
 
-fn inspect_file(_shared: &AuditShared, args: Value) -> Value {
-    files::inspect_file(&args)
+fn inspect_file(shared: &AuditShared, args: Value) -> Value {
+    files::inspect_file(shared, &args)
 }
 
-fn read_text_file(_shared: &AuditShared, args: Value) -> Value {
-    files::read_text_file(&args)
+fn read_text_file(shared: &AuditShared, args: Value) -> Value {
+    files::read_text_file(shared, &args)
 }
 
-fn list_special_files(_shared: &AuditShared, args: Value) -> Value {
-    files::list_special_files(&args)
+fn list_special_files(shared: &AuditShared, args: Value) -> Value {
+    files::list_special_files(shared, &args)
 }
 
 fn scan_with_clamav(shared: &AuditShared, args: Value) -> Value {
@@ -598,6 +622,7 @@ fn parse_finding(value: &Value) -> Result<Finding, String> {
         action,
         fingerprint: None,
         observed_unix: 0,
+        grounded: false,
     })
 }
 

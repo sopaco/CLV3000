@@ -18,7 +18,7 @@ mod shared;
 mod tools;
 mod types;
 
-pub use engine::{AuditOptions, probe_blocking, run_blocking};
+pub use engine::{AuditOptions, DEFAULT_MAX_TOOL_CALLS, probe_blocking, run_blocking};
 pub use shared::{ProgressFn, ScanFn};
 pub use types::{
     AiEngineConfig, AuditEnvironment, AuditProgress, AuditReport, AuditStatus, AuditStep,

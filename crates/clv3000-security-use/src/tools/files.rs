@@ -3,11 +3,13 @@
 //! 只依赖标准库（权限位/属主在 Unix 上走 `MetadataExt`，Windows 上用文件属性
 //! 与扩展名做等价判定），不触碰 Linux 专属的伪文件系统。
 
+use crate::shared::AuditShared;
 use crate::tools::util::{
-    absolute_path as absolute, arg_bool, arg_str, arg_u64, error, home_dir, protected_from_delete,
-    sanitize, temp_dirs, text_read_allowed, truncate, under_any,
+    absolute_path as absolute, arg_bool, arg_str, arg_u64, audit_surface_allows, error,
+    home_dir, is_secret_material_path, normalize_for_compare, protected_from_delete, sanitize,
+    text_read_allowed, truncate,
 };
-use crate::tools::redact::{is_credential_path, redact_text};
+use crate::tools::redact::redact_text;
 use crate::types::FileFingerprint;
 use serde_json::{Value, json};
 use std::fs::{self, File};
@@ -72,65 +74,35 @@ fn is_executable(path: &Path, meta: &fs::Metadata) -> bool {
     }
 }
 
-/// 最近文件/特殊文件扫描允许的根目录（避免模型把整个磁盘遍历一遍）。
-fn recent_allowed(path: &Path) -> bool {
-    let roots = recent_roots();
-    under_any(path, &roots)
+/// 最近文件/特殊文件扫描允许的根目录。
+///
+/// 两类来源：
+/// 1. **位置**在静态审计面内（临时目录、系统配置/日志/启动项、用户配置 dotdir
+///    与用户资料目录），见 `audit_surface_allows`；
+/// 2. **来源**驱动：本轮审计观测到过该目录或该目录下的文件（例如 PATH / 进程
+///    exe 指向的 `~/QuickBins`），且位于用户主目录内、不是主目录本身。
+///
+/// 主目录本身始终不开放，避免一次调用把整份家目录扫一遍。
+fn recent_allowed(path: &Path, shared: &AuditShared) -> bool {
+    audit_surface_allows(path) || observed_dir_allowed(path, shared)
 }
 
-fn recent_roots() -> Vec<String> {
-    let mut roots: Vec<String> = temp_dirs()
-        .into_iter()
-        .map(|p| p.display().to_string())
-        .collect();
-    #[cfg(windows)]
-    {
-        for key in [
-            "WINDIR",
-            "SYSTEMROOT",
-            "PROGRAMDATA",
-            "APPDATA",
-            "LOCALAPPDATA",
-            "PROGRAMFILES",
-            "PROGRAMFILES(X86)",
-        ] {
-            if let Some(v) = std::env::var_os(key).filter(|v| !v.is_empty()) {
-                roots.push(PathBuf::from(v).display().to_string());
-            }
-        }
-        if let Some(home) = home_dir() {
-            for name in [
-                "Downloads",
-                "Desktop",
-                "Documents",
-                "AppData",
-            ] {
-                roots.push(home.join(name).display().to_string());
-            }
-        }
+fn observed_dir_allowed(path: &Path, shared: &AuditShared) -> bool {
+    let Some(home) = home_dir() else {
+        return false;
+    };
+    let home = normalize_for_compare(&home.to_string_lossy());
+    let home = home.trim_end_matches(['/', '\\']);
+    if home.is_empty() {
+        return false;
     }
-    #[cfg(not(windows))]
-    {
-        for root in ["/etc", "/private/etc", "/usr/local", "/opt", "/library"] {
-            roots.push(root.to_string());
-        }
-        if let Some(home) = home_dir() {
-            for name in [
-                ".config",
-                ".local/bin",
-                ".cache",
-                ".ssh",
-                "Library/LaunchAgents",
-                "Library/Application Support",
-                "Downloads",
-                "Desktop",
-                "Documents",
-            ] {
-                roots.push(home.join(name).display().to_string());
-            }
-        }
-    }
-    roots
+    let dir = normalize_for_compare(path.to_string_lossy().trim_end_matches(['/', '\\']));
+    let Some(rest) = dir.strip_prefix(home) else {
+        return false;
+    };
+    // 必须是主目录的严格子目录：`rest` 以分隔符开头且后面还有名字。
+    let inside = (rest.starts_with('/') || rest.starts_with('\\')) && rest.len() > 1;
+    inside && shared.observed_within(path)
 }
 
 /// 深度受限的目录遍历。`visit` 返回 `false` 表示停止。
@@ -221,17 +193,20 @@ fn text_read_denied(lower: &str) -> bool {
     false
 }
 
-pub(crate) fn list_recent_files(args: &Value) -> Value {
+pub(crate) fn list_recent_files(shared: &AuditShared, args: &Value) -> Value {
     let Some(directory) = arg_str(args, "directory") else {
         return error("directory is required");
     };
     let Ok(root) = absolute(directory) else {
         return error("invalid directory");
     };
-    if !recent_allowed(&root) {
+    if !recent_allowed(&root, shared) {
         return error(format!(
-            "directory {} is outside the allowed audit roots (temporary folders, system \
-             config, program folders and the user's config/bin/download folders)",
+            "directory {} is outside the auditable surface (temporary folders, system \
+             config/logs/startup, user config folders such as ~/.zeroclaw, user \
+             document/download folders, or a subdirectory of the home directory that \
+             contains files already observed in this audit); the home directory itself \
+             is never enumerated",
             root.display()
         ));
     }
@@ -298,7 +273,10 @@ pub(crate) fn list_recent_files(args: &Value) -> Value {
 }
 
 /// 文件详情：权限、属主、时间、BLAKE3 与可打印字符串预览。
-pub(crate) fn inspect_file(args: &Value) -> Value {
+///
+/// 预览与 `read_text_file` 共用同一判定：凭据材料或不在审计面/本轮观测面内
+/// 的文件只返回元数据，不把内容露给模型。
+pub(crate) fn inspect_file(shared: &AuditShared, args: &Value) -> Value {
     let Some(raw) = arg_str(args, "path") else {
         return error("path is required");
     };
@@ -341,8 +319,14 @@ pub(crate) fn inspect_file(args: &Value) -> Value {
     };
 
     // 凭据/密钥载体只回元数据（权限、大小、时间、哈希），内容一律不出本机。
-    let credential_material = is_credential_path(&path.to_string_lossy());
-    let preview = if credential_material {
+    // 与 read_text_file 共用同一份凭据判定与审计面判定，避免一个拒读、另一个却回预览。
+    let credential_material = is_secret_material_path(&resolved);
+    let in_surface = text_read_allowed(&resolved)
+        || text_read_allowed(&path)
+        || shared.observed_path(&resolved)
+        || shared.observed_path(&path);
+    let preview_blocked = credential_material || !in_surface;
+    let preview = if preview_blocked {
         String::new()
     } else if meta.is_file() && meta.len() <= 2 * 1024 * 1024 {
         redact_text(&readable_strings(&path, 4_096))
@@ -392,25 +376,53 @@ pub(crate) fn inspect_file(args: &Value) -> Value {
         "hash_note": digest_note,
         "delete_protected": protected_from_delete(&path),
         "credential_material": credential_material,
+        "preview_blocked": preview_blocked,
         "string_preview": preview,
     })
 }
 
-/// 给处置前校验用的文件指纹（大小 + mtime + BLAKE3）。
+/// 指纹覆盖的上限：超过此大小不生成可处置指纹（finding 会失去文件动作），
+/// 避免收尾阶段被超大文件的完整哈希拖住。
+const FINGERPRINT_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// 全量流式哈希：覆盖整个文件，读取失败返回 `None`。处置凭证只接受全量覆盖，
+/// 不做"只哈希前缀"的折中（否则尾部被改动的文件仍能通过重验）。
+fn hash_file_complete(path: &Path) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => {
+                hasher.update(&buffer[..n]);
+            }
+            Err(_) => return None,
+        }
+    }
+    Some(hasher.finalize().to_hex().to_string())
+}
+
+/// 给处置前校验用的文件指纹（大小 + mtime + 全量 BLAKE3）。
+///
+/// 返回 `None` 时调用方必须撤销文件处置动作：宁可让用户人工处理，也不能
+/// 用一个无法完整重验的指纹去授权隔离/删除。
 pub(crate) fn file_fingerprint(path: &Path) -> Option<FileFingerprint> {
     let meta = fs::metadata(path).ok()?;
-    if !meta.is_file() {
+    if !meta.is_file() || meta.len() > FINGERPRINT_MAX_BYTES {
         return None;
     }
-    let (blake3, _) = hash_file(path, meta.len());
+    let blake3 = hash_file_complete(path)?;
     Some(FileFingerprint {
-        blake3,
+        blake3: Some(blake3),
         size: meta.len(),
         mtime_unix: mtime_unix(&meta),
+        full_coverage: true,
     })
 }
 
-/// 处置前重验：文件必须仍存在、且大小/修改时间/哈希与审计结束时一致。
+/// 处置前重验：文件必须仍存在、大小/修改时间一致，且完整内容哈希与审计时一致。
+/// 缺少全量覆盖标记的旧指纹一律拒绝（无法确认尾部未被改动）。
 pub(crate) fn verify_file_fingerprint(
     path: &Path,
     expected: &FileFingerprint,
@@ -420,6 +432,18 @@ pub(crate) fn verify_file_fingerprint(
     if !meta.is_file() {
         return Err(format!("{} is no longer a regular file", path.display()));
     }
+    if !expected.full_coverage {
+        return Err(format!(
+            "{} was fingerprinted without full-content coverage; run the audit again before acting.",
+            path.display()
+        ));
+    }
+    let Some(expected_hash) = &expected.blake3 else {
+        return Err(format!(
+            "{} has no recorded content hash; run the audit again before acting.",
+            path.display()
+        ));
+    };
     let size = meta.len();
     let mtime = mtime_unix(&meta);
     if size != expected.size || mtime != expected.mtime_unix {
@@ -428,19 +452,25 @@ pub(crate) fn verify_file_fingerprint(
             path.display()
         ));
     }
-    if let Some(expected_hash) = &expected.blake3 {
-        let (current, _) = hash_file(path, size);
-        if current.as_deref() != Some(expected_hash.as_str()) {
-            return Err(format!(
-                "{} changed since the audit (content hash differs). Run the audit again before acting.",
-                path.display()
-            ));
-        }
+    if size > FINGERPRINT_MAX_BYTES {
+        return Err(format!(
+            "{} is too large to verify its full content; handle it manually.",
+            path.display()
+        ));
+    }
+    let current = hash_file_complete(path)
+        .ok_or_else(|| format!("cannot read {} to verify its content", path.display()))?;
+    if &current != expected_hash {
+        return Err(format!(
+            "{} changed since the audit (content hash differs). Run the audit again before acting.",
+            path.display()
+        ));
     }
     Ok(())
 }
 
-/// BLAKE3：超过 64 MiB 只哈希前 8 MiB 并注明，避免一次工具调用把审计拖住。
+/// BLAKE3 预览哈希：超过 64 MiB 只哈希前 8 MiB 并注明，用于 `inspect_file` 的
+/// 只读预览（不用于授权处置；处置指纹走 `file_fingerprint` 的全量哈希）。
 fn hash_file(path: &Path, size: u64) -> (Option<String>, Option<String>) {
     const FULL_LIMIT: u64 = 64 * 1024 * 1024;
     const PREFIX: usize = 8 * 1024 * 1024;
@@ -508,7 +538,29 @@ fn readable_strings(path: &Path, max_bytes: usize) -> String {
     truncate(&sanitize(&redact_text(out.trim())), 600)
 }
 
-pub(crate) fn read_text_file(args: &Value) -> Value {
+/// 读取前的策略判定：凭据材料一律拒绝；位置在审计面内、或本轮审计已经
+/// 观测到的路径（来源开放）允许读取。返回 `Some(原因)` 表示拒绝。
+fn read_target_denied(shared: &AuditShared, requested: &Path, resolved: &Path) -> Option<String> {
+    if is_secret_material_path(resolved) || is_secret_material_path(requested) {
+        return Some(format!(
+            "{} holds credential or key material; its content is not sent to the model \
+             (inspect_file can still return metadata and permissions)",
+            requested.display()
+        ));
+    }
+    let in_surface = text_read_allowed(resolved) || text_read_allowed(requested);
+    let observed = shared.observed_path(resolved) || shared.observed_path(requested);
+    if !in_surface && !observed {
+        return Some(format!(
+            "{} is outside the auditable surface (system config, logs, startup folders, \
+             temporary folders, user config folders and paths already surfaced by this audit)",
+            requested.display()
+        ));
+    }
+    None
+}
+
+pub(crate) fn read_text_file(shared: &AuditShared, args: &Value) -> Value {
     let Some(raw) = arg_str(args, "path") else {
         return error("path is required");
     };
@@ -516,19 +568,8 @@ pub(crate) fn read_text_file(args: &Value) -> Value {
         return error("invalid path");
     };
     let resolved = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-    if is_credential_path(&resolved.to_string_lossy()) {
-        return error(format!(
-            "{} holds credential or key material; its content is not sent to the model \
-             (inspect_file can still return metadata and permissions)",
-            path.display()
-        ));
-    }
-    if !text_read_allowed(&resolved) {
-        return error(format!(
-            "{} is outside the readable audit surface (system config, logs, startup \
-             folders, temporary folders and the user's shell/config folders)",
-            path.display()
-        ));
+    if let Some(message) = read_target_denied(shared, &path, &resolved) {
+        return error(message);
     }
     let Ok(meta) = fs::metadata(&path) else {
         return error(format!("cannot stat {}", path.display()));
@@ -565,16 +606,17 @@ pub(crate) fn read_text_file(args: &Value) -> Value {
 /// - Unix（macOS）：扫描系统二进制目录下的 setuid/setgid/world-writable 文件；
 /// - Windows：扫描用户可写目录与启动项里的隐藏/系统属性文件（setuid 在 Windows
 ///   上没有等价机制）。
-pub(crate) fn list_special_files(args: &Value) -> Value {
+pub(crate) fn list_special_files(shared: &AuditShared, args: &Value) -> Value {
     let roots: Vec<PathBuf> = match arg_str(args, "directory") {
         Some(dir) => {
             let Ok(path) = absolute(dir) else {
                 return error("invalid directory");
             };
-            if !recent_allowed(&path) {
+            if !recent_allowed(&path, shared) {
                 return error(format!(
                     "{} is outside the allowed special-file roots (system program folders, \
-                     temporary folders and user startup folders)",
+                     temporary folders, user startup folders, or an observed subdirectory of \
+                     the home directory)",
                     path.display()
                 ));
             }
@@ -660,7 +702,7 @@ pub(crate) fn list_special_files(args: &Value) -> Value {
 fn default_special_roots() -> Vec<PathBuf> {
     #[cfg(windows)]
     {
-        let mut roots = temp_dirs();
+        let mut roots = crate::tools::util::temp_dirs();
         for key in ["APPDATA", "PROGRAMDATA"] {
             if let Some(base) = std::env::var_os(key).filter(|v| !v.is_empty()) {
                 roots.push(
@@ -684,14 +726,90 @@ fn default_special_roots() -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shared::{AuditShared, ProgressFn};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    fn audit_shared() -> AuditShared {
+        let progress: ProgressFn = Arc::new(|_| {});
+        AuditShared::new(
+            20,
+            12,
+            None,
+            progress,
+            None,
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    #[test]
+    fn observed_paths_open_read_but_secrets_stay_blocked() {
+        let shared = audit_shared();
+        let outside = Path::new("/definitely-outside-clv3000/notes.txt");
+        assert!(
+            read_target_denied(&shared, outside, outside).is_some(),
+            "unobserved path outside surface must be refused"
+        );
+        shared.observe_value(&serde_json::json!({
+            "path": outside.display().to_string()
+        }));
+        assert!(
+            read_target_denied(&shared, outside, outside).is_none(),
+            "path surfaced by this audit should be readable"
+        );
+
+        let secret = Path::new("/definitely-outside-clv3000/.aws/credentials");
+        shared.observe_value(&serde_json::json!({
+            "path": secret.display().to_string()
+        }));
+        let message = read_target_denied(&shared, secret, secret)
+            .expect("secret material must stay unreadable even when observed");
+        assert!(message.contains("credential"), "{message}");
+    }
 
     #[cfg(not(windows))]
     #[test]
     fn recent_roots_are_enforced_component_wise() {
-        assert!(recent_allowed(Path::new("/tmp")));
-        assert!(recent_allowed(Path::new("/tmp/x/y")));
-        assert!(!recent_allowed(Path::new("/tmpfoo")));
-        assert!(!recent_allowed(Path::new("/root")));
+        let shared = audit_shared();
+        assert!(recent_allowed(Path::new("/tmp"), &shared));
+        assert!(recent_allowed(Path::new("/tmp/x/y"), &shared));
+        assert!(!recent_allowed(Path::new("/tmpfoo"), &shared));
+        assert!(!recent_allowed(Path::new("/root"), &shared));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn observed_subdirectory_of_home_opens_but_home_itself_stays_closed() {
+        let Some(home) = home_dir() else {
+            return;
+        };
+        let shared = audit_shared();
+        let bin = home.join("QuickBins");
+        assert!(
+            !recent_allowed(&bin, &shared),
+            "未观测到的普通一级目录不应开放"
+        );
+        let exe = bin.join("zeroclaw");
+        shared.observe_value(&serde_json::json!({
+            "exe": exe.display().to_string()
+        }));
+        assert!(
+            recent_allowed(&bin, &shared),
+            "包含已观测可执行文件的用户目录应按来源开放"
+        );
+        assert!(
+            !recent_allowed(&home, &shared),
+            "主目录本身始终不开放，避免整份家目录扫描"
+        );
+
+        let workspace = home.join("Workspace");
+        let nested = workspace.join("proj").join("a.sh");
+        assert!(!recent_allowed(&workspace, &shared));
+        shared.observe_value(&serde_json::json!({
+            "path": nested.display().to_string()
+        }));
+        assert!(recent_allowed(&workspace, &shared));
+        assert!(!recent_allowed(&home, &shared));
     }
 
     #[test]
@@ -738,13 +856,13 @@ mod tests {
         )
         .unwrap();
 
-        let value = inspect_file(&json!({"path": file.display().to_string()}));
+        let value = inspect_file(&audit_shared(), &json!({"path": file.display().to_string()}));
         assert_eq!(value["credential_material"], true);
         assert_eq!(value["string_preview"], "");
         assert!(value["size"].as_u64().unwrap() > 0);
         assert!(value.get("error").is_none(), "{value}");
 
-        let read = read_text_file(&json!({"path": file.display().to_string()}));
+        let read = read_text_file(&audit_shared(), &json!({"path": file.display().to_string()}));
         assert!(
             read.get("error")
                 .and_then(Value::as_str)
@@ -760,11 +878,30 @@ mod tests {
         let file = root.join(format!("clv3000_fp_test_{}.txt", std::process::id()));
         fs::write(&file, b"hello world").unwrap();
         let fp = file_fingerprint(&file).expect("fingerprint");
+        assert!(fp.full_coverage, "处置指纹必须覆盖完整文件内容");
         assert!(verify_file_fingerprint(&file, &fp).is_ok());
+
+        // 旧版/前缀覆盖的指纹不能授权处置。
+        let mut prefix_only = fp.clone();
+        prefix_only.full_coverage = false;
+        let err = verify_file_fingerprint(&file, &prefix_only).unwrap_err();
+        assert!(err.contains("full-content coverage"), "{err}");
 
         fs::write(&file, b"tampered").unwrap();
         let err = verify_file_fingerprint(&file, &fp).unwrap_err();
         assert!(err.contains("changed"), "{err}");
+
+        // 保持大小与 mtime 不变、只改内容：仍必须被内容哈希拦住。
+        fs::write(&file, b"HELLO WORLD").unwrap();
+        let meta = fs::metadata(&file).unwrap();
+        let fp_same_meta = FileFingerprint {
+            blake3: Some(blake3::hash(b"hello world").to_hex().to_string()),
+            size: meta.len(),
+            mtime_unix: mtime_unix(&meta),
+            full_coverage: true,
+        };
+        let err = verify_file_fingerprint(&file, &fp_same_meta).unwrap_err();
+        assert!(err.contains("content hash differs"), "{err}");
         let _ = fs::remove_file(&file);
     }
 }

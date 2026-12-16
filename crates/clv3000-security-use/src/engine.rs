@@ -22,6 +22,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// 取消哨兵：引擎在事件流/取消分支返回它，用来与"事件流自然结束"区分。
+const CANCELLED_SENTINEL: &str = "__clv3000_audit_cancelled__";
+
+/// 一次审计默认允许的工具调用次数（`report_findings` 不占预算）。
+pub const DEFAULT_MAX_TOOL_CALLS: usize = 50;
+
 /// 一次审计的资源边界。
 pub struct AuditOptions {
     pub max_tool_calls: usize,
@@ -36,8 +42,8 @@ pub struct AuditOptions {
 impl Default for AuditOptions {
     fn default() -> Self {
         Self {
-            max_tool_calls: 20,
-            timeout_secs: 720,
+            max_tool_calls: DEFAULT_MAX_TOOL_CALLS,
+            timeout_secs: 1_800,
             max_findings: 12,
             scan_file: None,
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -149,10 +155,25 @@ async fn run_async(
     };
 
     // 基线快照（进程/网络/持久化/临时目录）在独立阻塞线程里采集，避免卡住
-    // tokio worker；它只读且有限额，正常几百毫秒。
-    let baseline = tokio::task::spawn_blocking(tools::baseline_snapshot)
-        .await
-        .unwrap_or_default();
+    // tokio worker；它只读且有限额，正常几百毫秒。采集失败/截断必须计入
+    // 覆盖不完整（不能静默降级成"系统干净"）。
+    let (baseline, baseline_truncated) = match tokio::task::spawn_blocking({
+        let shared = shared.clone();
+        move || tools::baseline_snapshot(&shared)
+    })
+    .await
+    {
+        Ok(snapshot) => snapshot,
+        Err(_) => {
+            shared.mark_truncated();
+            (String::new(), true)
+        }
+    };
+    if baseline_truncated {
+        shared.mark_truncated();
+    }
+    // 环境上下文（OS/ClamAV 状态等）允许被当作证据引用，登记进观测语料。
+    shared.record_reference(&prompt::environment_reference(&environment));
     let mut builder = LlmAgentBuilder::new("security_auditor")
         .description("CLV3000 AI security auditor: read-only intrusion analysis")
         .instruction(prompt::system_instruction(
@@ -165,7 +186,7 @@ async fn run_async(
         .model(Arc::new(client))
         // adk 的 max_iterations 按"模型调用次数"计数：每次调查工具占一轮，
         // report_findings 本身占一轮，之后还要一轮自由文本收尾；再留 2 轮给
-        // 解析失败重试/收尾余量。预算 20 次调查 → 至少 24 轮，否则模型提交完
+        // 解析失败重试/收尾余量。预算 50 次调查 → 至少 54 轮，否则模型提交完
         // 完整报告仍会因为第 25 次模型调用超过上限而被判失败。
         .max_iterations(options.max_tool_calls.saturating_add(4) as u32)
         .tool_timeout(Duration::from_secs(120));
@@ -233,9 +254,6 @@ async fn run_async(
     shared.start_reasoning("Analyzing the system snapshot");
 
     let timeout = hard_timeout;
-    // 取消要区分「事件流自然结束」与「用户取消」：只 break 循环会让 select 的
-    // run 分支以 Ok 结束，被误判成 Completed（观察到的真实 bug）。
-    const CANCELLED_SENTINEL: &str = "__clv3000_audit_cancelled__";
     let cancelled = options.cancelled.clone();
     let run_cancelled = cancelled.clone();
     let run = async {
@@ -308,9 +326,23 @@ async fn run_async(
     let reported = shared.reported();
     let (tools_used, truncated_results) = shared.coverage();
     let trail = shared.trail();
+    // 覆盖/收尾不完整的原因集合：即使模型已提交 findings，也要区分
+    // "完整结论"与"部分覆盖/收尾异常"，避免把不完整审计说成"系统干净"。
+    let mut partial_notes: Vec<String> = Vec::new();
+    if truncated_results {
+        partial_notes.push(
+            "Some tool results or the baseline snapshot were truncated; coverage is incomplete."
+                .to_string(),
+        );
+    }
     let (status, summary, error) = if reported {
-        // 模型已经调用过 report_findings：即使收尾文本阶段超时/迭代上限/连接断开，
-        // 结论也已完整提交，按 Completed 落库，不把完整报告误判为失败。
+        // 模型已经调用过 report_findings：结论结构已落盘，但收尾异常仍记为
+        // partial，不把部分完成误标为完整完成。
+        if let Some(note) = partial_from_outcome(&outcome, timeout.as_secs()) {
+            partial_notes.push(note);
+        }
+        // 已提交 findings：即便收尾文本阶段超时/迭代上限/连接断开，
+        // 按 Completed 落库，同时用 partial 标记收尾不完整。
         (
             AuditStatus::Completed,
             fallback_summary(&model_summary),
@@ -377,6 +409,9 @@ async fn run_async(
         tool_calls,
     }));
 
+    let partial = !partial_notes.is_empty();
+    let partial_reason = partial.then(|| partial_notes.join(" "));
+
     AuditReport {
         status,
         summary,
@@ -390,6 +425,28 @@ async fn run_async(
         tools_used,
         truncated_results,
         trail,
+        partial,
+        partial_reason,
+    }
+}
+
+/// 把"已提交报告后的收尾结果"翻译成 partial 说明；正常完成返回 `None`。
+fn partial_from_outcome(outcome: &RunOutcome, timeout_secs: u64) -> Option<String> {
+    match outcome {
+        RunOutcome::Completed(_) => None,
+        RunOutcome::Timeout => Some(format!(
+            "The audit hit its {timeout_secs}s time limit after the findings were submitted."
+        )),
+        RunOutcome::Cancelled => {
+            Some("The audit was cancelled after the findings were submitted.".to_string())
+        }
+        RunOutcome::Failed(error) if error == CANCELLED_SENTINEL => {
+            Some("The audit was cancelled after the findings were submitted.".to_string())
+        }
+        RunOutcome::Failed(error) => Some(format!(
+            "The model stream ended with an error after the findings were submitted: {}",
+            truncate(error, 300)
+        )),
     }
 }
 
@@ -429,6 +486,10 @@ fn finalize_findings(
         .collect();
 
     for finding in &mut out {
+        // 证据无法追溯到工具输出/基线：只展示，不提供任何处置动作。
+        if !finding.grounded {
+            finding.action = SuggestedAction::None;
+        }
         if finding.category != Category::File {
             finding.action = SuggestedAction::None;
         }
@@ -444,9 +505,13 @@ fn finalize_findings(
                     // 系统目录不做自动处置：既不允许删除，也不降级成隔离
                     // （隔离对系统文件同样是破坏性搬移）。
                     finding.action = SuggestedAction::None;
-                } else {
-                    finding.fingerprint = crate::tools::file_fingerprint(&absolute);
+                } else if let Some(fingerprint) = crate::tools::file_fingerprint(&absolute) {
+                    // 只有能生成"全量覆盖指纹"的文件才提供处置动作。
+                    finding.fingerprint = Some(fingerprint);
                     finding.observed_unix = unix_now();
+                } else {
+                    // 无法完整哈希（过大/不可读）：撤销动作，交人工处理。
+                    finding.action = SuggestedAction::None;
                 }
             } else {
                 // 相对路径按进程 CWD 解析可能命中意外文件，直接不提供动作。
@@ -489,6 +554,8 @@ fn failed_report(
         tools_used: Vec::new(),
         truncated_results: false,
         trail: Vec::new(),
+        partial: false,
+        partial_reason: None,
     }
 }
 
@@ -631,11 +698,20 @@ mod tests {
             action,
             fingerprint: None,
             observed_unix: 0,
+            grounded: true,
         }
     }
 
     #[test]
-    fn finalize_drops_ignored_and_clears_system_and_relative_actions() {
+    fn finalize_drops_ignored_and_requires_grounding_and_full_fingerprint() {
+        let dir = std::env::temp_dir();
+        let actionable_path = dir.join(format!("clv3000_finalize_ok_{}.sh", std::process::id()));
+        std::fs::write(&actionable_path, b"#!/bin/sh\necho ok\n").unwrap();
+        let ungrounded_path = dir.join(format!("clv3000_finalize_bad_{}.sh", std::process::id()));
+        std::fs::write(&ungrounded_path, b"#!/bin/sh\n").unwrap();
+        let actionable = actionable_path.display().to_string();
+        let ungrounded_file = ungrounded_path.display().to_string();
+
         let env = AuditEnvironment {
             ignored_paths: vec!["/tmp/ignored".to_string()],
             quarantined_paths: vec!["/tmp/gone".to_string()],
@@ -645,13 +721,18 @@ mod tests {
         let system_path = r"C:\Windows\System32\evil.exe";
         #[cfg(not(windows))]
         let system_path = "/usr/bin/x";
+        let mut ungrounded = file_finding(&ungrounded_file, SuggestedAction::QuarantineFile);
+        ungrounded.grounded = false;
         let findings = vec![
             file_finding("/tmp/ignored", SuggestedAction::QuarantineFile),
             file_finding("/tmp/gone", SuggestedAction::DeleteFile),
             file_finding(system_path, SuggestedAction::DeleteFile),
             file_finding(system_path, SuggestedAction::QuarantineFile),
             file_finding("relative/evil.sh", SuggestedAction::QuarantineFile),
-            file_finding("/tmp/evil", SuggestedAction::QuarantineFile),
+            // 文件不存在 → 无法生成全量指纹 → 撤销处置动作。
+            file_finding("/tmp/clv3000-missing-evil", SuggestedAction::QuarantineFile),
+            ungrounded,
+            file_finding(&actionable, SuggestedAction::QuarantineFile),
         ];
         let out = finalize_findings(findings, &env, 12);
         assert!(
@@ -667,8 +748,26 @@ mod tests {
             .find(|f| f.paths[0] == "relative/evil.sh")
             .unwrap();
         assert_eq!(relative.action, SuggestedAction::None);
-        let evil = out.iter().find(|f| f.paths[0] == "/tmp/evil").unwrap();
-        assert_eq!(evil.action, SuggestedAction::QuarantineFile);
+        let missing = out
+            .iter()
+            .find(|f| f.paths[0] == "/tmp/clv3000-missing-evil")
+            .unwrap();
+        assert_eq!(missing.action, SuggestedAction::None);
+        assert!(missing.fingerprint.is_none());
+        let ungrounded = out
+            .iter()
+            .find(|f| f.paths[0] == ungrounded_file)
+            .unwrap();
+        assert_eq!(ungrounded.action, SuggestedAction::None);
+        assert!(!ungrounded.grounded);
+        let actionable = out.iter().find(|f| f.paths[0] == actionable).unwrap();
+        assert_eq!(actionable.action, SuggestedAction::QuarantineFile);
+        let fingerprint = actionable.fingerprint.as_ref().expect("fingerprint");
+        assert!(fingerprint.full_coverage);
+        assert!(fingerprint.blake3.is_some());
+
+        let _ = std::fs::remove_file(&actionable_path);
+        let _ = std::fs::remove_file(&ungrounded_path);
     }
 
     #[test]

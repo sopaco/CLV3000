@@ -5,7 +5,9 @@
 
 use crate::shared::AuditShared;
 use crate::tools::redact::redact_text;
-use crate::tools::util::{MAX_TEXT, arg_u64, error, sanitize, temp_dirs, truncate, under_any};
+use crate::tools::util::{
+    MAX_TEXT, arg_u64, error, home_dir, sanitize, temp_dirs, truncate, under_any,
+};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -158,38 +160,224 @@ pub(crate) fn list_processes(args: &Value) -> Value {
     json!({ "total": total, "returned": rows.len(), "truncated": total > rows.len(), "processes": rows })
 }
 
-/// 预筛选：可执行文件位于临时目录的进程。作为上下文注入，让模型一上来就有
-/// 具体线索，而不是先花一轮工具调用做同样的扫描。
+/// 进程名与可执行文件名是否明显不符（伪装线索）：大小写不敏感，允许前缀
+/// 截断（如 "Google Chrome He" 与 Google Chrome Helper）；缺 exe 时不算不符。
+fn name_matches_exe(name: &str, exe: Option<&str>) -> bool {
+    let Some(exe) = exe else {
+        return true;
+    };
+    let name = name.trim().to_ascii_lowercase();
+    let name = name.strip_suffix(".exe").unwrap_or(&name);
+    let stem = Path::new(exe)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if name.is_empty() || stem.is_empty() {
+        return true;
+    }
+    name == stem || (name.len() >= 4 && stem.starts_with(name))
+}
+
+fn user_writable_roots() -> Vec<String> {
+    let mut roots: Vec<String> = temp_dirs()
+        .into_iter()
+        .map(|p| p.display().to_string())
+        .collect();
+    if let Some(home) = home_dir() {
+        for name in [
+            "Downloads",
+            "Desktop",
+            "Documents",
+            "Library/Application Support",
+            "AppData/Local/Temp",
+            "AppData/Roaming",
+        ] {
+            roots.push(home.join(name).display().to_string());
+        }
+    }
+    #[cfg(windows)]
+    {
+        roots.push(r"C:\Users\Public".to_string());
+    }
+    roots
+}
+
+/// 可执行文件的代码签名状态：macOS 走 `codesign`，Windows 走
+/// `Get-AuthenticodeSignature`（路径经环境变量传入，避免 PowerShell 注入）。
+fn code_signature(exe: Option<&str>) -> Value {
+    let Some(exe) = exe else {
+        return json!({ "status": "unknown", "detail": "no executable path" });
+    };
+    #[cfg(target_os = "macos")]
+    {
+        let verify = std::process::Command::new("codesign")
+            .args(["--verify", "--verbose=2"])
+            .arg(exe)
+            .output();
+        match verify {
+            Ok(output) if output.status.success() => {
+                let detail = std::process::Command::new("codesign")
+                    .args(["-dv", "--verbose=2"])
+                    .arg(exe)
+                    .output()
+                    .ok()
+                    .map(|out| String::from_utf8_lossy(&out.stderr).to_string())
+                    .unwrap_or_default();
+                let authorities: Vec<String> = detail
+                    .lines()
+                    .filter_map(|line| line.trim().strip_prefix("Authority=").map(str::to_string))
+                    .take(3)
+                    .collect();
+                json!({ "status": "valid", "authorities": authorities })
+            }
+            Ok(output) => json!({
+                "status": "unsigned_or_invalid",
+                "detail": truncate(
+                    &sanitize(&String::from_utf8_lossy(&output.stderr)),
+                    200
+                ),
+            }),
+            Err(e) => json!({
+                "status": "unknown",
+                "detail": format!("codesign unavailable: {e}")
+            }),
+        }
+    }
+    #[cfg(windows)]
+    {
+        let output = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$s = Get-AuthenticodeSignature -LiteralPath $env:CLV_SIGN_TARGET; Write-Output ($s.Status.ToString()); if ($s.SignerCertificate) { Write-Output ($s.SignerCertificate.Subject) }",
+            ])
+            .env("CLV_SIGN_TARGET", exe)
+            .output();
+        match output {
+            Ok(output) if output.status.success() => {
+                let text = String::from_utf8_lossy(&output.stdout);
+                let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+                let status = lines.next().unwrap_or("unknown").to_string();
+                let signer = lines.next().map(str::to_string);
+                json!({ "status": status, "signer": signer })
+            }
+            Ok(output) => json!({
+                "status": "unknown",
+                "detail": truncate(
+                    &sanitize(&String::from_utf8_lossy(&output.stderr)),
+                    200
+                ),
+            }),
+            Err(e) => json!({
+                "status": "unknown",
+                "detail": format!("powershell unavailable: {e}")
+            }),
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = exe;
+        json!({
+            "status": "unknown",
+            "detail": "code signature verification is not available on this platform"
+        })
+    }
+}
+
+/// 可执行文件的危险权限位：(world_writable, setuid)。
+fn exe_permission_flags(exe: Option<&str>) -> (bool, bool) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Some(exe) = exe else {
+            return (false, false);
+        };
+        match std::fs::metadata(exe) {
+            Ok(meta) => (meta.mode() & 0o002 != 0, meta.mode() & 0o4000 != 0),
+            Err(_) => (false, false),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = exe;
+        (false, false)
+    }
+}
+
+/// 预筛选：可执行文件位于临时/用户可写目录、已删除，或具备可疑权限/伪装
+/// 特征的进程。按可疑度降序（并列按 pid 升序），避免只按 pid 截断时
+/// 真正可疑的进程被无关条目挤出上下文。
 pub(crate) fn suspicious_processes(limit: usize) -> Vec<Value> {
     let temp_roots: Vec<String> = temp_dirs()
         .into_iter()
         .map(|p| p.display().to_string())
         .collect();
+    let writable_roots = user_writable_roots();
     let sys = load_system();
     let mut ordered: Vec<&sysinfo::Process> = sys.processes().values().collect();
     ordered.sort_by_key(|p| p.pid().as_u32());
 
-    let mut rows = Vec::new();
+    let mut collect: Vec<(u8, u32, Value)> = Vec::new();
     for process in ordered {
-        if rows.len() >= limit {
-            break;
-        }
         let exe = exe_string(process);
-        let suspicious = exe
+        let name = process.name().to_string_lossy().to_string();
+        let in_temp = exe
             .as_deref()
             .is_some_and(|e| under_any(Path::new(e), &temp_roots) || e.contains("(deleted)"));
-        if !suspicious {
+        let in_user_writable = exe
+            .as_deref()
+            .is_some_and(|e| under_any(Path::new(e), &writable_roots));
+        let deleted = exe_deleted(&exe);
+        let mismatch = !name_matches_exe(&name, exe.as_deref());
+        if !(in_temp || in_user_writable || deleted) {
             continue;
         }
-        rows.push(json!({
-            "pid": process.pid().as_u32(),
-            "ppid": process.parent().map(|p| p.as_u32()),
-            "name": sanitize(&process.name().to_string_lossy()),
-            "exe": exe.as_deref().map(|e| truncate(&sanitize(e), 300)),
-            "cmdline": cmdline_string(process).as_deref().map(|c| truncate(&sanitize(&redact_text(c)), 240)),
-        }));
+        let (world_writable, setuid) = exe_permission_flags(exe.as_deref());
+        let mut score: u8 = 0;
+        if in_temp {
+            score = score.saturating_add(3);
+        }
+        if deleted {
+            score = score.saturating_add(2);
+        }
+        if mismatch {
+            score = score.saturating_add(1);
+        }
+        if world_writable || setuid {
+            score = score.saturating_add(2);
+        }
+        let pid = process.pid().as_u32();
+        let parent_name = process.parent().and_then(|ppid| {
+            sys.processes()
+                .get(&ppid)
+                .map(|parent| sanitize(&parent.name().to_string_lossy()))
+        });
+        collect.push((
+            score,
+            pid,
+            json!({
+                "pid": pid,
+                "ppid": process.parent().map(|p| p.as_u32()),
+                "parent_name": parent_name,
+                "uid": uid_string(process),
+                "name": sanitize(&name),
+                "exe": exe.as_deref().map(|e| truncate(&sanitize(e), 300)),
+                "cmdline": cmdline_string(process).as_deref().map(|c| truncate(&sanitize(&redact_text(c)), 240)),
+                "exe_in_temp": in_temp,
+                "exe_deleted": deleted,
+                "name_mismatch": mismatch,
+                "exe_world_writable": world_writable,
+                "exe_setuid": setuid,
+            }),
+        ));
     }
-    rows
+    collect.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    collect
+        .into_iter()
+        .take(limit)
+        .map(|(_, _, row)| row)
+        .collect()
 }
 
 /// 单个进程的详细视图：可执行文件、cwd、命令行、内存与父进程链。
@@ -226,6 +414,20 @@ pub(crate) fn inspect_process(pid: u32) -> Value {
         cursor = parent.parent();
     }
 
+    let temp_roots: Vec<String> = temp_dirs()
+        .into_iter()
+        .map(|p| p.display().to_string())
+        .collect();
+    let writable_roots = user_writable_roots();
+    let exe_in_temp = exe
+        .as_deref()
+        .is_some_and(|e| under_any(Path::new(e), &temp_roots) || e.contains("(deleted)"));
+    let exe_in_user_writable = exe
+        .as_deref()
+        .is_some_and(|e| under_any(Path::new(e), &writable_roots));
+    let name_mismatch = !name_matches_exe(&name, exe.as_deref());
+    let (exe_world_writable, exe_setuid) = exe_permission_flags(exe.as_deref());
+
     let mut fields: BTreeMap<&str, Value> = BTreeMap::new();
     fields.insert("pid", json!(pid));
     fields.insert("name", json!(sanitize(&name)));
@@ -233,11 +435,27 @@ pub(crate) fn inspect_process(pid: u32) -> Value {
     fields.insert("ppid", json!(ppid));
     fields.insert("parent_chain", json!(chain));
     fields.insert("uid", json!(uid_string(process)));
-    fields.insert("gid", Value::Null);
-    fields.insert("threads", Value::Null);
+    fields.insert(
+        "gid",
+        json!(process.group_id().map(|gid| gid.to_string())),
+    );
+    // `tasks` / `open_files` 只有部分平台提供；null 表示当前平台无法采集，
+    // 不是"没有线程/没有打开文件"。
+    fields.insert("threads", json!(process.tasks().map(|tasks| tasks.len())));
+    fields.insert(
+        "session_id",
+        json!(process.session_id().map(|sid| sid.as_u32())),
+    );
     fields.insert("vm_rss_kb", json!(process.memory() / 1024));
+    fields.insert("vm_size_kb", json!(process.virtual_memory() / 1024));
     fields.insert("exe", json!(exe.as_deref().map(|e| truncate(&sanitize(e), MAX_TEXT))));
     fields.insert("exe_deleted", json!(exe_deleted(&exe)));
+    fields.insert("exe_in_temp", json!(exe_in_temp));
+    fields.insert("exe_in_user_writable", json!(exe_in_user_writable));
+    fields.insert("name_mismatch", json!(name_mismatch));
+    fields.insert("exe_world_writable", json!(exe_world_writable));
+    fields.insert("exe_setuid", json!(exe_setuid));
+    fields.insert("code_signature", code_signature(exe.as_deref()));
     fields.insert(
         "cmdline",
         json!(cmdline.as_deref().map(|c| truncate(&sanitize(&redact_text(c)), MAX_TEXT))),
@@ -250,9 +468,11 @@ pub(crate) fn inspect_process(pid: u32) -> Value {
         "root",
         json!(root.as_deref().map(|r| truncate(&sanitize(r), MAX_TEXT))),
     );
-    fields.insert("open_fds", Value::Null);
-    fields.insert("socket_inodes", json!(Vec::<String>::new()));
-    fields.insert("interesting_maps", json!(Vec::<Value>::new()));
+    fields.insert("open_fds", json!(process.open_files()));
+    // socket inode / 内存映射枚举依赖 procfs，在 Windows/macOS 上不可得；
+    // 明确返回 null，避免空数组被误读成"没有可疑映射/连接"。
+    fields.insert("socket_inodes", Value::Null);
+    fields.insert("interesting_maps", Value::Null);
 
     let mut map = serde_json::Map::new();
     for (k, v) in fields {
@@ -283,5 +503,32 @@ mod tests {
     fn inspect_unknown_pid_is_recoverable_error() {
         let value = inspect_process(u32::MAX);
         assert!(value.get("error").is_some());
+    }
+
+    #[test]
+    fn name_mismatch_detects_masquerading_process_names() {
+        assert!(name_matches_exe("Finder", Some("/tmp/Finder")));
+        assert!(name_matches_exe("Finder", Some("/Applications/Finder.app/Contents/MacOS/Finder")));
+        assert!(!name_matches_exe("Finder", Some("/tmp/evil")));
+        assert!(!name_matches_exe("svchost.exe", Some(r"C:\Users\Public\dropper.exe")));
+        assert!(name_matches_exe("anything", None));
+    }
+
+    #[test]
+    fn inspect_self_reports_enriched_fields() {
+        let me = std::process::id();
+        let value = inspect_process(me);
+        assert!(value.get("error").is_none(), "{value}");
+        for key in [
+            "gid",
+            "threads",
+            "open_fds",
+            "vm_size_kb",
+            "code_signature",
+            "exe_in_temp",
+            "name_mismatch",
+        ] {
+            assert!(value.get(key).is_some(), "missing {key}: {value}");
+        }
     }
 }

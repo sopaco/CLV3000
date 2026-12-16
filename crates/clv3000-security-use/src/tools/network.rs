@@ -6,7 +6,7 @@
 //!
 //! 只读、不执行 shell；解析函数独立可单测。
 
-use crate::tools::util::sanitize;
+use crate::tools::util::{sanitize, truncate};
 use serde_json::{Value, json};
 use std::process::Command;
 
@@ -18,6 +18,8 @@ struct RawConn {
     state: String,
     pid: Option<u32>,
     command: Option<String>,
+    /// 拥有该套接字的用户（lsof 的 USER 列）；netstat 无法提供时为 None。
+    user: Option<String>,
 }
 
 impl RawConn {
@@ -111,6 +113,7 @@ fn parse_netstat_windows(text: &str) -> Vec<RawConn> {
             state,
             pid: Some(pid),
             command: None,
+            user: None,
         });
     }
     out
@@ -142,6 +145,8 @@ fn parse_lsof_output(text: &str) -> Vec<RawConn> {
         };
         let pid = tokens[1].parse::<u32>().ok();
         let command = Some(tokens[0].to_string());
+        // COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME
+        let user = tokens.get(2).map(|value| sanitize(value));
         let mut name = tokens[node_idx + 1];
         let mut state = String::new();
         if name.contains('(') && !name.contains("->") {
@@ -171,6 +176,7 @@ fn parse_lsof_output(text: &str) -> Vec<RawConn> {
             },
             pid,
             command,
+            user,
         });
     }
     out
@@ -202,6 +208,7 @@ fn parse_netstat_macos(text: &str) -> Vec<RawConn> {
             state,
             pid: None,
             command: None,
+            user: None,
         });
     }
     out
@@ -248,7 +255,7 @@ fn collect_raw() -> Vec<RawConn> {
 pub(crate) fn list_connections(limit: usize) -> Value {
     let raw = collect_raw();
 
-    // 只对出现过的 pid 查进程名，避免整表加载两次。
+    // 只对出现过的 pid 查进程名/可执行路径与所在位置，避免整表加载两次。
     #[cfg(any(target_os = "macos", windows))]
     let need_names: Vec<u32> = raw
         .iter()
@@ -257,19 +264,34 @@ pub(crate) fn list_connections(limit: usize) -> Value {
         .collect();
 
     #[cfg(any(target_os = "macos", windows))]
-    let names: std::collections::HashMap<u32, String> = {
+    let names: std::collections::HashMap<u32, (String, Option<String>, bool)> = {
+        let temp_roots: Vec<String> = crate::tools::util::temp_dirs()
+            .into_iter()
+            .map(|path| path.display().to_string())
+            .collect();
         let sys = sysinfo::System::new_all();
         let mut map = std::collections::HashMap::new();
         for process in sys.processes().values() {
             let pid = process.pid().as_u32();
             if need_names.contains(&pid) {
-                map.insert(pid, process.name().to_string_lossy().to_string());
+                let exe = process
+                    .exe()
+                    .map(|path| path.to_string_lossy().to_string());
+                let in_temp = exe.as_deref().is_some_and(|path| {
+                    crate::tools::util::under_any(std::path::Path::new(path), &temp_roots)
+                        || path.contains("(deleted)")
+                });
+                map.insert(
+                    pid,
+                    (process.name().to_string_lossy().to_string(), exe, in_temp),
+                );
             }
         }
         map
     };
     #[cfg(not(any(target_os = "macos", windows)))]
-    let names: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
+    let names: std::collections::HashMap<u32, (String, Option<String>, bool)> =
+        std::collections::HashMap::new();
 
     let total = raw.len();
     let rows: Vec<Value> = raw
@@ -279,12 +301,20 @@ pub(crate) fn list_connections(limit: usize) -> Value {
             let processes: Vec<Value> = conn
                 .pid
                 .map(|pid| {
+                    let info = names.get(&pid);
                     let name = conn
                         .command
                         .clone()
-                        .or_else(|| names.get(&pid).cloned())
+                        .or_else(|| info.map(|(name, _, _)| name.clone()))
                         .unwrap_or_else(|| "?".to_string());
-                    vec![json!({ "pid": pid, "name": sanitize(&name) })]
+                    let exe = info.and_then(|(_, exe, _)| exe.clone());
+                    let exe_in_temp = info.map(|(_, _, flag)| *flag).unwrap_or(false);
+                    vec![json!({
+                        "pid": pid,
+                        "name": sanitize(&name),
+                        "exe": exe.map(|path| truncate(&sanitize(&path), 300)),
+                        "exe_in_temp": exe_in_temp,
+                    })]
                 })
                 .unwrap_or_default();
             let listening = conn.listening();
@@ -298,6 +328,7 @@ pub(crate) fn list_connections(limit: usize) -> Value {
                 "listening": listening,
                 "wildcard_bind": wildcard_bind,
                 "loopback": loopback,
+                "user": conn.user,
                 "uid": Value::Null,
                 "inode": Value::Null,
                 "processes": processes,
@@ -354,6 +385,7 @@ mDNSRes    321 alice   12u  IPv6 0x999         0t0  UDP *:5353
         assert_eq!(rows[1].state, "ESTABLISHED");
         assert_eq!(rows[1].remote, "127.0.0.1:51234");
         assert!(rows[1].loopback());
+        assert_eq!(rows[1].user.as_deref(), Some("alice"));
         assert_eq!(rows[2].proto, "udp");
         assert!(!rows[2].listening());
     }

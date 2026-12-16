@@ -22,7 +22,7 @@ use crate::localtime::Timestamp;
 use crate::scan::{ScanKind, ScanTrigger};
 use clv3000_security_use::{
     AiEngineConfig, AuditEnvironment, AuditOptions, AuditProgress, AuditReport, AuditUpdate,
-    ProgressFn, ScanFn,
+    DEFAULT_MAX_TOOL_CALLS, ProgressFn, ScanFn,
 };
 use eframe::egui;
 use std::sync::Arc;
@@ -249,7 +249,7 @@ impl AppCore {
             // 模型可能并行调用多个工具，预算是"软上限"：超出的调用会收到错误并
             // 被要求立即 report_findings，不会无限消耗端点。`report_findings`
             // 不占预算，也不计入 `tool_calls`。
-            max_tool_calls: 20,
+            max_tool_calls: DEFAULT_MAX_TOOL_CALLS,
             timeout_secs: self.config.ai.timeout_secs(),
             max_findings: 12,
             scan_file: Some(clamav_scan_callback(scan_cancel)),
