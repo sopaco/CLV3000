@@ -9,7 +9,7 @@ source: .
 
 CLV3000 是面向 Windows 与 macOS 的便携式按需杀毒扫描器，使用 Rust 编写，由 ClamAV 驱动。面向应急/救援场景：从 U 盘直接运行、免安装，发现可疑行为后立即扫描，再隔离或忽略结果。使用者包括终端用户、IT 运维和离线救援人员（在 WinPE 或脚本中通过 `--scan-path` 调用）。
 
-除基于 ClamAV 的本地特征扫描外，还提供 **AI Audit**：LLM Agent（经由用户配置的 OpenAI 兼容推理端点）调用一组只读取证工具（进程、网络、持久化、文件、ClamAV 复核），产出结构化、可追溯的风险发现与建议动作；工具输出统一脱敏，finding 需通过落地校验，任何处置都必须经 GUI 二次确认。
+除基于 ClamAV 的本地特征扫描外，还提供 **AI Audit**：LLM Agent（经由用户配置的 OpenAI 兼容推理端点）调用一组只读取证工具（进程、网络、持久化、文件、凭据/外泄面、ClamAV 复核），产出结构化、可追溯的风险发现与建议动作；工具输出统一脱敏，finding 需通过落地校验，任何处置都必须经 GUI 二次确认。
 
 关键约束：**便携优先**（路径相对可执行文件解析）；**流水线架构**（枚举 → 预过滤 → ClamAV 子进程 → UI 事件）；**非阻塞 GUI**（后台线程 + `ScanEvent` 通道）；**小体积发布**（`opt-level = "s"`、LTO、strip）。不是实时/常驻防护：扫描由用户发起，或由用户显式开启的自动计划（开机、每周定时、病毒库更新后）触发。
 
@@ -20,14 +20,14 @@ CLV3000 是面向 Windows 与 macOS 的便携式按需杀毒扫描器，使用 R
 | App UI | 表现层 + 应用层 | egui 页面、`AppCore`/`ScanPageState`/`AiAuditState`、设置（含 AI tab）、病毒库视图、关于独占窗口 |
 | Auto Scan Scheduler | 应用层 | 开机/定时/更新后自动扫描的到点判定与去重 |
 | Scan Engine | 领域层 | 路径枚举、预扫缓存/签名、ClamAV 封装 |
-| AI Audit (SecurityUse) | 领域层 | 只读取证工具、预设指令、上下文注入、预算与取消、输出脱敏、证据落地校验与文件指纹（adk-rust LlmAgent + Runner） |
+| AI Audit (SecurityUse) | 领域层 | 只读取证工具、预设指令、上下文注入、预算与取消、输出脱敏、证据落地校验与文件指纹、覆盖缺口上报（adk-rust LlmAgent + Runner） |
 | Threat Management | 领域层 | 隔离区、忽略列表、还原 |
 | Persistence | 基础设施层 | TOML 配置（含 AI 配置、AI 忽略表与最近审计报告）、TSV 扫描缓存、路径解析 |
 | Platform Layer | 基础设施层 | 托盘、单实例 IPC、开机自启、右键菜单 |
 | ClamAV | 外部子进程 | 可执行文件旁的 `clamscan` / `freshclam` |
 | 推理端点 | 外部 HTTP 服务 | 用户配置的 OpenAI 兼容 `base_url`；reqwest 默认代理策略（仅 `HTTP(S)_PROXY` / `NO_PROXY` 环境变量，不读系统代理） |
 
-**模式：** 带类型事件的扫描流水线；`ScanPhase` 状态机（Idle → Enumerating → Scanning → Done）；`AppCore::poll_background` 每帧轮询自动更新、自动扫描计划与 AI 审计/探测结果（内部节流）；AI 审计为独立后台线程 + `AuditUpdate`（进度 / 步骤）事件流，结果落盘 `config.last_ai_audit`（含步骤时间线 `trail`、覆盖范围与 partial 标记）；生命周期视图对账（主窗 / 托盘 / 关于独占窗口，切换视口可见性与尺寸）；`#[cfg(...)]` 平台策略，Linux 下用 mock 支持 UI 预览；单实例锁 + 扫描/显示请求转发。
+**模式：** 带类型事件的扫描流水线；`ScanPhase` 状态机（Idle → Enumerating → Scanning → Done）；`AppCore::poll_background` 每帧轮询自动更新、自动扫描计划与 AI 审计/探测结果（内部节流）；AI 审计为独立后台线程 + `AuditUpdate`（进度 / 步骤）事件流，结果落盘 `config.last_ai_audit`（含步骤时间线 `trail`、已探测面 `tools_used`、覆盖缺口 `coverage_gaps` 与 partial 标记）；生命周期视图对账（主窗 / 托盘 / 关于独占窗口，切换视口可见性与尺寸）；`#[cfg(...)]` 平台策略，Linux 下用 mock 支持 UI 预览；单实例锁 + 扫描/显示请求转发。
 
 **主要依赖：** eframe/egui 0.36（glow）、sysinfo、walkdir、blake3、muda/tray-icon、windows crate（Win32）、objc2（macOS）；AI 审计用 adk-rust 3.0（`default-features = false`，OpenAI 兼容模型 + Agent/Runner/Session）、tokio、reqwest 0.13（rustls）、regex、futures；测试用 egui_kittest 0.36.1。
 
@@ -48,7 +48,7 @@ User/CLI → lifecycle (main.rs) → App UI ←ScanEvent— Scan thread
 |------|------|----------|
 | app | UI 外壳、页面路由、扫描编排、设置 | `src/app/`, `src/app/app_shell.rs`, `src/app/pages/` |
 | app/core | 跨帧状态：路由、配置、扫描阶段、设置页、病毒库、自动扫描调度、AI 审计状态、历史页状态 | `src/app/core/` |
-| ai-audit | 只读系统取证工具、预设指令、审计引擎、输出脱敏与预算/取消/证据校验（独立 workspace crate，不依赖 GUI） | `crates/clv3000-security-use/` |
+| ai-audit | 只读系统取证工具、预设指令、审计引擎、输出脱敏与预算/取消/证据校验/覆盖缺口（独立 workspace crate，不依赖 GUI） | `crates/clv3000-security-use/` |
 | about | 托盘触发的「关于」独占窗口；预留主窗内覆盖层模态 | `src/about_dialog.rs` |
 | scan | 枚举、引擎流水线、内容缓存、Authenticode 跳过 | `src/scan/` |
 | quarantine | 威胁文件移入隔离区；还原 | `src/quarantine.rs` |
@@ -100,9 +100,9 @@ User/CLI → lifecycle (main.rs) → App UI ←ScanEvent— Scan thread
 
 1. 推理点来自 `AppConfig.ai`（`base_url` / `api_key` / `model` / `timeout_minutes`，默认 30 分钟、限制 1–60 分钟），空字段回退到 `CLV3000_AI_URL` / `CLV3000_AI_K` / `CLV3000_AI_MODELNAME`；三项齐全才算已配置，未配置时页面给出引导跳转到设置页 AI tab。
 2. 用户点「Run audit」→ `AppCore::start_ai_audit` 起后台线程，调用 `clv3000_security_use::run_blocking`；`AiAuditState` 接收 `AuditUpdate`（`Progress` 阶段 + `AuditStep` 步骤，按 `id` 原地更新 running → done/error/skipped），页面渲染语义化步骤时间线，并在完成后用 `report.trail` 持久化供「Audit timeline」弹窗回看。
-3. 引擎采集只读 `AuditEnvironment`（OS/内核、ClamAV 状态、上次扫描、忽略/隔离路径），先跑一次只读基线快照，再以 adk-rust `LlmAgent` + `Runner` 暴露 11 个工具：`system_overview`、`list_processes`、`inspect_process`、`list_network_connections`、`list_persistence`、`list_recent_files`、`inspect_file`、`read_text_file`、`list_special_files`、`scan_with_clamav`、`report_findings`（前 10 个只读，输出受大小/路径白名单限制；最后一个提交结构化发现）。GUI 注入 ClamAV 单文件扫描回调（与审计共用取消标志）；工具输出、基线快照与 finding 文本统一经 `redact` 规则脱敏，凭据/密钥路径 `inspect_file` 只回元数据、`read_text_file` 拒绝读内容。
-4. 预算与取消：默认 50 次工具调用（`report_findings` 不占预算且不计数）+ 最多 12 条 finding + 软截止时间（硬超时的 75%，逼模型收尾提交报告）+ 硬超时（`tokio::time::timeout`）+ 取消标志，产出 `AuditReport`（状态 Completed/Failed/Cancelled、摘要、`Vec<Finding>`、工具调用次数、耗时、`tools_used`、`truncated_results`、`trail`、`partial`/`partial_reason`）；未调用 `report_findings` 就结束不会报“无风险”。
-5. 结果落库前由 `finalize_findings` 约束：过滤已忽略/已隔离路径，非 `File` 类一律清空 `action`，证据无法追溯到工具输出/基线（`grounded=false`）的 finding 禁用动作，系统目录或相对路径不提供动作；仅单一路径、绝对路径且能生成全量 blake3 指纹的文件 finding 才填充 `fingerprint`/`observed_unix`，结果写回 `config.last_ai_audit` 并落盘；页面按严重度渲染 finding 卡片、证据/路径/PID、证据过期提示、partial 提示与 Unverified 标记。
+3. 引擎采集只读 `AuditEnvironment`（OS/内核、ClamAV 状态、上次扫描、忽略/隔离路径），先跑一次只读基线快照，再以 adk-rust `LlmAgent` + `Runner` 暴露 13 个工具：`system_overview`、`list_processes`、`inspect_process`、`list_network_connections`、`list_persistence`、`list_recent_files`、`inspect_file`、`read_text_file`、`list_special_files`、`list_credential_stores`（凭据/密钥载体元数据，不回传明文）、`list_exfil_surfaces`（最近归档与 shell 历史中的上传/打包命令）、`scan_with_clamav`、`report_findings`（前 12 个只读，输出受大小/路径白名单限制；最后一个提交结构化发现）。GUI 注入 ClamAV 单文件扫描回调（与审计共用取消标志）；工具输出、基线快照与 finding 文本统一经 `redact` 规则脱敏，凭据/密钥路径 `inspect_file` 只回元数据、`read_text_file` 拒绝读内容。工具可在结果中显式上报 `coverage_gaps`（如套接字无法归属进程、采集面不可用），由 `AuditShared` 汇总。
+4. 预算与取消：默认 50 次工具调用（`report_findings` 不占调用预算，也不计入工具调用次数）+ 最多 12 条 finding + 软截止时间（硬超时的 75%，逼模型收尾提交报告）+ 硬超时（`tokio::time::timeout`）+ 取消标志，产出 `AuditReport`（状态 Completed/Failed/Cancelled、摘要、`Vec<Finding>`、工具调用次数、耗时、`tools_used`、`truncated_results`、`trail`、`partial`/`partial_reason`、`coverage_gaps`）；未调用 `report_findings` 就结束，不会报告“无风险”。
+5. 结果落库前由 `finalize_findings` 约束：过滤已忽略/已隔离路径，非 `File` 类一律清空 `action`，证据无法追溯到工具输出/基线（`grounded=false`）的 finding 禁用动作，系统目录或相对路径不提供动作；仅单一路径、绝对路径且能生成全量 blake3 指纹的文件 finding 才填充 `fingerprint`/`observed_unix`，结果写回 `config.last_ai_audit` 并落盘；页面按严重度渲染 finding 卡片、证据/路径/PID、证据过期提示、partial 提示与 Unverified 标记，并展示已探测面（Surfaces probed）、`coverage_gaps` 覆盖缺口提示，以及覆盖不完整时“无 finding 不代表系统干净”的告警。
 6. 仅在可处置的文件类 finding 上提供 Quarantine / Delete / Ignore 按钮，均需确认弹窗。处置由 `core/ai.rs::apply_action` 执行：先校验 `supports_file_action`、`is_protected_from_delete`（系统目录拒绝隔离/删除）与 `verify_file_fingerprint`（陈旧证据拒绝），隔离走 `quarantine::quarantine_file`，删除前拒绝目录，忽略写入独立的 `config.ai_ignored`（`AiIgnoredEntry`，不影响扫描忽略表）；处置成功后从 `last_ai_audit` 移除该 finding。
 7. 设置页「Test connection」走 `start_ai_probe` → `probe_blocking`（reqwest 默认代理策略，仅读取 `HTTP(S)_PROXY` / `NO_PROXY` 环境变量；发送 `ping` 工具定义验证 function calling），异步回填 `settings.ai_probe`。
 
@@ -133,7 +133,7 @@ User/CLI → lifecycle (main.rs) → App UI ←ScanEvent— Scan thread
 | 边界 | 参与者 / 系统 | 接口 | 信任模型 |
 |------|----------------|------|----------|
 | ClamAV 引擎 | 外部子进程 | 启动 `clamscan`/`freshclam`；位于 `<exe>/clamav/` 或 macOS `Contents/Resources/clamav/` | 受信任的扫描权威；引擎缺失时 UI 报错、不崩溃 |
-| 推理端点（OpenAI 兼容） | 外部 HTTPS 服务 | `POST {base_url}/chat/completions`：工具调用循环；默认代理策略仅读取 `HTTP(S)_PROXY` / `NO_PROXY` 环境变量，不读系统代理；携带用户 API key | 用户显式配置后才出网；端点由用户负责；外发前统一脱敏（API key/令牌/JWT/私钥块/口令等替换为 `[REDACTED]`，凭据文件不读内容）；发送的上下文含主机取证数据（进程、网络、持久化、文件元信息、历史扫描摘要） |
+| 推理端点（OpenAI 兼容） | 外部 HTTPS 服务 | `POST {base_url}/chat/completions`：工具调用循环；默认代理策略仅读取 `HTTP(S)_PROXY` / `NO_PROXY` 环境变量，不读系统代理；携带用户 API key | 用户显式配置后才出网；端点由用户负责；外发前统一脱敏（API key/令牌/JWT/私钥块/口令等替换为 `[REDACTED]`，凭据文件不读内容，凭据载体仅回元数据）；发送的上下文含主机取证数据（进程、网络、持久化、文件元信息、凭据/外泄面元数据、历史扫描摘要） |
 | 本地文件系统 | 操作系统 | 读取扫描目标；写入隔离区、缓存 TSV、临时文件列表；AI 处置经确认后隔离/删除/忽略 | 用户文件；错误以 Toast/`ScanEvent::Error` 呈现；AI 文件处置仅限 `grounded` 且带全量指纹的文件类 finding，执行前重验指纹（陈旧证据拒绝）；系统目录拒绝隔离/永久删除 |
 | 用户配置 | Windows `%APPDATA%/CLV3000/config.toml`；macOS `~/Library/Application Support/CLV3000/` | TOML：忽略/隔离记录、扫描历史（`scan_history`）、AI 配置（`ai`）、最近审计报告（`last_ai_audit`）、AI 忽略表（`ai_ignored`）、可移动盘/自动更新/自动扫描计划等设置 | 应用自有；不加密（含 `api_key` 明文，`Debug` 输出打码），Unix 保存时限制为 0600 |
 | 系统本地时钟 | 操作系统 | `GetLocalTime` / `SystemTime`；定时扫描按本地星期几与时刻判定 | 信任系统时钟；时间异常只会导致不触发或宽限窗口内补触发 |
@@ -158,9 +158,9 @@ User/CLI → lifecycle (main.rs) → App UI ←ScanEvent— Scan thread
 | 闪电/全盘枚举 | `src/scan/quick_scan.rs`, `src/scan/full_scan.rs` | 进程模块枚举；磁盘遍历与流式路径列表 |
 | 扫描 UI 状态机 | `src/app/core/scan_state.rs` | `ScanPhase`、`apply_scan_event`、`threats_modal_open`、`start_with_trigger` |
 | 自动扫描调度 | `src/app/core/auto_scan.rs` | `AutoScanState`、开机/定时/更新后触发与去重 |
-| AI 审计引擎（独立 crate） | `crates/clv3000-security-use/src/` | `engine.rs`（`run_blocking`/`probe_blocking`/`finalize_findings`/`AuditOptions`）、`prompt.rs`、`shared.rs`（预算/取消/步骤轨迹/证据语料与落地校验）、`types.rs`（`Finding`/`FileFingerprint`/`AuditReport`/`AuditEnvironment`）、`lib.rs`（`verify_file_fingerprint`/`is_protected_from_delete`）、`tools/`（`files.rs`/`network.rs`/`persist.rs`/`processes.rs`/`util.rs`/`redact.rs` 与 11 个工具注册） |
+| AI 审计引擎（独立 crate） | `crates/clv3000-security-use/src/` | `engine.rs`（`run_blocking`/`probe_blocking`/`finalize_findings`/`AuditOptions`）、`prompt.rs`、`shared.rs`（预算/取消/步骤轨迹/证据语料与落地校验/覆盖缺口）、`types.rs`（`Finding`/`FileFingerprint`/`AuditReport`/`AuditEnvironment`）、`lib.rs`（`verify_file_fingerprint`/`is_protected_from_delete`）、`tools/`（`exposure.rs`/`files.rs`/`network.rs`/`persist.rs`/`processes.rs`/`util.rs`/`redact.rs` 与 13 个工具注册） |
 | AI 审计 UI 状态与处置 | `src/app/core/ai.rs`, `src/app/core/mod.rs` | `AiAuditState`、`FindingAction`、`apply_action`（指纹重验）、`start_ai_audit`/`cancel_ai_audit`/`start_ai_probe`、`ai_environment`、ClamAV 扫描回调注入 |
-| AI Audit 页面 | `src/app/pages/ai_audit.rs` | 进度/步骤时间线与持久化 Timeline 弹窗、报告卡片、证据与 Unverified/partial 提示、详情与确认弹窗、未配置引导 |
+| AI Audit 页面 | `src/app/pages/ai_audit.rs` | 进度/步骤时间线与持久化 Timeline 弹窗、报告卡片、证据与 Unverified/partial 提示、已探测面与覆盖缺口告警、详情与确认弹窗、未配置引导 |
 | 扫描历史页 | `src/app/pages/history.rs` | 倒序摘要、展开威胁快照、清理确认弹窗 |
 | 应用外壳与导航 | `src/app/app_shell.rs`, `src/app/chrome.rs`, `src/app/mod.rs`, `src/about_dialog.rs` | `App`、标题栏/侧栏（Dashboard/Quick Scan/Full Scan/Virus Database/AI Audit/History）、`Page` 路由、关于独占窗口 |
 | 页面与威胁弹窗 | `src/app/pages/` | 仪表盘、扫描页、病毒库页、设置页（General/AI/Quarantine/Ignored/About）；`threats_modal` |
