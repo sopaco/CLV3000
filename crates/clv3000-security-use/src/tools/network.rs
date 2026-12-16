@@ -254,8 +254,10 @@ fn collect_raw() -> Vec<RawConn> {
 
 pub(crate) fn list_connections(limit: usize) -> Value {
     let raw = collect_raw();
+    let total = raw.len();
+    let unresolved = raw.iter().filter(|conn| conn.pid.is_none()).count();
 
-    // 只对出现过的 pid 查进程名/可执行路径与所在位置，避免整表加载两次。
+    // 只对出现过的 pid 查进程名/可执行路径/所在位置/uid，避免整表加载两次。
     #[cfg(any(target_os = "macos", windows))]
     let need_names: Vec<u32> = raw
         .iter()
@@ -264,7 +266,7 @@ pub(crate) fn list_connections(limit: usize) -> Value {
         .collect();
 
     #[cfg(any(target_os = "macos", windows))]
-    let names: std::collections::HashMap<u32, (String, Option<String>, bool)> = {
+    let names: std::collections::HashMap<u32, (String, Option<String>, bool, Option<String>)> = {
         let temp_roots: Vec<String> = crate::tools::util::temp_dirs()
             .into_iter()
             .map(|path| path.display().to_string())
@@ -281,34 +283,40 @@ pub(crate) fn list_connections(limit: usize) -> Value {
                     crate::tools::util::under_any(std::path::Path::new(path), &temp_roots)
                         || path.contains("(deleted)")
                 });
+                let uid = process.user_id().map(|uid| uid.to_string());
                 map.insert(
                     pid,
-                    (process.name().to_string_lossy().to_string(), exe, in_temp),
+                    (
+                        process.name().to_string_lossy().to_string(),
+                        exe,
+                        in_temp,
+                        uid,
+                    ),
                 );
             }
         }
         map
     };
     #[cfg(not(any(target_os = "macos", windows)))]
-    let names: std::collections::HashMap<u32, (String, Option<String>, bool)> =
+    let names: std::collections::HashMap<u32, (String, Option<String>, bool, Option<String>)> =
         std::collections::HashMap::new();
 
-    let total = raw.len();
     let rows: Vec<Value> = raw
         .into_iter()
         .take(limit)
         .map(|conn| {
+            let info = conn.pid.and_then(|pid| names.get(&pid));
+            let uid = info.and_then(|(_, _, _, uid)| uid.clone());
             let processes: Vec<Value> = conn
                 .pid
                 .map(|pid| {
-                    let info = names.get(&pid);
                     let name = conn
                         .command
                         .clone()
-                        .or_else(|| info.map(|(name, _, _)| name.clone()))
+                        .or_else(|| info.map(|(name, _, _, _)| name.clone()))
                         .unwrap_or_else(|| "?".to_string());
-                    let exe = info.and_then(|(_, exe, _)| exe.clone());
-                    let exe_in_temp = info.map(|(_, _, flag)| *flag).unwrap_or(false);
+                    let exe = info.and_then(|(_, exe, _, _)| exe.clone());
+                    let exe_in_temp = info.map(|(_, _, flag, _)| *flag).unwrap_or(false);
                     vec![json!({
                         "pid": pid,
                         "name": sanitize(&name),
@@ -320,6 +328,7 @@ pub(crate) fn list_connections(limit: usize) -> Value {
             let listening = conn.listening();
             let wildcard_bind = conn.wildcard();
             let loopback = conn.loopback();
+            let pid_resolved = conn.pid.is_some();
             json!({
                 "proto": conn.proto,
                 "local": conn.local,
@@ -329,14 +338,81 @@ pub(crate) fn list_connections(limit: usize) -> Value {
                 "wildcard_bind": wildcard_bind,
                 "loopback": loopback,
                 "user": conn.user,
-                "uid": Value::Null,
+                "uid": uid,
                 "inode": Value::Null,
+                "pid_resolved": pid_resolved,
                 "processes": processes,
             })
         })
         .collect();
 
-    json!({ "total": total, "returned": rows.len(), "truncated": total > rows.len(), "connections": rows })
+    let coverage_gaps: Vec<String> = pid_coverage_gap(unresolved, total).into_iter().collect();
+    json!({
+        "total": total,
+        "returned": rows.len(),
+        "truncated": total > rows.len(),
+        "pid_resolved_count": total - unresolved,
+        "pid_missing_count": unresolved,
+        "coverage_gaps": coverage_gaps,
+        "connections": rows,
+    })
+}
+
+/// 网络表无法归属到进程时的显式缺口说明（不给一个空数组让调用方误读为"没问题"）。
+fn pid_coverage_gap(unresolved: usize, total: usize) -> Option<String> {
+    (unresolved > 0).then(|| {
+        format!(
+            "{unresolved} of {total} socket(s) have no owning PID (network tool fallback); \
+             process-to-socket attribution is incomplete"
+        )
+    })
+}
+
+/// 单个进程的套接字列表（进程 → socket 方向），并标注无法归属的缺口。
+///
+/// 返回 `{ connections, association, unresolved_sockets, coverage_gaps }`：
+/// - `association == "resolved"`：网络表能完整归属到 PID；
+/// - `"partial"`：该进程有可归属套接字，但网络表里仍有无法归属的套接字；
+/// - `"unavailable"`：网络表整体缺 PID（例如 macOS 回退到 netstat）。
+pub(crate) fn connections_for_pid(pid: u32) -> Value {
+    let raw = collect_raw();
+    let total = raw.len();
+    let mut unresolved = 0usize;
+    let mut connections = Vec::new();
+    for conn in raw {
+        match conn.pid {
+            Some(owner) if owner == pid => {
+                let listening = conn.listening();
+                let wildcard_bind = conn.wildcard();
+                let loopback = conn.loopback();
+                connections.push(json!({
+                    "proto": conn.proto,
+                    "local": conn.local,
+                    "remote": conn.remote,
+                    "state": conn.state,
+                    "listening": listening,
+                    "wildcard_bind": wildcard_bind,
+                    "loopback": loopback,
+                }));
+            }
+            Some(_) => {}
+            None => unresolved += 1,
+        }
+    }
+    let association = if unresolved == 0 {
+        "resolved"
+    } else if connections.is_empty() {
+        "unavailable"
+    } else {
+        "partial"
+    };
+    let coverage_gaps: Vec<String> = pid_coverage_gap(unresolved, total).into_iter().collect();
+    json!({
+        "connections": connections,
+        "association": association,
+        "unresolved_sockets": unresolved,
+        "coverage_gaps": coverage_gaps,
+    })
 }
 
 #[cfg(test)]
@@ -388,6 +464,14 @@ mDNSRes    321 alice   12u  IPv6 0x999         0t0  UDP *:5353
         assert_eq!(rows[1].user.as_deref(), Some("alice"));
         assert_eq!(rows[2].proto, "udp");
         assert!(!rows[2].listening());
+    }
+
+    #[test]
+    fn pid_coverage_gap_is_explicit_when_pids_are_missing() {
+        assert!(pid_coverage_gap(0, 12).is_none());
+        let gap = pid_coverage_gap(3, 12).expect("gap text");
+        assert!(gap.contains("3 of 12"), "{gap}");
+        assert!(gap.contains("no owning PID"), "{gap}");
     }
 
     #[test]

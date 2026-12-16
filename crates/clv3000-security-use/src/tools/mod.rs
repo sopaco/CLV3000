@@ -6,6 +6,7 @@
 //!
 //! 预算、取消与进度都在 [`AuditShared`] 里统一处理，单个工具实现只负责取数。
 
+mod exposure;
 mod files;
 mod network;
 mod persist;
@@ -125,7 +126,7 @@ impl Tool for SecurityTool {
 
 /// 构建全部工具。顺序只影响模型看到的声明顺序。
 pub(crate) fn build_tools(shared: Arc<AuditShared>) -> Vec<Arc<dyn Tool>> {
-    const TOOLS: [(&str, bool, Handler); 11] = [
+    const TOOLS: [(&str, bool, Handler); 13] = [
         ("system_overview", true, system_overview),
         ("list_processes", true, list_processes),
         ("inspect_process", true, inspect_process),
@@ -135,6 +136,8 @@ pub(crate) fn build_tools(shared: Arc<AuditShared>) -> Vec<Arc<dyn Tool>> {
         ("inspect_file", true, inspect_file),
         ("read_text_file", true, read_text_file),
         ("list_special_files", true, list_special_files),
+        ("list_credential_stores", true, list_credential_stores),
+        ("list_exfil_surfaces", true, list_exfil_surfaces),
         ("scan_with_clamav", true, scan_with_clamav),
         ("report_findings", false, report_findings),
     ];
@@ -176,9 +179,21 @@ fn description(name: &str) -> &'static str {
         "list_persistence" => {
             "Collect autostart/persistence surfaces: on macOS LaunchAgents/LaunchDaemons \
              plists, shell startup files and SSH authorized_keys; on Windows the registry \
-             Run/RunOnce keys, Startup folders and PowerShell profiles. Only suspicious \
-             lines are included where relevant (downloaders, eval, base64, encoded \
-             PowerShell, chmod +x, miners)."
+             Run/RunOnce keys, Startup folders, scheduled tasks, services, Winlogon, WMI \
+             subscriptions and PowerShell profiles. Returns all meaningful lines \
+             (suspicious-pattern hits are flagged and sorted first, not used as a filter)."
+        }
+        "list_credential_stores" => {
+            "Enumerate credential and key stores with metadata (path, kind, size, mode, \
+             mtime, recently modified, weak permissions): SSH keys, cloud credentials, \
+             keychains, browser login stores, shell history. Use it to spot credential \
+             access/stealing or persistence added to auth material."
+        }
+        "list_exfil_surfaces" => {
+            "Find data-exfiltration staging signals: recently created archives/compressed \
+             containers under temp/Downloads/Desktop/Documents and shell-history lines \
+             containing upload or archiving commands (scp, curl -F/-T, aws s3, tar/zip, \
+             base64|curl, etc.)."
         }
         "list_recent_files" => {
             "List files modified within the last N hours under one directory (depth-limited). \
@@ -246,7 +261,7 @@ fn schema(name: &str) -> Value {
             "properties": {
                 "directory": { "type": "string" },
                 "hours": { "type": "integer", "minimum": 1, "maximum": 720 },
-                "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+                "limit": { "type": "integer", "minimum": 1, "maximum": 500 }
             },
             "required": ["directory"],
             "additionalProperties": false
@@ -272,6 +287,19 @@ fn schema(name: &str) -> Value {
         "list_special_files" => json!({
             "type": "object",
             "properties": { "directory": { "type": "string" } },
+            "additionalProperties": false
+        }),
+        "list_credential_stores" => json!({
+            "type": "object",
+            "properties": { "include_missing": { "type": "boolean" } },
+            "additionalProperties": false
+        }),
+        "list_exfil_surfaces" => json!({
+            "type": "object",
+            "properties": {
+                "hours": { "type": "integer", "minimum": 1, "maximum": 720 },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 300 }
+            },
             "additionalProperties": false
         }),
         "scan_with_clamav" => json!({
@@ -331,6 +359,9 @@ pub(crate) fn baseline_snapshot(shared: &AuditShared) -> (String, bool) {
 
     let connections = network::list_connections(400);
     let mut truncated = value_truncated(&connections);
+    for gap in crate::shared::coverage_gaps_in(&connections) {
+        shared.add_coverage_gap(&gap);
+    }
     let interesting_connections: Vec<Value> = connections
         .get("connections")
         .and_then(Value::as_array)
@@ -445,6 +476,8 @@ fn describe_tool(name: &str, args: &Value) -> String {
             None => "Reading a text file".to_string(),
         },
         "list_special_files" => "Scanning for hidden or privileged files".to_string(),
+        "list_credential_stores" => "Reviewing credential stores".to_string(),
+        "list_exfil_surfaces" => "Checking exfiltration surfaces".to_string(),
         "scan_with_clamav" => match util::arg_str(args, "path") {
             Some(path) => format!("Scanning {path} with ClamAV"),
             None => "Scanning a file with ClamAV".to_string(),
@@ -501,6 +534,14 @@ fn read_text_file(shared: &AuditShared, args: Value) -> Value {
 
 fn list_special_files(shared: &AuditShared, args: Value) -> Value {
     files::list_special_files(shared, &args)
+}
+
+fn list_credential_stores(shared: &AuditShared, args: Value) -> Value {
+    exposure::list_credential_stores(shared, &args)
+}
+
+fn list_exfil_surfaces(shared: &AuditShared, args: Value) -> Value {
+    exposure::list_exfil_surfaces(shared, &args)
 }
 
 fn scan_with_clamav(shared: &AuditShared, args: Value) -> Value {

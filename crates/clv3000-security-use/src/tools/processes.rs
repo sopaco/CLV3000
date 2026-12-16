@@ -42,9 +42,8 @@ fn cmdline_string(process: &sysinfo::Process) -> Option<String> {
     }
 }
 
-fn exe_deleted(exe: &Option<String>) -> bool {
-    exe.as_deref()
-        .is_some_and(|e| !Path::new(e).exists() || e.contains("(deleted)"))
+fn exe_deleted(exe: Option<&str>) -> bool {
+    exe.is_some_and(|e| !Path::new(e).exists() || e.contains("(deleted)"))
 }
 
 /// OS / 内核 / 主机名 / 开启时长 / 内存 / CPU 数 / 当前用户。
@@ -110,21 +109,24 @@ fn package_manager() -> &'static str {
     }
 }
 
-/// 进程列表。默认 120 条，上限 300；按 pid 升序，保证结果可复现。
+/// 进程列表。默认 120 条，上限 300；按可疑度降序（并列时 pid 升序），
+/// 保证截断时先保留最可疑的进程，而不是把它们和新起进程一起挤到窗口外。
 pub(crate) fn list_processes(args: &Value) -> Value {
     let limit = arg_u64(args, "limit").unwrap_or(120).clamp(1, 300) as usize;
     let needle = args
         .get("name_contains")
         .and_then(Value::as_str)
         .map(str::to_ascii_lowercase);
+    let temp_roots: Vec<String> = temp_dirs()
+        .into_iter()
+        .map(|p| p.display().to_string())
+        .collect();
+    let writable_roots = user_writable_roots();
 
     let sys = load_system();
-    let mut ordered: Vec<&sysinfo::Process> = sys.processes().values().collect();
-    ordered.sort_by_key(|p| p.pid().as_u32());
-
-    let mut rows = Vec::new();
     let mut total = 0usize;
-    for process in ordered {
+    let mut matched: Vec<(u8, u32, Value)> = Vec::new();
+    for process in sys.processes().values() {
         let pid = process.pid().as_u32();
         let ppid = process.parent().map(|p| p.as_u32());
         let name = process.name().to_string_lossy().to_string();
@@ -142,22 +144,40 @@ pub(crate) fn list_processes(args: &Value) -> Value {
             }
         }
         total += 1;
-        if rows.len() >= limit {
-            continue;
-        }
-        rows.push(json!({
-            "pid": pid,
-            "ppid": ppid,
-            "uid": uid_string(process),
-            "name": sanitize(&name),
-            "state": format!("{:?}", process.status()),
-            "exe": exe.as_deref().map(|e| truncate(&sanitize(e), MAX_TEXT)),
-            "exe_deleted": exe_deleted(&exe),
-            "cmdline": cmdline.as_deref().map(|c| truncate(&sanitize(&redact_text(c)), 300)),
-        }));
+        let signals = process_signals(exe.as_deref(), &name, &temp_roots, &writable_roots);
+        matched.push((
+            signals.score,
+            pid,
+            json!({
+                "pid": pid,
+                "ppid": ppid,
+                "uid": uid_string(process),
+                "name": sanitize(&name),
+                "state": format!("{:?}", process.status()),
+                "exe": exe.as_deref().map(|e| truncate(&sanitize(e), MAX_TEXT)),
+                "exe_deleted": signals.exe_deleted,
+                "exe_in_temp": signals.in_temp,
+                "exe_in_user_writable": signals.in_user_writable,
+                "name_mismatch": signals.name_mismatch,
+                "suspicious_score": signals.score,
+                "cmdline": cmdline.as_deref().map(|c| truncate(&sanitize(&redact_text(c)), 300)),
+            }),
+        ));
     }
+    matched.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let rows: Vec<Value> = matched
+        .into_iter()
+        .take(limit)
+        .map(|(_, _, row)| row)
+        .collect();
 
-    json!({ "total": total, "returned": rows.len(), "truncated": total > rows.len(), "processes": rows })
+    json!({
+        "total": total,
+        "returned": rows.len(),
+        "truncated": total > rows.len(),
+        "ordered_by": "suspicious_score_desc_then_pid_asc",
+        "processes": rows,
+    })
 }
 
 /// 进程名与可执行文件名是否明显不符（伪装线索）：大小写不敏感，允许前缀
@@ -305,6 +325,55 @@ fn exe_permission_flags(exe: Option<&str>) -> (bool, bool) {
     }
 }
 
+struct ProcessSignals {
+    in_temp: bool,
+    in_user_writable: bool,
+    exe_deleted: bool,
+    name_mismatch: bool,
+    world_writable: bool,
+    setuid: bool,
+    score: u8,
+}
+
+/// 可疑度评分：临时目录可执行（+3）、已删除可执行（+2）、权限位危险（+2）、
+/// 进程名与可执行名不符（+1）。`list_processes` 与 `suspicious_processes` 共用，
+/// 保证排序口径与非截断预筛选一致。
+fn process_signals(
+    exe: Option<&str>,
+    name: &str,
+    temp_roots: &[String],
+    writable_roots: &[String],
+) -> ProcessSignals {
+    let in_temp = exe
+        .is_some_and(|e| under_any(Path::new(e), temp_roots) || e.contains("(deleted)"));
+    let in_user_writable = exe.is_some_and(|e| under_any(Path::new(e), writable_roots));
+    let deleted = exe_deleted(exe);
+    let mismatch = !name_matches_exe(name, exe);
+    let (world_writable, setuid) = exe_permission_flags(exe);
+    let mut score: u8 = 0;
+    if in_temp {
+        score = score.saturating_add(3);
+    }
+    if deleted {
+        score = score.saturating_add(2);
+    }
+    if mismatch {
+        score = score.saturating_add(1);
+    }
+    if world_writable || setuid {
+        score = score.saturating_add(2);
+    }
+    ProcessSignals {
+        in_temp,
+        in_user_writable,
+        exe_deleted: deleted,
+        name_mismatch: mismatch,
+        world_writable,
+        setuid,
+        score,
+    }
+}
+
 /// 预筛选：可执行文件位于临时/用户可写目录、已删除，或具备可疑权限/伪装
 /// 特征的进程。按可疑度降序（并列按 pid 升序），避免只按 pid 截断时
 /// 真正可疑的进程被无关条目挤出上下文。
@@ -315,37 +384,13 @@ pub(crate) fn suspicious_processes(limit: usize) -> Vec<Value> {
         .collect();
     let writable_roots = user_writable_roots();
     let sys = load_system();
-    let mut ordered: Vec<&sysinfo::Process> = sys.processes().values().collect();
-    ordered.sort_by_key(|p| p.pid().as_u32());
-
     let mut collect: Vec<(u8, u32, Value)> = Vec::new();
-    for process in ordered {
+    for process in sys.processes().values() {
         let exe = exe_string(process);
         let name = process.name().to_string_lossy().to_string();
-        let in_temp = exe
-            .as_deref()
-            .is_some_and(|e| under_any(Path::new(e), &temp_roots) || e.contains("(deleted)"));
-        let in_user_writable = exe
-            .as_deref()
-            .is_some_and(|e| under_any(Path::new(e), &writable_roots));
-        let deleted = exe_deleted(&exe);
-        let mismatch = !name_matches_exe(&name, exe.as_deref());
-        if !(in_temp || in_user_writable || deleted) {
+        let signals = process_signals(exe.as_deref(), &name, &temp_roots, &writable_roots);
+        if !(signals.in_temp || signals.in_user_writable || signals.exe_deleted) {
             continue;
-        }
-        let (world_writable, setuid) = exe_permission_flags(exe.as_deref());
-        let mut score: u8 = 0;
-        if in_temp {
-            score = score.saturating_add(3);
-        }
-        if deleted {
-            score = score.saturating_add(2);
-        }
-        if mismatch {
-            score = score.saturating_add(1);
-        }
-        if world_writable || setuid {
-            score = score.saturating_add(2);
         }
         let pid = process.pid().as_u32();
         let parent_name = process.parent().and_then(|ppid| {
@@ -354,7 +399,7 @@ pub(crate) fn suspicious_processes(limit: usize) -> Vec<Value> {
                 .map(|parent| sanitize(&parent.name().to_string_lossy()))
         });
         collect.push((
-            score,
+            signals.score,
             pid,
             json!({
                 "pid": pid,
@@ -364,11 +409,12 @@ pub(crate) fn suspicious_processes(limit: usize) -> Vec<Value> {
                 "name": sanitize(&name),
                 "exe": exe.as_deref().map(|e| truncate(&sanitize(e), 300)),
                 "cmdline": cmdline_string(process).as_deref().map(|c| truncate(&sanitize(&redact_text(c)), 240)),
-                "exe_in_temp": in_temp,
-                "exe_deleted": deleted,
-                "name_mismatch": mismatch,
-                "exe_world_writable": world_writable,
-                "exe_setuid": setuid,
+                "exe_in_temp": signals.in_temp,
+                "exe_deleted": signals.exe_deleted,
+                "name_mismatch": signals.name_mismatch,
+                "exe_world_writable": signals.world_writable,
+                "exe_setuid": signals.setuid,
+                "suspicious_score": signals.score,
             }),
         ));
     }
@@ -449,7 +495,7 @@ pub(crate) fn inspect_process(pid: u32) -> Value {
     fields.insert("vm_rss_kb", json!(process.memory() / 1024));
     fields.insert("vm_size_kb", json!(process.virtual_memory() / 1024));
     fields.insert("exe", json!(exe.as_deref().map(|e| truncate(&sanitize(e), MAX_TEXT))));
-    fields.insert("exe_deleted", json!(exe_deleted(&exe)));
+    fields.insert("exe_deleted", json!(exe_deleted(exe.as_deref())));
     fields.insert("exe_in_temp", json!(exe_in_temp));
     fields.insert("exe_in_user_writable", json!(exe_in_user_writable));
     fields.insert("name_mismatch", json!(name_mismatch));
@@ -473,6 +519,27 @@ pub(crate) fn inspect_process(pid: u32) -> Value {
     // 明确返回 null，避免空数组被误读成"没有可疑映射/连接"。
     fields.insert("socket_inodes", Value::Null);
     fields.insert("interesting_maps", Value::Null);
+    // 走系统网络工具补齐进程↔套接字关联（进程方向），网络表缺 PID 时
+    // 在 `coverage_gaps` 里显式标注缺口，而不是静默返回空连接。
+    let sockets = super::network::connections_for_pid(pid);
+    fields.insert(
+        "network_connections",
+        sockets.get("connections").cloned().unwrap_or_else(|| json!([])),
+    );
+    fields.insert(
+        "network_association",
+        sockets
+            .get("association")
+            .cloned()
+            .unwrap_or_else(|| json!("unknown")),
+    );
+    fields.insert(
+        "coverage_gaps",
+        sockets
+            .get("coverage_gaps")
+            .cloned()
+            .unwrap_or_else(|| json!([])),
+    );
 
     let mut map = serde_json::Map::new();
     for (k, v) in fields {
@@ -527,6 +594,9 @@ mod tests {
             "code_signature",
             "exe_in_temp",
             "name_mismatch",
+            "network_connections",
+            "network_association",
+            "coverage_gaps",
         ] {
             assert!(value.get(key).is_some(), "missing {key}: {value}");
         }

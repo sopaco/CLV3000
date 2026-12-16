@@ -773,6 +773,12 @@ fn report_card(ui: &mut egui::Ui, report: &clv3000_security_use::AuditReport) {
                 ui.add_space(8.0);
                 ui.label(egui::RichText::new(reason).color(colors::AMBER).small());
             }
+            if !report.coverage_gaps.is_empty() {
+                ui.add_space(6.0);
+                for gap in &report.coverage_gaps {
+                    muted(ui, &format!("Coverage gap: {gap}"));
+                }
+            }
             ui.add_space(6.0);
             muted(ui, &format!("Model: {}", report.model));
             if !report.tools_used.is_empty() {
@@ -1237,6 +1243,7 @@ mod tests {
             trail: Vec::new(),
             partial: false,
             partial_reason: None,
+            coverage_gaps: Vec::new(),
         }
     }
 
@@ -1347,6 +1354,7 @@ mod tests {
         let mut partial = report(Vec::new());
         partial.partial = true;
         partial.partial_reason = Some("Some tool results were truncated.".to_string());
+        partial.coverage_gaps = vec!["3 of 12 sockets have no owning PID".to_string()];
         let state = AiAuditState::new(Some(partial));
         let (harness, _actions) = harness(state, true);
         assert!(
@@ -1354,6 +1362,12 @@ mod tests {
                 .query_by_label("Partial coverage")
                 .is_some(),
             "部分覆盖必须在报告卡上标注"
+        );
+        assert!(
+            harness
+                .query_by_label("Coverage gap: 3 of 12 sockets have no owning PID")
+                .is_some(),
+            "覆盖缺口必须单独展示"
         );
         assert!(harness.query_by_label("Some tool results were truncated.").is_some());
         assert!(

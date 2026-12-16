@@ -325,6 +325,7 @@ async fn run_async(
     let model_summary = shared.summary();
     let reported = shared.reported();
     let (tools_used, truncated_results) = shared.coverage();
+    let coverage_gaps = shared.coverage_gaps();
     let trail = shared.trail();
     // 覆盖/收尾不完整的原因集合：即使模型已提交 findings，也要区分
     // "完整结论"与"部分覆盖/收尾异常"，避免把不完整审计说成"系统干净"。
@@ -334,6 +335,9 @@ async fn run_async(
             "Some tool results or the baseline snapshot were truncated; coverage is incomplete."
                 .to_string(),
         );
+    }
+    if !coverage_gaps.is_empty() {
+        partial_notes.push(format!("Coverage gaps: {}", coverage_gaps.join("; ")));
     }
     let (status, summary, error) = if reported {
         // 模型已经调用过 report_findings：结论结构已落盘，但收尾异常仍记为
@@ -427,6 +431,7 @@ async fn run_async(
         trail,
         partial,
         partial_reason,
+        coverage_gaps,
     }
 }
 
@@ -556,6 +561,7 @@ fn failed_report(
         trail: Vec::new(),
         partial: false,
         partial_reason: None,
+        coverage_gaps: Vec::new(),
     }
 }
 

@@ -351,6 +351,7 @@ mod tests {
             trail: Vec::new(),
             partial: false,
             partial_reason: None,
+            coverage_gaps: Vec::new(),
         }
     }
 

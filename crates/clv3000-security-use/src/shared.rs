@@ -47,6 +47,8 @@ pub(crate) struct AuditShared {
     tools_used: Mutex<Vec<String>>,
     /// 是否有工具结果被截断（条目/文本上限）。
     truncated_results: AtomicBool,
+    /// 工具输出/基线显式报告的覆盖缺口（如网络表无法把套接字归属到进程）。
+    coverage_gaps: Mutex<Vec<String>>,
     /// 工具输出/基线中出现过的路径（规范化键），用于 finding 落地校验。
     observed_paths: Mutex<HashSet<String>>,
     /// 工具输出/基线中出现过的进程号。
@@ -80,6 +82,7 @@ impl AuditShared {
             log: Mutex::new(Vec::new()),
             tools_used: Mutex::new(Vec::new()),
             truncated_results: AtomicBool::new(false),
+            coverage_gaps: Mutex::new(Vec::new()),
             observed_paths: Mutex::new(HashSet::new()),
             observed_pids: Mutex::new(HashSet::new()),
             corpus: Mutex::new(String::new()),
@@ -156,11 +159,35 @@ impl AuditShared {
         if has_truncation(output) {
             self.mark_truncated();
         }
+        for gap in coverage_gaps_in(output) {
+            self.add_coverage_gap(&gap);
+        }
     }
 
     /// 标记本次审计的覆盖不完整（工具结果截断、基线截断/失败）。
     pub(crate) fn mark_truncated(&self) {
         self.truncated_results.store(true, Ordering::SeqCst);
+    }
+
+    /// 登记一条覆盖缺口：本轮某个采集面没能完整取证（例如套接字无法归属到进程）。
+    /// 缺口随报告持久化，并使整体覆盖记为 partial。
+    pub(crate) fn add_coverage_gap(&self, gap: &str) {
+        let trimmed = gap.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Ok(mut gaps) = self.coverage_gaps.lock() {
+            if gaps.len() < 32 && !gaps.iter().any(|item| item == trimmed) {
+                gaps.push(trimmed.to_string());
+            }
+        }
+    }
+
+    pub(crate) fn coverage_gaps(&self) -> Vec<String> {
+        self.coverage_gaps
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
     }
 
     /// 把工具结果/基线中的字符串值、进程号与路径登记为"本轮确实观测到"，
@@ -187,39 +214,6 @@ impl AuditShared {
         for text in texts {
             self.append_corpus(&text);
         }
-    }
-
-    /// 该路径是否在本轮审计的工具输出/基线里出现过（路径来源开放判据）。
-    pub(crate) fn observed_path(&self, path: &Path) -> bool {
-        let keys = path_keys(&path.to_string_lossy());
-        if keys.is_empty() {
-            return false;
-        }
-        self.observed_paths
-            .lock()
-            .map(|set| keys.iter().any(|key| set.contains(key)))
-            .unwrap_or(false)
-    }
-
-    /// 目录级来源开放：本轮审计观测到过该目录本身，或观测到过它下面的文件。
-    ///
-    /// 用于“模型在 PATH/进程/持久化里看到了 `~/QuickBins/zeroclaw`，于是要列
-    /// `~/QuickBins`”这类请求；位置边界由调用方另行限定，这里只回答“观测到过吗”。
-    pub(crate) fn observed_within(&self, dir: &Path) -> bool {
-        let Ok(set) = self.observed_paths.lock() else {
-            return false;
-        };
-        let dir = crate::tools::util::normalize_for_compare(
-            dir.to_string_lossy().trim_end_matches(['/', '\\']),
-        );
-        if dir.is_empty() {
-            return false;
-        }
-        let slash = format!("{dir}/");
-        let backslash = format!("{dir}\\");
-        set.iter().any(|path| {
-            path == &dir || path.starts_with(&slash) || path.starts_with(&backslash)
-        })
     }
 
     /// 把系统上下文（OS/主机名/ClamAV 状态等）登记进证据语料；这些内容虽然
@@ -592,6 +586,38 @@ fn normalize_block(text: &str) -> String {
 /// 步骤文本的脱敏 + 截断：步骤事件会带进 UI 通道，单条控制在 ~1.6KB 以内。
 fn clipped(value: &str, max: usize) -> String {
     crate::tools::util::truncate(&crate::tools::util::sanitize(value), max)
+}
+
+/// 从任意工具结果 JSON 里收集 `coverage_gaps` 字符串数组（含嵌套对象）。
+pub(crate) fn coverage_gaps_in(value: &serde_json::Value) -> Vec<String> {
+    fn collect(value: &serde_json::Value, gaps: &mut Vec<String>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                if let Some(items) = map.get("coverage_gaps").and_then(serde_json::Value::as_array) {
+                    for item in items {
+                        if let Some(text) = item.as_str() {
+                            let trimmed = text.trim();
+                            if !trimmed.is_empty() {
+                                gaps.push(trimmed.to_string());
+                            }
+                        }
+                    }
+                }
+                for item in map.values() {
+                    collect(item, gaps);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    collect(item, gaps);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut gaps = Vec::new();
+    collect(value, &mut gaps);
+    gaps
 }
 
 /// 结果 JSON 里是否带有截断标记（含嵌套字段）。

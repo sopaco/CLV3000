@@ -5,9 +5,8 @@
 
 use crate::shared::AuditShared;
 use crate::tools::util::{
-    absolute_path as absolute, arg_bool, arg_str, arg_u64, audit_surface_allows, error,
-    home_dir, is_secret_material_path, normalize_for_compare, protected_from_delete, sanitize,
-    text_read_allowed, truncate,
+    absolute_path as absolute, arg_bool, arg_str, arg_u64, error, is_secret_material_path,
+    protected_from_delete, sanitize, truncate,
 };
 use crate::tools::redact::redact_text;
 use crate::types::FileFingerprint;
@@ -74,45 +73,14 @@ fn is_executable(path: &Path, meta: &fs::Metadata) -> bool {
     }
 }
 
-/// 最近文件/特殊文件扫描允许的根目录。
-///
-/// 两类来源：
-/// 1. **位置**在静态审计面内（临时目录、系统配置/日志/启动项、用户配置 dotdir
-///    与用户资料目录），见 `audit_surface_allows`；
-/// 2. **来源**驱动：本轮审计观测到过该目录或该目录下的文件（例如 PATH / 进程
-///    exe 指向的 `~/QuickBins`），且位于用户主目录内、不是主目录本身。
-///
-/// 主目录本身始终不开放，避免一次调用把整份家目录扫一遍。
-fn recent_allowed(path: &Path, shared: &AuditShared) -> bool {
-    audit_surface_allows(path) || observed_dir_allowed(path, shared)
-}
-
-fn observed_dir_allowed(path: &Path, shared: &AuditShared) -> bool {
-    let Some(home) = home_dir() else {
-        return false;
-    };
-    let home = normalize_for_compare(&home.to_string_lossy());
-    let home = home.trim_end_matches(['/', '\\']);
-    if home.is_empty() {
-        return false;
-    }
-    let dir = normalize_for_compare(path.to_string_lossy().trim_end_matches(['/', '\\']));
-    let Some(rest) = dir.strip_prefix(home) else {
-        return false;
-    };
-    // 必须是主目录的严格子目录：`rest` 以分隔符开头且后面还有名字。
-    let inside = (rest.starts_with('/') || rest.starts_with('\\')) && rest.len() > 1;
-    inside && shared.observed_within(path)
-}
-
-/// 深度受限的目录遍历。`visit` 返回 `false` 表示停止。
+/// 深度受限的目录遍历（depth = 子目录层数）。`visit` 返回 `false` 表示停止。
 ///
 /// 返回 `true` 表示达到 `max_entries` 上限、遍历被截断（调用方要把"看不全"
 /// 报给上层，不能把"没找到"当成"不存在"）。
 ///
 /// 用 `DirEntry::file_type()`（不跟随符号链接）判断目录：否则临时目录里一个
 /// 指向 `/` 的链接就能把遍历带出允许根目录，变成整盘扫描。
-fn walk_files(root: &Path, max_depth: usize, max_entries: usize, mut visit: impl FnMut(&Path)) -> bool {
+pub(crate) fn walk_files(root: &Path, max_depth: usize, max_entries: usize, mut visit: impl FnMut(&Path)) -> bool {
     let mut stack = vec![(root.to_path_buf(), 0usize)];
     let mut seen = 0usize;
     while let Some((dir, depth)) = stack.pop() {
@@ -142,13 +110,10 @@ fn walk_files(root: &Path, max_depth: usize, max_entries: usize, mut visit: impl
     false
 }
 
-/// `inspect_file` 的读取范围：拒绝凭据/密钥与系统伪文件。
-/// 符号链接会先 canonicalize，防止 `/tmp/link -> /etc/shadow` 绕过检查。
+/// `inspect_file` 的读取范围：只拒绝设备/伪文件系统（读取可能阻塞或无意义），
+/// 不再按路径/凭据拒绝（内容返回前统一走脱敏）。
 fn inspect_allowed(path: &Path) -> bool {
     let s = path.to_string_lossy().to_ascii_lowercase();
-    if text_read_denied(&s) {
-        return false;
-    }
     if s.starts_with("/proc/") || s.starts_with("/sys/") {
         return false;
     }
@@ -157,69 +122,30 @@ fn inspect_allowed(path: &Path) -> bool {
     }
     #[cfg(windows)]
     {
-        if s.starts_with("\\\\.\\") || s.contains("\\windows\\system32\\config\\") {
+        if s.starts_with("\\\\.\\") {
             return false;
         }
     }
     true
 }
 
-fn text_read_denied(lower: &str) -> bool {
-    const DENY: [&str; 11] = [
-        "/etc/shadow",
-        "/etc/master.passwd",
-        "/etc/gshadow",
-        "/etc/ssl/private/",
-        "/etc/ssh/ssh_host_",
-        "/private/etc/master.passwd",
-        "/microsoft/credentials/",
-        "\\microsoft\\credentials\\",
-        "/keychains/",
-        "/.ssh/id_",
-        "\\.ssh\\id_",
-    ];
-    if DENY.iter().any(|deny| lower.contains(deny)) {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        if lower.contains("\\windows\\system32\\config\\")
-            || lower.starts_with("\\\\.\\")
-            || lower.contains("\\microsoft\\protect\\")
-        {
-            return true;
-        }
-    }
-    false
-}
-
-pub(crate) fn list_recent_files(shared: &AuditShared, args: &Value) -> Value {
+pub(crate) fn list_recent_files(_shared: &AuditShared, args: &Value) -> Value {
     let Some(directory) = arg_str(args, "directory") else {
         return error("directory is required");
     };
     let Ok(root) = absolute(directory) else {
         return error("invalid directory");
     };
-    if !recent_allowed(&root, shared) {
-        return error(format!(
-            "directory {} is outside the auditable surface (temporary folders, system \
-             config/logs/startup, user config folders such as ~/.zeroclaw, user \
-             document/download folders, or a subdirectory of the home directory that \
-             contains files already observed in this audit); the home directory itself \
-             is never enumerated",
-            root.display()
-        ));
-    }
     if !root.is_dir() {
         return error(format!("{} is not a directory", root.display()));
     }
     let hours = arg_u64(args, "hours").unwrap_or(24).clamp(1, 720) as i64;
-    let limit = arg_u64(args, "limit").unwrap_or(60).clamp(1, 200) as usize;
+    let limit = arg_u64(args, "limit").unwrap_or(80).clamp(1, 500) as usize;
     let cutoff = now_unix() - hours * 3600;
 
     let mut found: Vec<(i64, Value)> = Vec::new();
     let mut total = 0usize;
-    let walk_truncated = walk_files(&root, 3, 6_000, |path| {
+    let walk_truncated = walk_files(&root, 5, 20_000, |path| {
         let Ok(meta) = fs::symlink_metadata(path) else {
             return;
         };
@@ -276,7 +202,7 @@ pub(crate) fn list_recent_files(shared: &AuditShared, args: &Value) -> Value {
 ///
 /// 预览与 `read_text_file` 共用同一判定：凭据材料或不在审计面/本轮观测面内
 /// 的文件只返回元数据，不把内容露给模型。
-pub(crate) fn inspect_file(shared: &AuditShared, args: &Value) -> Value {
+pub(crate) fn inspect_file(_shared: &AuditShared, args: &Value) -> Value {
     let Some(raw) = arg_str(args, "path") else {
         return error("path is required");
     };
@@ -318,17 +244,11 @@ pub(crate) fn inspect_file(shared: &AuditShared, args: &Value) -> Value {
         (None, None)
     };
 
-    // 凭据/密钥载体只回元数据（权限、大小、时间、哈希），内容一律不出本机。
-    // 与 read_text_file 共用同一份凭据判定与审计面判定，避免一个拒读、另一个却回预览。
+    // 文件系统访问不再按路径拦截：凭据文件仍暴露元数据（权限/大小/时间/哈希）
+    // 并打上 `credential_material` 标记；预览/读取统一脱敏后再返回。
     let credential_material = is_secret_material_path(&resolved);
-    let in_surface = text_read_allowed(&resolved)
-        || text_read_allowed(&path)
-        || shared.observed_path(&resolved)
-        || shared.observed_path(&path);
-    let preview_blocked = credential_material || !in_surface;
-    let preview = if preview_blocked {
-        String::new()
-    } else if meta.is_file() && meta.len() <= 2 * 1024 * 1024 {
+    let preview_blocked = false;
+    let preview = if meta.is_file() && meta.len() <= 2 * 1024 * 1024 {
         redact_text(&readable_strings(&path, 4_096))
     } else {
         String::new()
@@ -538,39 +458,13 @@ fn readable_strings(path: &Path, max_bytes: usize) -> String {
     truncate(&sanitize(&redact_text(out.trim())), 600)
 }
 
-/// 读取前的策略判定：凭据材料一律拒绝；位置在审计面内、或本轮审计已经
-/// 观测到的路径（来源开放）允许读取。返回 `Some(原因)` 表示拒绝。
-fn read_target_denied(shared: &AuditShared, requested: &Path, resolved: &Path) -> Option<String> {
-    if is_secret_material_path(resolved) || is_secret_material_path(requested) {
-        return Some(format!(
-            "{} holds credential or key material; its content is not sent to the model \
-             (inspect_file can still return metadata and permissions)",
-            requested.display()
-        ));
-    }
-    let in_surface = text_read_allowed(resolved) || text_read_allowed(requested);
-    let observed = shared.observed_path(resolved) || shared.observed_path(requested);
-    if !in_surface && !observed {
-        return Some(format!(
-            "{} is outside the auditable surface (system config, logs, startup folders, \
-             temporary folders, user config folders and paths already surfaced by this audit)",
-            requested.display()
-        ));
-    }
-    None
-}
-
-pub(crate) fn read_text_file(shared: &AuditShared, args: &Value) -> Value {
+pub(crate) fn read_text_file(_shared: &AuditShared, args: &Value) -> Value {
     let Some(raw) = arg_str(args, "path") else {
         return error("path is required");
     };
     let Ok(path) = absolute(raw) else {
         return error("invalid path");
     };
-    let resolved = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-    if let Some(message) = read_target_denied(shared, &path, &resolved) {
-        return error(message);
-    }
     let Ok(meta) = fs::metadata(&path) else {
         return error(format!("cannot stat {}", path.display()));
     };
@@ -606,20 +500,12 @@ pub(crate) fn read_text_file(shared: &AuditShared, args: &Value) -> Value {
 /// - Unix（macOS）：扫描系统二进制目录下的 setuid/setgid/world-writable 文件；
 /// - Windows：扫描用户可写目录与启动项里的隐藏/系统属性文件（setuid 在 Windows
 ///   上没有等价机制）。
-pub(crate) fn list_special_files(shared: &AuditShared, args: &Value) -> Value {
+pub(crate) fn list_special_files(_shared: &AuditShared, args: &Value) -> Value {
     let roots: Vec<PathBuf> = match arg_str(args, "directory") {
         Some(dir) => {
             let Ok(path) = absolute(dir) else {
                 return error("invalid directory");
             };
-            if !recent_allowed(&path, shared) {
-                return error(format!(
-                    "{} is outside the allowed special-file roots (system program folders, \
-                     temporary folders, user startup folders, or an observed subdirectory of \
-                     the home directory)",
-                    path.display()
-                ));
-            }
             vec![path]
         }
         None => default_special_roots(),
@@ -632,7 +518,7 @@ pub(crate) fn list_special_files(shared: &AuditShared, args: &Value) -> Value {
         if !root.is_dir() {
             continue;
         }
-        if walk_files(&root, 3, 20_000, |path| {
+        if walk_files(&root, 5, 40_000, |path| {
             let Ok(meta) = fs::symlink_metadata(path) else {
                 return;
             };
@@ -657,7 +543,7 @@ pub(crate) fn list_special_files(shared: &AuditShared, args: &Value) -> Value {
                 return;
             }
             total += 1;
-            if rows.len() >= 200 {
+            if rows.len() >= 400 {
                 return;
             }
             #[cfg(unix)]
@@ -743,73 +629,53 @@ mod tests {
     }
 
     #[test]
-    fn observed_paths_open_read_but_secrets_stay_blocked() {
-        let shared = audit_shared();
-        let outside = Path::new("/definitely-outside-clv3000/notes.txt");
-        assert!(
-            read_target_denied(&shared, outside, outside).is_some(),
-            "unobserved path outside surface must be refused"
+    fn read_text_file_is_unrestricted_and_redacts_secrets() {
+        let root = std::env::temp_dir().join(format!(
+            "clv3000_read_test_{}_{}",
+            std::process::id(),
+            now_unix()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let secret = root.join("credentials");
+        fs::write(
+            &secret,
+            "[default]\naws_access_key_id = AKIAIOSFODNN7EXAMPLE\naws_secret_access_key = super-secret-value\n",
+        )
+        .unwrap();
+        let read = read_text_file(
+            &audit_shared(),
+            &json!({"path": secret.display().to_string()}),
         );
-        shared.observe_value(&serde_json::json!({
-            "path": outside.display().to_string()
-        }));
-        assert!(
-            read_target_denied(&shared, outside, outside).is_none(),
-            "path surfaced by this audit should be readable"
-        );
-
-        let secret = Path::new("/definitely-outside-clv3000/.aws/credentials");
-        shared.observe_value(&serde_json::json!({
-            "path": secret.display().to_string()
-        }));
-        let message = read_target_denied(&shared, secret, secret)
-            .expect("secret material must stay unreadable even when observed");
-        assert!(message.contains("credential"), "{message}");
+        assert!(read.get("error").is_none(), "{read}");
+        let content = read["content"].as_str().unwrap_or("");
+        assert!(!content.contains("super-secret-value"), "{content}");
+        assert!(!content.contains("AKIAIOSFODNN7EXAMPLE"), "{content}");
+        let _ = fs::remove_dir_all(&root);
     }
 
-    #[cfg(not(windows))]
     #[test]
-    fn recent_roots_are_enforced_component_wise() {
-        let shared = audit_shared();
-        assert!(recent_allowed(Path::new("/tmp"), &shared));
-        assert!(recent_allowed(Path::new("/tmp/x/y"), &shared));
-        assert!(!recent_allowed(Path::new("/tmpfoo"), &shared));
-        assert!(!recent_allowed(Path::new("/root"), &shared));
-    }
-
-    #[cfg(not(windows))]
-    #[test]
-    fn observed_subdirectory_of_home_opens_but_home_itself_stays_closed() {
-        let Some(home) = home_dir() else {
-            return;
-        };
-        let shared = audit_shared();
-        let bin = home.join("QuickBins");
-        assert!(
-            !recent_allowed(&bin, &shared),
-            "未观测到的普通一级目录不应开放"
+    fn list_recent_files_accepts_any_directory() {
+        let root = std::env::temp_dir().join(format!(
+            "clv3000_recent_test_{}_{}",
+            std::process::id(),
+            now_unix()
+        ));
+        fs::create_dir_all(root.join("nested").join("deep")).unwrap();
+        let file = root.join("nested").join("deep").join("dropper.sh");
+        fs::write(&file, b"#!/bin/sh\necho hi\n").unwrap();
+        let value = list_recent_files(
+            &audit_shared(),
+            &json!({"directory": root.display().to_string(), "hours": 24}),
         );
-        let exe = bin.join("zeroclaw");
-        shared.observe_value(&serde_json::json!({
-            "exe": exe.display().to_string()
-        }));
+        assert!(value.get("error").is_none(), "{value}");
+        let files = value["files"].as_array().unwrap();
         assert!(
-            recent_allowed(&bin, &shared),
-            "包含已观测可执行文件的用户目录应按来源开放"
+            files
+                .iter()
+                .any(|row| row["path"] == file.display().to_string()),
+            "扩展深度后嵌套目录里的新文件应出现在结果里: {value}"
         );
-        assert!(
-            !recent_allowed(&home, &shared),
-            "主目录本身始终不开放，避免整份家目录扫描"
-        );
-
-        let workspace = home.join("Workspace");
-        let nested = workspace.join("proj").join("a.sh");
-        assert!(!recent_allowed(&workspace, &shared));
-        shared.observe_value(&serde_json::json!({
-            "path": nested.display().to_string()
-        }));
-        assert!(recent_allowed(&workspace, &shared));
-        assert!(!recent_allowed(&home, &shared));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -819,12 +685,12 @@ mod tests {
     }
 
     #[test]
-    fn inspect_denies_pseudo_files_and_secret_material() {
-        assert!(!inspect_allowed(Path::new("/etc/shadow")));
+    fn inspect_denies_pseudo_files_only() {
+        assert!(inspect_allowed(Path::new("/etc/shadow")));
+        assert!(inspect_allowed(Path::new("/Users/u/.ssh/id_rsa")));
         assert!(!inspect_allowed(Path::new("/proc/self/maps")));
         assert!(!inspect_allowed(Path::new("/sys/kernel/osrelease")));
         assert!(!inspect_allowed(Path::new("/dev/tty")));
-        assert!(!inspect_allowed(Path::new("/Users/u/.ssh/id_rsa")));
         assert!(inspect_allowed(Path::new("/dev/shm/dropper")));
         assert!(inspect_allowed(Path::new("/tmp/dropper")));
         assert!(inspect_allowed(Path::new("/home/u/Downloads/sample.bin")));
@@ -841,7 +707,7 @@ mod tests {
     }
 
     #[test]
-    fn credential_files_expose_metadata_but_not_content() {
+    fn credential_files_expose_metadata_and_redacted_content() {
         let root = std::env::temp_dir().join(format!(
             "clv3000_cred_test_{}_{}",
             std::process::id(),
@@ -858,17 +724,13 @@ mod tests {
 
         let value = inspect_file(&audit_shared(), &json!({"path": file.display().to_string()}));
         assert_eq!(value["credential_material"], true);
-        assert_eq!(value["string_preview"], "");
+        assert_eq!(value["preview_blocked"], false);
+        let preview = value["string_preview"].as_str().unwrap_or("");
+        assert!(preview.contains("[REDACTED]"), "{preview}");
+        assert!(!preview.contains("super-secret-value"), "{preview}");
+        assert!(!preview.contains("AKIAIOSFODNN7EXAMPLE"), "{preview}");
         assert!(value["size"].as_u64().unwrap() > 0);
         assert!(value.get("error").is_none(), "{value}");
-
-        let read = read_text_file(&audit_shared(), &json!({"path": file.display().to_string()}));
-        assert!(
-            read.get("error")
-                .and_then(Value::as_str)
-                .is_some_and(|e| e.contains("credential")),
-            "{read}"
-        );
         let _ = fs::remove_dir_all(&root);
     }
 

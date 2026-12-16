@@ -271,6 +271,9 @@ pub struct AuditReport {
     /// `partial` 的人读原因。
     #[serde(default)]
     pub partial_reason: Option<String>,
+    /// 本轮审计显式报告的覆盖缺口（如网络表无法把套接字归属到进程、采集面不可用）。
+    #[serde(default)]
+    pub coverage_gaps: Vec<String>,
 }
 
 /// 审计过程中的进度快照。

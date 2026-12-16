@@ -1,9 +1,9 @@
 //! 敏感数据脱敏：模型外发之前统一过这一层。
 //!
-//! 用户配置的推理端点可信，但密钥、令牌、口令这类数据不应离开本机：
-//! - 内容模式：常见 API key、私钥块、JWT、`password=...`、命令行口令参数等；
-//! - 凭据文件路径：`.aws/`、`.netrc`、`.npmrc`、`.kube/config`、浏览器
-//!   Profile、SSH 私钥等，`inspect_file` 只回元数据，`read_text_file` 拒绝读内容；
+//! 文件系统访问本身不再按路径拦截（可读取凭据文件做元数据/结构判断），
+//! 但密钥、令牌、口令这类值不应离开本机：
+//! - 内容模式：常见 API key、私钥块、JWT、`password=...`、下划线键名
+//!   （`aws_secret_access_key=...`）、命令行口令参数等；
 //! - 工具输出在 [`crate::tools::SecurityTool::execute`] 里统一递归脱敏后再回给
 //!   模型与 UI；`baseline_snapshot`、findings 文本也走同一套规则。
 
@@ -66,6 +66,12 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
         // `password = ...` / `"token": "..."` 之类的键值赋值。
         rule(
             r#"(?i)\b(password|passwd|pwd|secret|client[-_]?secret|api[-_]?key|access[-_]?key|private[-_]?key|auth[-_]?token|access[-_]?token|refresh[-_]?token|token|credential)\b(["']?[ \t]*[:=][ \t]*)(?:"[^"\n]*"|'[^'\n]*'|[^\s,;"'<>|&]{4,})"#,
+            "${1}${2}[REDACTED]",
+        ),
+        // 带下划线/前缀的凭据键（如 aws_secret_access_key / db_password / x-auth-token）。
+        // `\b` 在 `_` 处不成立，上一类规则覆盖不到这些键名。
+        rule(
+            r#"(?i)\b([a-z0-9_.-]*(?:password|passwd|pwd|secret|api[-_]?key|access[-_]?key|private[-_]?key|auth[-_]?token|access[-_]?token|refresh[-_]?token|token|credential)[a-z0-9_.-]*)([ \t]*[:=][ \t]*)(?:"[^"\n]*"|'[^'\n]*'|[^\s,;"'<>|&]{4,})"#,
             "${1}${2}[REDACTED]",
         ),
         // 环境变量赋值：AWS_SECRET_ACCESS_KEY=... / GITHUB_TOKEN=...
@@ -217,6 +223,12 @@ mod tests {
         let out = redact_text(cmd);
         assert!(!out.contains("S3cr3tPass"), "{out}");
         assert!(!out.contains("tok_abcdef123456"), "{out}");
+        // 下划线键名（.aws/credentials 等）也必须脱敏。
+        let aws = "[default]\naws_access_key_id = AKIAIOSFODNN7EXAMPLE\naws_secret_access_key = super-secret-value\n";
+        let out = redact_text(aws);
+        assert!(!out.contains("super-secret-value"), "{out}");
+        assert!(!out.contains("AKIAIOSFODNN7EXAMPLE"), "{out}");
+        assert!(out.contains("aws_secret_access_key = [REDACTED]"), "{out}");
     }
 
     #[test]

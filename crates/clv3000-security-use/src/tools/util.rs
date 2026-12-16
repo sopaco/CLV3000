@@ -202,129 +202,13 @@ fn roots_hit(s: &str, roots: &[String]) -> bool {
     })
 }
 
-/// 用户可审计面（位置维度）：系统配置、日志、启动项、临时目录、用户配置
-/// 目录（含任意一级 dotdir，如 `~/.zeroclaw/`）与常见用户资料目录。
-///
-/// 位置只是第一层判据：凭据材料由 [`is_secret_material_path`] 另行拦截。
-/// `text_read_allowed`、`list_recent_files`、`list_special_files` 共用这同
-/// 一份定义，避免"列得出来却读不了"或"换个工具就能读到"的割裂。
-pub(crate) fn audit_surface_allows(path: &Path) -> bool {
-    audit_surface_allows_norm(&norm(&path.to_string_lossy()))
-}
-
-fn audit_surface_allows_norm(s: &str) -> bool {
-    if s.is_empty() {
-        return false;
-    }
-    #[cfg(windows)]
-    {
-        if roots_hit(s, &windows_surface_roots()) {
-            return true;
-        }
-        if let Some(home) = home_dir() {
-            let h = norm(&home.to_string_lossy());
-            const USER_FILES: [&str; 11] = [
-                "\\.bashrc",
-                "\\.bash_profile",
-                "\\.profile",
-                "\\.zshrc",
-                "\\.zprofile",
-                "\\.zshenv",
-                "\\.zlogin",
-                "\\.bash_login",
-                "\\.login",
-                "\\documents\\windowspowershell\\profile.ps1",
-                "\\documents\\powershell\\profile.ps1",
-            ];
-            if USER_FILES.iter().any(|file| s == format!("{h}{file}")) {
-                return true;
-            }
-            if is_home_dotdir(s, &h, '\\') {
-                return true;
-            }
-            // Windows 启动文件夹（Startup / StartUp）也是用户执行面。
-            if s.starts_with(&format!(
-                "{h}\\appdata\\roaming\\microsoft\\windows\\start menu\\programs\\startup"
-            )) {
-                return true;
-            }
-        }
-        false
-    }
-    #[cfg(not(windows))]
-    {
-        if roots_hit(s, &unix_surface_roots()) {
-            return true;
-        }
-        if let Some(home) = home_dir() {
-            let h = norm(&home.to_string_lossy());
-            const USER_FILES: [&str; 9] = [
-                "/.bashrc",
-                "/.bash_profile",
-                "/.profile",
-                "/.zshrc",
-                "/.zprofile",
-                "/.zshenv",
-                "/.zlogin",
-                "/.bash_login",
-                "/.login",
-            ];
-            if USER_FILES.iter().any(|file| s == format!("{h}{file}")) {
-                return true;
-            }
-            const USER_DIRS: [&str; 7] = [
-                "/library/launchagents/",
-                "/library/launchdaemons/",
-                "/library/application support/",
-                "/library/preferences/",
-                "/downloads/",
-                "/desktop/",
-                "/documents/",
-            ];
-            if USER_DIRS
-                .iter()
-                .any(|dir| s.starts_with(&format!("{h}{dir}")))
-            {
-                return true;
-            }
-            // 任意一级用户 dotdir（`.config`/`.local`/`.zeroclaw`/`.ssh`…）都
-            // 属于用户配置面；凭据文件会在读取前由 is_secret_material 拦截。
-            if is_home_dotdir(s, &h, '/') {
-                return true;
-            }
-        }
-        false
-    }
-}
-
-/// `s` 是否位于 `h` 下的一个一级 dotdir（`h/.<name>/...`）中。
-fn is_home_dotdir(s: &str, h: &str, sep: char) -> bool {
-    let Some(rest) = s.strip_prefix(&format!("{h}{sep}")) else {
-        return false;
-    };
-    let Some(first) = rest.split(sep).next() else {
-        return false;
-    };
-    first.len() > 1
-        && first.starts_with('.')
-        && (rest.len() == first.len() || rest[first.len()..].starts_with(sep))
-}
-
-/// 只读文本文件的允许范围：位置在审计面内，且不属于凭据材料。
-pub(crate) fn text_read_allowed(path: &Path) -> bool {
-    let s = norm(&path.to_string_lossy());
-    if is_secret_material(&s) {
-        return false;
-    }
-    audit_surface_allows_norm(&s)
-}
-
-/// 凭据/密钥材料判定（读取、inspect 预览与列表共用同一口径）。
+/// 凭据/密钥材料判定（用于 `inspect_file` 的 `credential_material` 标记，
+/// 不再作为读取门禁）。
 pub(crate) fn is_secret_material_path(path: &Path) -> bool {
     is_secret_material(&norm(&path.to_string_lossy()))
 }
 
-/// 密钥/凭据类文件：审计不需要它们的内容，一旦被读取就会外泄。
+/// 凭据/密钥类文件（仅标记，不拦截）。
 fn is_secret_material(s: &str) -> bool {
     if super::redact::is_credential_path(s) {
         return true;
@@ -378,72 +262,6 @@ fn env_roots(vars: &[&str]) -> Vec<String> {
         .filter_map(|key| std::env::var_os(key).filter(|v| !v.is_empty()))
         .map(|v| norm(&PathBuf::from(v).to_string_lossy()))
         .collect()
-}
-
-#[cfg(windows)]
-fn windows_surface_roots() -> Vec<String> {
-    let mut roots = env_roots(&[
-        "WINDIR",
-        "SYSTEMROOT",
-        "TEMP",
-        "TMP",
-        "PROGRAMDATA",
-        "PROGRAMFILES",
-        "PROGRAMFILES(X86)",
-        "APPDATA",
-        "LOCALAPPDATA",
-    ]);
-    let mut extra = Vec::new();
-    for r in &roots {
-        extra.push(format!("{r}\\temp"));
-    }
-    for r in env_roots(&["SYSTEMROOT", "WINDIR"]) {
-        extra.push(format!("{r}\\system32\\drivers\\etc"));
-        extra.push(format!("{r}\\system32\\tasks"));
-        extra.push(format!("{r}\\tasks"));
-    }
-    for r in env_roots(&["PROGRAMDATA"]) {
-        extra.push(format!(
-            "{r}\\microsoft\\windows\\start menu\\programs\\startup"
-        ));
-    }
-    roots.extend(extra);
-    roots
-}
-
-#[cfg(not(windows))]
-fn unix_surface_roots() -> Vec<String> {
-    let mut roots: Vec<String> = temp_dirs()
-        .into_iter()
-        .map(|path| norm(&path.to_string_lossy()))
-        .collect();
-    for root in [
-        "/etc",
-        "/private/etc",
-        "/var/log",
-        "/private/var/log",
-        "/var/spool/cron",
-        "/private/var/spool/cron",
-        "/usr/local",
-        "/usr/bin",
-        "/usr/sbin",
-        "/usr/libexec",
-        "/bin",
-        "/sbin",
-        "/opt",
-        "/library",
-        "/system/library/launchagents",
-        "/system/library/launchdaemons",
-        "/var/at",
-        "/private/var/at",
-        "/etc/emond.d",
-        "/private/etc/emond.d",
-        "/var/db/launchd.db",
-        "/private/var/db/launchd.db",
-    ] {
-        roots.push(root.to_string());
-    }
-    roots
 }
 
 /// 模型建议「永久删除」时不允许落在这些位置：删掉系统文件比留下可疑文件更糟。
@@ -525,44 +343,12 @@ mod tests {
     }
 
     #[test]
-    fn text_read_denies_secret_material() {
-        assert!(!text_read_allowed(Path::new("/Users/alice/.ssh/id_rsa")));
-        assert!(!text_read_allowed(Path::new(
-            r"C:\Users\alice\AppData\Local\Microsoft\Credentials\ABC"
-        )));
-        assert!(!text_read_allowed(Path::new("/etc/shadow")));
-        assert!(!text_read_allowed(Path::new("/etc/ssl/private/server.key")));
-        assert!(!text_read_allowed(Path::new(
-            "/Library/Keychains/System.keychain"
-        )));
-        // .ssh 里除三类白名单文件外一律按凭据处理。
-        assert!(!text_read_allowed(Path::new("/Users/alice/.ssh/custom_key")));
-    }
-
-    #[test]
-    fn user_dotdirs_are_part_of_the_audit_surface() {
-        let Some(home) = home_dir() else {
-            return;
-        };
-        let zc = home.join(".zeroclaw/config.json");
-        assert!(audit_surface_allows(&home.join(".zeroclaw")));
-        assert!(audit_surface_allows(&zc), "user dotdirs must be auditable");
-        assert!(text_read_allowed(&zc));
-        assert!(text_read_allowed(&home.join(".ssh/authorized_keys")));
-        assert!(!text_read_allowed(&home.join(".ssh/id_ed25519")));
-        assert!(!text_read_allowed(&home.join(".aws/credentials")));
-        // 非 dotdir 的普通用户资料目录也在面内，但凭据仍被拦截。
-        assert!(audit_surface_allows(&home.join("Downloads/x.sh")));
-    }
-
-    #[cfg(not(windows))]
-    #[test]
-    fn macos_read_surface_allows_configs() {
-        assert!(text_read_allowed(Path::new("/private/etc/hosts")));
-        assert!(text_read_allowed(Path::new(
-            "/Library/LaunchAgents/x.plist"
-        )));
-        assert!(text_read_allowed(Path::new("/private/tmp/dropper.sh")));
+    fn secrets_are_marked_but_not_intercepted() {
+        // 凭据路径只用于元数据标记（credential_material），不再作为读取门禁；
+        // 内容在输出前统一由 redact.rs 脱敏（见 files.rs 的单测）。
+        assert!(is_secret_material_path(Path::new("/Users/alice/.ssh/id_rsa")));
+        assert!(is_secret_material_path(Path::new("/etc/shadow")));
+        assert!(!is_secret_material_path(Path::new("/tmp/dropper.sh")));
     }
 
     #[test]

@@ -38,7 +38,17 @@ pub(crate) fn system_instruction(
            Winlogon, WMI event subscriptions, Startup folders and PowerShell profiles.\n\
          - system configuration: on macOS SUID/SGID or world-writable files; on Windows \
            hidden/system files in startup or temp folders; suspicious profile scripts.\n\
-         - files: recently modified executables/scripts in temp or autostart locations.\n\n",
+         - credential access: credential and key stores (SSH keys, cloud credentials, \
+           keychains, browser login stores, shell history) — recently modified entries, \
+           additions to auth material, or group/world-readable/writable permissions. \
+           Use list_credential_stores, then inspect_file/read_text_file on specific paths.\n\
+         - exfiltration: recent archives/staging files under temp, Downloads, Desktop or \
+           Documents, shell-history commands that upload, archive or encode data, and \
+           outbound sessions from suspicious processes. Use list_exfil_surfaces and \
+           list_network_connections.\n\
+         - files: recently modified executables/scripts in any user or system folder. \
+           The filesystem is open to investigation: list_recent_files accepts any directory \
+           (and traverses up to 5 levels), read_text_file reads any regular file.\n\n",
     );
     out.push_str(
         "RULES:\n\
@@ -57,8 +67,10 @@ pub(crate) fn system_instruction(
             (on macOS: /System, /usr, /bin, /sbin, /Library, /Applications, /etc; on Windows: \
             the Windows, Program Files and ProgramData folders). For those paths set action \
             to 'none' and explain that the user should inspect them manually.\n\
-         6. Do not speculate about the user's identity or data. Do not include secrets in \
-            evidence; SSH keys are only shown as type/comment.\n\
+         6. Do not speculate about the user's identity or data. Do not include secret values \
+            in evidence; credential files are inspected for metadata, permissions, recency \
+            and structure, so report paths/types/metadata rather than key material. SSH \
+            authorized_keys appear as type/comment only.\n\
          7. If everything looks normal, report zero findings and say so in the summary. Do not \
             invent risks to appear useful.\n\
          8. Do not turn coverage limitations (truncated lists, budget exhaustion, unreadable \
