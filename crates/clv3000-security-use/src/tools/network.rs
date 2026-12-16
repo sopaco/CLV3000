@@ -4,7 +4,7 @@
 //! 反查是有限额的：一台繁忙机器可能有几万个 fd，全量扫描会拖慢工具并产生
 //! 巨大输出，这里只保留前 3 万条 fd、前 2 万个 inode 映射。
 
-use crate::tools::util::sanitize;
+use crate::tools::util::{sanitize, truncate};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs;
@@ -59,11 +59,11 @@ fn state_name(raw: &str) -> &'static str {
     }
 }
 
-/// inode → 持有进程（pid, comm）。只保留最早见到的若干条，避免极端情况下爆内存。
-fn socket_owners() -> HashMap<String, Vec<(u32, String)>> {
-    const MAX_FDS: usize = 30_000;
-    const MAX_INODES: usize = 20_000;
-    let mut owners: HashMap<String, Vec<(u32, String)>> = HashMap::new();
+/// inode → 持有进程（pid, comm, cmdline）。只保留最早见到的若干条，避免极端情况下爆内存。
+fn socket_owners() -> HashMap<String, Vec<(u32, String, String)>> {
+    const MAX_FDS: usize = 60_000;
+    const MAX_INODES: usize = 40_000;
+    let mut owners: HashMap<String, Vec<(u32, String, String)>> = HashMap::new();
     let Ok(entries) = fs::read_dir("/proc") else {
         return owners;
     };
@@ -98,7 +98,21 @@ fn socket_owners() -> HashMap<String, Vec<(u32, String)>> {
             let name = fs::read_to_string(format!("/proc/{pid}/comm"))
                 .map(|s| s.trim().to_string())
                 .unwrap_or_else(|_| "?".to_string());
-            owners.entry(inode).or_default().push((pid, name));
+            let cmdline = fs::read(format!("/proc/{pid}/cmdline"))
+                .map(|raw| {
+                    raw.split(|b| *b == 0)
+                        .filter(|part| !part.is_empty())
+                        .map(|part| String::from_utf8_lossy(part).to_string())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .unwrap_or_default();
+            let cmdline = if cmdline.trim().is_empty() {
+                String::new()
+            } else {
+                crate::tools::util::truncate(&sanitize(&cmdline), 240)
+            };
+            owners.entry(inode).or_default().push((pid, name, cmdline));
         }
     }
     owners
@@ -145,15 +159,66 @@ pub(crate) fn list_connections(limit: usize) -> Value {
                 "loopback": loopback,
                 "uid": fields[7],
                 "inode": inode,
-                "processes": holders.iter().map(|(pid, name)| json!({
+                "processes": holders.iter().map(|(pid, name, cmdline)| json!({
                     "pid": pid,
                     "name": sanitize(name),
+                    "cmdline": if cmdline.is_empty() { Value::Null } else { json!(cmdline) },
                 })).collect::<Vec<_>>(),
             }));
         }
     }
 
-    json!({ "total": total, "returned": rows.len(), "truncated": total > rows.len(), "connections": rows })
+    let (unix_rows, unix_total) = list_unix_connections(&owners, 150);
+    json!({
+        "total": total,
+        "returned": rows.len(),
+        "truncated": total > rows.len(),
+        "connections": rows,
+        "unix_total": unix_total,
+        "unix_returned": unix_rows.len(),
+        "unix": unix_rows,
+    })
+}
+
+/// `/proc/net/unix`：只列出带路径（文件系统/抽象命名）的 socket，按 inode 反查进程。
+fn list_unix_connections(
+    owners: &HashMap<String, Vec<(u32, String, String)>>,
+    limit: usize,
+) -> (Vec<Value>, usize) {
+    let Ok(text) = fs::read_to_string("/proc/net/unix") else {
+        return (Vec::new(), 0);
+    };
+    let mut rows = Vec::new();
+    let mut total = 0usize;
+    for line in text.lines().skip(1) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 7 {
+            continue;
+        }
+        let path = fields.get(7).copied().unwrap_or("");
+        if path.is_empty() {
+            continue;
+        }
+        total += 1;
+        if rows.len() >= limit {
+            continue;
+        }
+        let inode = fields[6];
+        let holders = owners.get(inode).cloned().unwrap_or_default();
+        rows.push(json!({
+            "proto": "unix",
+            "path": truncate(&sanitize(path), 300),
+            "socket_type": fields[4],
+            "state": fields[5],
+            "inode": inode,
+            "processes": holders.iter().map(|(pid, name, cmdline)| json!({
+                "pid": pid,
+                "name": sanitize(name),
+                "cmdline": if cmdline.is_empty() { Value::Null } else { json!(cmdline) },
+            })).collect::<Vec<_>>(),
+        }));
+    }
+    (rows, total)
 }
 
 #[cfg(test)]

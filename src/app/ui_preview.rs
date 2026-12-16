@@ -558,6 +558,7 @@ fn render_ui_preview() {
             started_unix: now - 96,
             finished_unix: now,
             error: None,
+            coverage: Vec::new(),
         });
     });
     settle(&mut harness);

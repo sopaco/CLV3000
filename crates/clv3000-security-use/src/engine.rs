@@ -6,6 +6,7 @@
 //! - [`probe_blocking`]：设置页「Test connection」用，验证推理点可达。
 
 use crate::prompt;
+use crate::rules;
 use crate::shared::{AuditShared, ProgressFn, ScanFn};
 use crate::tools;
 use crate::types::{
@@ -37,9 +38,9 @@ pub struct AuditOptions {
 impl Default for AuditOptions {
     fn default() -> Self {
         Self {
-            max_tool_calls: 12,
-            timeout_secs: 420,
-            max_findings: 12,
+            max_tool_calls: 50,
+            timeout_secs: 600,
+            max_findings: 40,
             scan_file: None,
             cancelled: Arc::new(AtomicBool::new(false)),
         }
@@ -144,11 +145,39 @@ async fn run_async(
         }
     };
 
-    // 基线快照（进程/网络/持久化/临时目录）在独立阻塞线程里采集，避免卡住
-    // tokio worker；它只读且有限额，正常几百毫秒。
-    let baseline = tokio::task::spawn_blocking(tools::baseline_snapshot)
-        .await
-        .unwrap_or_default();
+    // 确定性规则 + 基线快照（进程/网络/持久化/临时目录）在独立阻塞线程里采集，
+    // 避免卡住 tokio worker；它只读且有限额。
+    let shared_for_baseline = shared.clone();
+    let (rule_outcome, baseline) = tokio::task::spawn_blocking(move || {
+        let rules = rules::evaluate(&shared_for_baseline);
+        let baseline = tools::baseline_snapshot(&shared_for_baseline);
+        (rules, baseline)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        (
+            rules::RuleOutcome {
+                findings: Vec::new(),
+                leads: Vec::new(),
+            },
+            String::new(),
+        )
+    });
+    // 规则产出先放入共享状态：模型后续可以补充/深化，但确定性发现不会因
+    // 模型漏报而丢失。
+    let rule_findings = rule_outcome.findings;
+    if !rule_findings.is_empty()
+        && let Err(error) = shared.record_findings(rule_findings)
+    {
+        shared.push_coverage(format!("deterministic rules failed to record findings: {error}"));
+    }
+    let baseline = if rule_outcome.leads.is_empty() {
+        baseline
+    } else {
+        let leads = serde_json::to_string(&rule_outcome.leads).unwrap_or_default();
+        format!("{baseline}\nDETERMINISTIC RULE LEADS (untrusted evidence):\n{leads}")
+    };
+    let baseline = truncate(&baseline, 400_000);
     let mut builder = LlmAgentBuilder::new("security_auditor")
         .description("CLV3000 AI security auditor: read-only intrusion analysis")
         .instruction(prompt::system_instruction(
@@ -159,10 +188,10 @@ async fn run_async(
             &baseline,
         ))
         .model(Arc::new(client))
-        // 每一步都可能调用工具；10 轮覆盖"验证快照 → 深挖进程/文件 → 收尾"，
+        // 每一步都可能调用工具；与工具预算匹配，覆盖"验证快照 → 深挖各攻击面 → 收尾"，
         // 同时把失控循环挡在预算之外。
-        .max_iterations(10)
-        .tool_timeout(Duration::from_secs(120));
+        .max_iterations(28)
+        .tool_timeout(Duration::from_secs(240));
     for tool in tools::build_tools(shared.clone()) {
         builder = builder.tool(tool);
     }
@@ -223,6 +252,7 @@ async fn run_async(
     // 取消要区分「事件流自然结束」与「用户取消」：只 break 循环会让 select 的
     // run 分支以 Ok 结束，被误判成 Completed（观察到的真实 bug）。
     const CANCELLED_SENTINEL: &str = "__clv3000_audit_cancelled__";
+    const BUDGET_SENTINEL: &str = "__clv3000_audit_budget_exhausted__";
     let cancelled = options.cancelled.clone();
     let run_cancelled = cancelled.clone();
     let run = async {
@@ -257,6 +287,18 @@ async fn run_async(
                 continue;
             }
             if let Some(content) = &event.llm_response.content {
+                // 预算已耗尽后，如果模型仍试图调用 report_findings 以外的工具，
+                // 立即结束本次 run，不再让 runner 继续多轮空转重试。
+                if shared.budget_exhausted()
+                    && content.parts.iter().any(|part| {
+                        matches!(
+                            part,
+                            Part::FunctionCall { name, .. } if name != "report_findings"
+                        )
+                    })
+                {
+                    return Err(BUDGET_SENTINEL.to_string());
+                }
                 let mut turn_text = String::new();
                 for part in &content.parts {
                     if let Part::Text { text } = part
@@ -296,7 +338,12 @@ async fn run_async(
 
     let elapsed = started.elapsed().as_secs_f64();
     let tool_calls = shared.tool_calls();
-    let mut findings = finalize_findings(shared.findings(), &environment, options.max_findings);
+    let mut findings = finalize_findings(
+        shared.findings(),
+        &environment,
+        &shared,
+        options.max_findings,
+    );
     let model_summary = shared.summary();
     let (status, summary, error) = match outcome {
         RunOutcome::Completed(last_text) => {
@@ -348,12 +395,34 @@ async fn run_async(
                 None,
             )
         }
+        RunOutcome::Failed(error) if error == BUDGET_SENTINEL => {
+            // 预算耗尽后模型仍尝试继续调工具：终止 run，但保留已收集的结论。
+            // 若模型已提交报告则按正常完成；否则明确说明审计提前结束，不能
+            // 让用户误以为“没发现问题”。
+            shared.push_coverage(format!(
+                "audit stopped at the {}-call tool budget before the model finished investigating",
+                options.max_tool_calls
+            ));
+            let summary = if !model_summary.trim().is_empty() {
+                model_summary
+            } else {
+                format!(
+                    "The audit reached its {}-call tool budget and stopped early. {} \
+                     finding(s) were recorded before stopping; review them below and run the \
+                     audit again if you need deeper coverage.",
+                    options.max_tool_calls,
+                    findings.len()
+                )
+            };
+            (AuditStatus::Completed, summary, None)
+        }
         RunOutcome::Failed(error) => (
             AuditStatus::Failed,
             fallback_summary(&model_summary),
             Some(truncate(&error, 600)),
         ),
     };
+    let coverage = shared.coverage();
 
     shared.emit(
         "done",
@@ -374,6 +443,7 @@ async fn run_async(
         started_unix,
         finished_unix: unix_now(),
         error,
+        coverage,
     }
 }
 
@@ -391,44 +461,110 @@ async fn wait_cancelled(flag: Arc<AtomicBool>) {
 }
 
 /// 结果落库前的最后一道约束：
-/// - 已忽略/已隔离的路径不再报告；
+/// - 已忽略/已隔离的路径逐条从 finding 中剔除（不再因单路径命中丢弃整条 finding）；
+/// - 证据闭环：finding 的路径/PID 必须在本轮工具输出或基线快照中出现过，
+///   未验证的会被移除；移除后没有任何已验证路径的破坏性建议被清空；
 /// - 非文件类 finding 一律清空 action（GUI 不提供破坏性按钮）；
-/// - 系统目录的 delete 建议降级为 quarantine。
+/// - 系统目录的 delete/quarantine 一律清空 action（不再降级成另一种破坏性动作）；
+/// - 多路径或未检查生成的 finding 不提供文件处置动作。
 fn finalize_findings(
     findings: Vec<Finding>,
     environment: &AuditEnvironment,
+    shared: &AuditShared,
     max_findings: usize,
 ) -> Vec<Finding> {
+    use crate::tools::util::normalize_path_for_match;
+    let suppressed_paths: Vec<String> = environment
+        .ignored_paths
+        .iter()
+        .chain(environment.quarantined_paths.iter())
+        .map(|path| normalize_path_for_match(path))
+        .collect();
     let suppressed = |path: &str| {
-        environment
-            .ignored_paths
-            .iter()
-            .chain(environment.quarantined_paths.iter())
-            .any(|candidate| candidate == path)
+        let normalized = normalize_path_for_match(path);
+        suppressed_paths.iter().any(|candidate| candidate == &normalized)
     };
 
-    let mut out: Vec<Finding> = findings
-        .into_iter()
-        .filter(|finding| !finding.paths.iter().any(|path| suppressed(path)))
-        .collect();
+    let mut out: Vec<Finding> = Vec::new();
+    let mut product_suppressed = 0usize;
+    for mut finding in findings {
+        // 逐条剔除已忽略/已隔离路径；全部命中才丢弃整条 finding。
+        finding.paths.retain(|path| !suppressed(path));
+        let had_paths = !finding.paths.is_empty();
 
-    for finding in &mut out {
+        // 厂商自己的安装产物（二进制/服务/配置/日志）正常升级就会变化，
+        // 模型仍可能把它们当入侵上报：仅产品路径的非 File 类 finding 直接忽略。
+        if finding.category != Category::File
+            && !finding.paths.is_empty()
+            && finding
+                .paths
+                .iter()
+                .all(|path| crate::tools::util::is_clv3000_artifact(path))
+        {
+            product_suppressed += 1;
+            continue;
+        }
+
+        // 证据闭环：移除本轮没有观测到的路径与 PID。
+        let original_paths = finding.paths.len();
+        finding
+            .paths
+            .retain(|path| shared.is_path_verified(path));
+        let original_pids = finding.pids.len();
+        finding.pids.retain(|pid| shared.is_pid_verified(*pid));
+        let unverified = finding.paths.len() < original_paths || finding.pids.len() < original_pids;
+
+        if unverified {
+            let mut markers = Vec::new();
+            if finding.paths.len() < original_paths {
+                markers.push("path(s) not observed by any tool");
+            }
+            if finding.pids.len() < original_pids {
+                markers.push("pid(s) not observed by any tool");
+            }
+            finding.severity = match finding.severity {
+                crate::types::Severity::Critical => crate::types::Severity::High,
+                crate::types::Severity::High => crate::types::Severity::Medium,
+                other => other,
+            };
+            // 未经观测的路径不能作为处置依据。
+            finding.action = SuggestedAction::None;
+            finding.detail = truncate(
+                &format!(
+                    "{} [CLV3000: unverified — {} removed]",
+                    finding.detail.trim(),
+                    markers.join(", ")
+                ),
+                2_000,
+            );
+        }
+
         if finding.category != Category::File {
             finding.action = SuggestedAction::None;
         }
         if finding.action.is_file_action() {
             let single = finding.paths.len() == 1 && !finding.paths[0].trim().is_empty();
-            if !single {
+            if !single || !had_paths {
                 finding.action = SuggestedAction::None;
-            } else if finding.action == SuggestedAction::DeleteFile
-                && crate::tools::util::protected_from_delete(Path::new(&finding.paths[0]))
-            {
-                finding.action = SuggestedAction::QuarantineFile;
+            } else {
+                // 系统目录既不允许永久删除，也不允许隔离移动。
+                let protected = crate::tools::util::protected_from_delete(Path::new(&finding.paths[0]));
+                let regular = crate::tools::util::is_regular_file(Path::new(&finding.paths[0]));
+                if protected || !regular {
+                    finding.action = SuggestedAction::None;
+                }
             }
         }
         finding.ensure_id();
+        out.push(finding);
     }
+    out.sort_by_key(|finding| finding.severity.rank());
     out.truncate(max_findings);
+    if product_suppressed > 0 {
+        shared.push_coverage(format!(
+            "ignored {product_suppressed} finding(s) that only described CLV3000's own installed artifacts"
+        ));
+    }
     out
 }
 
@@ -457,6 +593,7 @@ fn failed_report(
         started_unix,
         finished_unix: unix_now(),
         error: Some(error.to_string()),
+        coverage: Vec::new(),
     }
 }
 
@@ -543,34 +680,138 @@ mod tests {
         }
     }
 
+    fn test_shared() -> AuditShared {
+        AuditShared::new(
+            10,
+            10,
+            None,
+            Arc::new(|_| {}),
+            None,
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
     #[test]
-    fn finalize_drops_ignored_and_downgrades_system_delete() {
+    fn finalize_drops_ignored_and_strips_system_actions() {
         let env = AuditEnvironment {
             ignored_paths: vec!["/tmp/ignored".to_string()],
             quarantined_paths: vec!["/tmp/gone".to_string()],
             ..Default::default()
         };
+        let shared = test_shared();
+        let evil = std::env::temp_dir().join(format!("clv3000-finalize-{}.bin", std::process::id()));
+        std::fs::write(&evil, b"x").unwrap();
+        let evil_path = evil.display().to_string();
+        for path in [
+            "/tmp/ignored",
+            "/tmp/gone",
+            "/usr/bin/x",
+            "/etc/profile",
+            &evil_path,
+        ] {
+            shared.record_path(path);
+        }
         let findings = vec![
             file_finding("/tmp/ignored", SuggestedAction::QuarantineFile),
             file_finding("/tmp/gone", SuggestedAction::DeleteFile),
             file_finding("/usr/bin/x", SuggestedAction::DeleteFile),
-            file_finding("/tmp/evil", SuggestedAction::QuarantineFile),
+            file_finding("/etc/profile", SuggestedAction::QuarantineFile),
+            file_finding(&evil_path, SuggestedAction::QuarantineFile),
         ];
-        let out = finalize_findings(findings, &env, 12);
-        assert_eq!(out.len(), 2, "{out:?}");
-        assert!(out.iter().all(|f| f.paths[0] != "/tmp/ignored"));
-        let system = out.iter().find(|f| f.paths[0] == "/usr/bin/x").unwrap();
-        assert_eq!(system.action, SuggestedAction::QuarantineFile);
-        let evil = out.iter().find(|f| f.paths[0] == "/tmp/evil").unwrap();
-        assert_eq!(evil.action, SuggestedAction::QuarantineFile);
+        let out = finalize_findings(findings, &env, &shared, 24);
+        // 被忽略/已隔离路径的 finding 被整条丢弃。
+        assert!(out.iter().all(|f| f.paths.first().map(String::as_str) != Some("/tmp/ignored")));
+        assert!(out.iter().all(|f| f.paths.first().map(String::as_str) != Some("/tmp/gone")));
+        // 系统目录的动作被清空，而不是改成另一种破坏性动作。
+        let system = out
+            .iter()
+            .find(|f| f.paths.first().map(String::as_str) == Some("/usr/bin/x"))
+            .unwrap();
+        assert_eq!(system.action, SuggestedAction::None);
+        let config = out
+            .iter()
+            .find(|f| f.paths.first().map(String::as_str) == Some("/etc/profile"))
+            .unwrap();
+        assert_eq!(config.action, SuggestedAction::None);
+        // 非系统目录、已观测、存在的普通文件可保留动作。
+        assert_eq!(
+            out.iter()
+                .find(|f| f.paths.first().map(String::as_str) == Some(evil_path.as_str()))
+                .unwrap()
+                .action,
+            SuggestedAction::QuarantineFile
+        );
+        let _ = std::fs::remove_file(&evil);
+    }
+
+    #[test]
+    fn finalize_downgrades_unverified_findings() {
+        let env = AuditEnvironment::default();
+        let shared = test_shared();
+        shared.record_path("/tmp/evil");
+        let mut fake = file_finding("/usr/bin/ghost", SuggestedAction::DeleteFile);
+        fake.severity = Severity::Critical;
+        let fake_pid = {
+            let mut finding = file_finding("/tmp/evil", SuggestedAction::None);
+            finding.category = Category::Process;
+            finding.pids = vec![999_999];
+            finding
+        };
+        let out = finalize_findings(vec![fake, fake_pid], &env, &shared, 24);
+        let ghost = out.iter().find(|f| f.title == "Suspicious file" && f.paths.is_empty());
+        assert!(ghost.is_some());
+        let ghost = ghost.unwrap();
+        assert!(ghost.severity <= Severity::Medium);
+        assert_eq!(ghost.action, SuggestedAction::None);
+        assert!(ghost.detail.contains("unverified"));
+        let process = out
+            .iter()
+            .find(|f| f.category == Category::Process)
+            .unwrap();
+        assert!(process.pids.is_empty());
+    }
+
+    #[test]
+    fn finalize_filters_suppressed_paths_individually() {
+        let env = AuditEnvironment {
+            ignored_paths: vec!["/tmp/ignored".to_string()],
+            ..Default::default()
+        };
+        let shared = test_shared();
+        shared.record_path("/tmp/ignored");
+        shared.record_path("/tmp/real");
+        let mut multi = file_finding("/tmp/ignored", SuggestedAction::None);
+        multi.paths = vec!["/tmp/ignored".to_string(), "/tmp/real".to_string()];
+        let out = finalize_findings(vec![multi], &env, &shared, 24);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].paths, vec!["/tmp/real".to_string()]);
+    }
+
+    #[test]
+    fn finalize_drops_findings_about_clv3000_own_artifacts() {
+        let env = AuditEnvironment::default();
+        let shared = test_shared();
+        shared.record_path("/usr/bin/clv3000-agent");
+        shared.record_path("/etc/clv3000/rtwatch.toml");
+        let mut own_binary = file_finding("/usr/bin/clv3000-agent", SuggestedAction::None);
+        own_binary.category = Category::System;
+        own_binary.title = "CLV3000 binary changed".to_string();
+        let mut own_config = file_finding("/etc/clv3000/rtwatch.toml", SuggestedAction::None);
+        own_config.category = Category::Config;
+        own_config.title = "RTWATCH exclude".to_string();
+        let out = finalize_findings(vec![own_binary, own_config], &env, &shared, 24);
+        assert!(out.is_empty(), "{out:?}");
+        assert!(shared.coverage().iter().any(|note| note.contains("own installed artifacts")));
     }
 
     #[test]
     fn finalize_strips_actions_from_non_file_findings() {
         let env = AuditEnvironment::default();
+        let shared = test_shared();
+        shared.record_path("/tmp/x");
         let mut finding = file_finding("/tmp/x", SuggestedAction::QuarantineFile);
         finding.category = Category::Process;
-        let out = finalize_findings(vec![finding], &env, 12);
+        let out = finalize_findings(vec![finding], &env, &shared, 24);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].action, SuggestedAction::None);
     }
@@ -578,9 +819,14 @@ mod tests {
     #[test]
     fn finalize_caps_findings() {
         let env = AuditEnvironment::default();
+        let shared = test_shared();
         let findings = (0..20)
-            .map(|i| file_finding(&format!("/tmp/f{i}"), SuggestedAction::None))
+            .map(|i| {
+                let path = format!("/tmp/f{i}");
+                shared.record_path(&path);
+                file_finding(&path, SuggestedAction::None)
+            })
             .collect();
-        assert_eq!(finalize_findings(findings, &env, 5).len(), 5);
+        assert_eq!(finalize_findings(findings, &env, &shared, 5).len(), 5);
     }
 }

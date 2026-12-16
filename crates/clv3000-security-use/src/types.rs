@@ -223,6 +223,9 @@ pub struct AuditReport {
     /// 失败原因（`status == Failed` 时非空）。
     #[serde(default)]
     pub error: Option<String>,
+    /// 本次审计的覆盖范围限制（权限不足、目录不可读、截断等）。为空表示未记录到限制。
+    #[serde(default)]
+    pub coverage: Vec<String>,
 }
 
 /// 审计过程中可展示给用户的一条活动记录。
@@ -335,6 +338,8 @@ pub struct AuditEnvironment {
     pub quarantined_paths: Vec<String>,
     /// 最近的实时防护检出（路径 + 病毒名）。
     pub recent_realtime: Vec<String>,
+    /// CLV3000 自保护/完整性校验的告警（关键文件被改动等）。
+    pub integrity_alerts: Vec<String>,
 }
 
 #[cfg(test)]

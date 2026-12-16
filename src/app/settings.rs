@@ -672,9 +672,12 @@ fn ai_tab(ui: &mut egui::Ui, app: &mut App) {
         for line in [
             "Runs only when you press Run audit — there is no background AI scanning.",
             "Read-only tools inspect processes, sockets, autostart entries, cron, shell profiles, \
-             SUID files and file metadata.",
-            "ClamAV can be asked to scan a specific suspicious file, so signatures and reasoning \
-             complement each other.",
+             sudoers, kernel modules, logs, SUID files, package integrity, credential stores, \
+             exfiltration surfaces and any readable file on the host.",
+            "Credentials in command lines and files are redacted before evidence is sent to the \
+             reasoning endpoint.",
+            "ClamAV can be asked to scan suspicious files, so signatures and reasoning complement \
+             each other.",
             "The model cannot delete, quarantine or modify anything; you confirm each action in \
              the audit result.",
         ] {

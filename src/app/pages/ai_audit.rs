@@ -426,18 +426,21 @@ fn report_card(ui: &mut egui::Ui, report: &clv3000_security_use::AuditReport) {
                 title(ui, "Last audit");
                 ui.add_space(8.0);
                 status_badge(ui, accent, label);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    muted(
-                        ui,
-                        &format!(
-                            "{} · {} tool calls · {:.0}s",
-                            finish_time(report),
-                            report.tool_calls,
-                            report.elapsed_secs
-                        ),
-                    );
-                });
             });
+            ui.add_space(2.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(format!(
+                        "{} · {} tool calls · {:.0}s",
+                        finish_time(report),
+                        report.tool_calls,
+                        report.elapsed_secs
+                    ))
+                    .color(colors::TEXT_SECONDARY)
+                    .small(),
+                )
+                .wrap(),
+            );
             ui.add_space(8.0);
             ui.label(
                 egui::RichText::new(if report.summary.trim().is_empty() {
@@ -450,6 +453,17 @@ fn report_card(ui: &mut egui::Ui, report: &clv3000_security_use::AuditReport) {
             if let Some(error) = &report.error {
                 ui.add_space(8.0);
                 ui.label(egui::RichText::new(error).color(colors::RED).small());
+            }
+            if !report.coverage.is_empty() {
+                ui.add_space(8.0);
+                widgets::bold_label(ui, "Coverage notes", 12.0, colors::TEXT_SECONDARY);
+                for note in report.coverage.iter().take(8) {
+                    ui.label(
+                        egui::RichText::new(format!("• {note}"))
+                            .color(colors::TEXT_MUTED)
+                            .small(),
+                    );
+                }
             }
             ui.add_space(6.0);
             muted(ui, &format!("Model: {}", report.model));
@@ -474,18 +488,54 @@ fn status_badge(ui: &mut egui::Ui, color: Color32, text: &str) {
 }
 
 fn findings_header(ui: &mut egui::Ui, report: &clv3000_security_use::AuditReport) {
-    ui.horizontal(|ui| {
-        title(
-            ui,
-            &format!(
-                "{} risk{}",
-                report.findings.len(),
-                if report.findings.len() == 1 { "" } else { "s" }
-            ),
-        );
-        ui.add_space(8.0);
-        muted(ui, "Only file findings offer quarantine/delete actions.");
-    });
+    // 说明文字单独一行并自动换行：放在水平布局里不换行，会把整个内容区撑宽，
+    // 连带把下面的风险卡片一起推出窗口。
+    title(
+        ui,
+        &format!(
+            "{} risk{}",
+            report.findings.len(),
+            if report.findings.len() == 1 { "" } else { "s" }
+        ),
+    );
+    ui.add_space(2.0);
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new("Only file findings offer quarantine/delete actions.")
+                .color(colors::TEXT_SECONDARY)
+                .small(),
+        )
+        .wrap(),
+    );
+}
+
+/// 按可用宽度自动折行的段落。`break_anywhere` 保证没有空格的长标题/长路径
+/// 也能在卡片边界内换行，而不是把卡片撑出窗口。
+fn wrapped_paragraph(
+    ui: &mut egui::Ui,
+    text: &str,
+    font_id: egui::FontId,
+    color: Color32,
+    break_anywhere: bool,
+    max_width: f32,
+) {
+    let width = ui.available_width().min(max_width).max(60.0);
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap = egui::text::TextWrapping {
+        max_width: width,
+        break_anywhere,
+        ..Default::default()
+    };
+    job.append(
+        text,
+        0.0,
+        egui::TextFormat {
+            font_id,
+            color,
+            ..Default::default()
+        },
+    );
+    ui.add(egui::Label::new(job));
 }
 
 fn finding_card(
@@ -496,33 +546,50 @@ fn finding_card(
     confirm: &mut Option<(usize, FindingAction)>,
 ) {
     let accent = severity_color(finding.severity);
+    // 卡片内边距左右各 18px：内层内容宽度必须扣除它们，否则卡片整体会超出窗口。
+    let inner_width = (ui.available_width() - 36.0).max(120.0);
     card_frame()
         .stroke(Stroke::new(1.0, accent))
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
+            ui.set_min_width(inner_width);
+            ui.set_max_width(inner_width);
+            // 标题单独占一行并自动换行：与徽章/类别放在同一个水平布局里时，
+            // 长标题（或没有空格的长串）会把卡片撑出窗口右边界。
             ui.horizontal(|ui| {
                 status_badge(ui, accent, finding.severity.label());
-                ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new(&finding.title)
-                        .color(colors::TEXT_PRIMARY)
-                        .strong(),
-                );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     muted(ui, finding.category.label());
                 });
             });
+            ui.add_space(4.0);
+            wrapped_paragraph(
+                ui,
+                &finding.title,
+                egui::FontId::proportional(15.0),
+                colors::TEXT_PRIMARY,
+                true,
+                inner_width,
+            );
             ui.add_space(6.0);
             if !finding.detail.trim().is_empty() {
-                ui.label(egui::RichText::new(finding.detail.trim()).color(colors::TEXT_SECONDARY));
+                wrapped_paragraph(
+                    ui,
+                    finding.detail.trim(),
+                    egui::FontId::proportional(13.5),
+                    colors::TEXT_SECONDARY,
+                    false,
+                    inner_width,
+                );
             }
             if let Some(path) = finding.primary_path() {
                 ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new(path)
-                        .monospace()
-                        .color(colors::TEXT_MUTED)
-                        .small(),
+                wrapped_paragraph(
+                    ui,
+                    path,
+                    egui::FontId::monospace(11.5),
+                    colors::TEXT_MUTED,
+                    true,
+                    inner_width,
                 );
             }
             if !finding.pids.is_empty() {
@@ -827,6 +894,7 @@ mod tests {
             started_unix: 1_700_000_000,
             finished_unix: 1_700_000_020,
             error: None,
+            coverage: Vec::new(),
         }
     }
 
@@ -1030,6 +1098,35 @@ mod tests {
         assert!(harness.query_by_label("Last audit").is_some());
         assert!(harness.query_by_label("Completed").is_some());
         assert!(harness.query_by_label("1 risk").is_some());
+    }
+
+    /// 很长的标题（含无空格长串）必须换行留在卡片内，不能把卡片撑出窗口。
+    #[test]
+    fn long_finding_title_wraps_inside_the_page() {
+        let long_title = "LONGTITLE".repeat(30);
+        let mut item = finding(Category::File, SuggestedAction::None);
+        item.title = long_title.clone();
+        let state = AiAuditState::new(Some(report(vec![item])));
+        let width = 300.0;
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(width, 700.0))
+            .with_max_steps(10)
+            .build_ui_state(
+                |ui, state: &mut AiAuditState| {
+                    ai_audit_ui(ui, true, state);
+                },
+                state,
+            );
+        crate::theme::apply(&harness.ctx);
+        harness.run();
+
+        let title = harness.get_by_label_contains("LONGTITLE");
+        let rect = title.rect();
+        assert!(
+            rect.right() <= width + 1.0,
+            "长标题右边缘 {} 超出 {width}px 页面（标题被裁切或撑破卡片）",
+            rect.right()
+        );
     }
 
     /// 最小窗口 440px 时内容区只有 ~256px：四个动作按钮必须换行而不是被裁掉。

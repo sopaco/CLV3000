@@ -6,10 +6,14 @@
 //!
 //! 预算、取消与进度都在 [`AuditShared`] 里统一处理，单个工具实现只负责取数。
 
-mod files;
-mod network;
-mod persist;
-mod procfs;
+pub(crate) mod credentials;
+pub(crate) mod exfil;
+pub(crate) mod files;
+pub(crate) mod logs;
+pub(crate) mod network;
+pub(crate) mod persist;
+pub(crate) mod procfs;
+pub(crate) mod system;
 pub(crate) mod util;
 
 use crate::shared::AuditShared;
@@ -56,8 +60,13 @@ impl Tool for SecurityTool {
         let label = step_label(self.name, &args);
         let input = step_input(&args);
         // 预算在这里统一扣：模型即便循环调用同一个工具，最终也会收到"预算耗尽，
-        // 立即 report_findings"的可读错误，而不是无限消耗推理端点。被预算挡下的
-        // 调用也会出现在活动时间线里，用户能看到"为什么没继续查"。
+        // 立即 report_findings"的可读错误，而不是无限消耗推理端点。预算一旦
+        // 耗尽就只保留第一条失败步骤，后续被拒绝的调用不再刷屏时间线。
+        if self.name != "report_findings" && shared.budget_exhausted() {
+            return Ok(error(
+                "tool budget exhausted; no further tools will run. Call report_findings now.",
+            ));
+        }
         if let Err(message) = shared.begin_tool(self.name) {
             shared.push_finished_step(
                 AuditStepKind::Tool,
@@ -77,14 +86,210 @@ impl Tool for SecurityTool {
             Err(e) => error(format!("tool panicked: {e}")),
         };
         let (status, output) = summarize_result(self.name, &result);
+        ingest_result(&shared, self.name, &result);
         shared.finish_step(seq, status, Some(output));
         Ok(result)
     }
 }
 
+/// 把工具结果里真实出现过的路径/PID 与覆盖范围限制登记到共享状态，
+/// 供 `finalize_findings` 做证据闭环校验与报告展示。
+fn ingest_result(shared: &AuditShared, tool: &str, result: &Value) {
+    if let Some(notes) = result.get("coverage").and_then(Value::as_array) {
+        for note in notes.iter().filter_map(Value::as_str) {
+            shared.push_coverage(format!("{tool}: {note}"));
+        }
+    }
+    let record_process_owners = |holders: &Value| {
+        if let Some(list) = holders.as_array() {
+            for holder in list {
+                if let Some(pid) = holder.get("pid").and_then(Value::as_u64) {
+                    shared.record_pid(pid as u32);
+                }
+            }
+        }
+    };
+    match tool {
+        "list_processes" => {
+            if let Some(rows) = result.get("processes").and_then(Value::as_array) {
+                for row in rows {
+                    if let Some(pid) = row.get("pid").and_then(Value::as_u64) {
+                        shared.record_pid(pid as u32);
+                    }
+                    if let Some(exe) = row.get("exe").and_then(Value::as_str) {
+                        shared.record_path(exe);
+                    }
+                }
+            }
+        }
+        "inspect_process" => {
+            if let Some(pid) = result.get("pid").and_then(Value::as_u64) {
+                shared.record_pid(pid as u32);
+            }
+            for key in ["exe", "cwd", "root"] {
+                if let Some(path) = result.get(key).and_then(Value::as_str) {
+                    shared.record_path(path);
+                }
+            }
+            if let Some(rows) = result.get("parent_chain").and_then(Value::as_array) {
+                for row in rows {
+                    if let Some(pid) = row.get("pid").and_then(Value::as_u64) {
+                        shared.record_pid(pid as u32);
+                    }
+                    if let Some(exe) = row.get("exe").and_then(Value::as_str) {
+                        shared.record_path(exe);
+                    }
+                }
+            }
+            if let Some(rows) = result.get("interesting_maps").and_then(Value::as_array) {
+                for row in rows {
+                    if let Some(path) = row.get("path").and_then(Value::as_str) {
+                        shared.record_path(path);
+                    }
+                }
+            }
+        }
+        "list_network_connections" => {
+            for key in ["connections", "unix"] {
+                if let Some(rows) = result.get(key).and_then(Value::as_array) {
+                    for row in rows {
+                        if let Some(holders) = row.get("processes") {
+                            record_process_owners(holders);
+                        }
+                        if let Some(path) = row.get("path").and_then(Value::as_str) {
+                            shared.record_path(path);
+                        }
+                    }
+                }
+            }
+        }
+        "list_persistence" => {
+            if let Some(rows) = result.get("entries").and_then(Value::as_array) {
+                for row in rows {
+                    if let Some(path) = row.get("path").and_then(Value::as_str) {
+                        shared.record_path(path);
+                        if let Some((base, suffix)) = path.rsplit_once(':')
+                            && suffix.chars().all(|c| c.is_ascii_digit())
+                        {
+                            shared.record_path(base);
+                        }
+                    }
+                }
+            }
+        }
+        "list_recent_files" => {
+            if let Some(rows) = result.get("files").and_then(Value::as_array) {
+                for row in rows {
+                    if let Some(path) = row.get("path").and_then(Value::as_str) {
+                        shared.record_path(path);
+                    }
+                }
+            }
+        }
+        "inspect_file" => {
+            for key in ["path", "symlink_target"] {
+                if let Some(path) = result.get(key).and_then(Value::as_str) {
+                    shared.record_path(path);
+                }
+            }
+        }
+        "read_text_file" | "scan_with_clamav" => {
+            if let Some(path) = result.get("path").and_then(Value::as_str) {
+                shared.record_path(path);
+            }
+            if let Some(rows) = result.get("results").and_then(Value::as_array) {
+                for row in rows {
+                    if let Some(path) = row.get("path").and_then(Value::as_str) {
+                        shared.record_path(path);
+                    }
+                }
+            }
+        }
+        "list_special_files" => {
+            if let Some(rows) = result.get("files").and_then(Value::as_array) {
+                for row in rows {
+                    if let Some(path) = row.get("path").and_then(Value::as_str) {
+                        shared.record_path(path);
+                    }
+                }
+            }
+        }
+        "review_logs" => {
+            if let Some(rows) = result.get("events").and_then(Value::as_array) {
+                for row in rows {
+                    if let Some(path) = row.get("file").and_then(Value::as_str) {
+                        shared.record_path(path);
+                    }
+                }
+            }
+        }
+        "verify_packages" => {
+            if let Some(rows) = result.get("files").and_then(Value::as_array) {
+                for row in rows {
+                    if let Some(path) = row.get("path").and_then(Value::as_str) {
+                        shared.record_path(path);
+                    }
+                }
+            }
+        }
+        "collect_credentials" => {
+            if let Some(rows) = result.get("credentials").and_then(Value::as_array) {
+                for row in rows {
+                    if let Some(path) = row.get("path").and_then(Value::as_str) {
+                        shared.record_path(path);
+                    }
+                }
+            }
+        }
+        "collect_exfiltration" => {
+            for key in ["egress_connections", "staged_files"] {
+                if let Some(rows) = result.get(key).and_then(Value::as_array) {
+                    for row in rows {
+                        if let Some(path) = row.get("path").and_then(Value::as_str) {
+                            shared.record_path(path);
+                        }
+                        if let Some(holders) = row.get("processes") {
+                            record_process_owners(holders);
+                        }
+                    }
+                }
+            }
+            for key in ["shell_history_files", "shell_history_events"] {
+                if let Some(rows) = result.get(key).and_then(Value::as_array) {
+                    for row in rows {
+                        if let Some(path) = row.get("path").and_then(Value::as_str) {
+                            shared.record_path(path);
+                        }
+                    }
+                }
+            }
+            if let Some(rows) = result.get("upload_processes").and_then(Value::as_array) {
+                for row in rows {
+                    if let Some(pid) = row.get("pid").and_then(Value::as_u64) {
+                        shared.record_pid(pid as u32);
+                    }
+                    if let Some(exe) = row.get("exe").and_then(Value::as_str) {
+                        shared.record_path(exe);
+                    }
+                }
+            }
+            if let Some(dns) = result.get("dns_and_proxy").and_then(|v| v.get("dns"))
+                && let Some(object) = dns.as_object()
+            {
+                for value in object.values() {
+                    if let Some(path) = value.get("path").and_then(Value::as_str) {
+                        shared.record_path(path);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// 构建全部工具。顺序只影响模型看到的声明顺序。
 pub(crate) fn build_tools(shared: Arc<AuditShared>) -> Vec<Arc<dyn Tool>> {
-    const TOOLS: [(&str, bool, Handler); 11] = [
+    const TOOLS: [(&str, bool, Handler); 15] = [
         ("system_overview", true, system_overview),
         ("list_processes", true, list_processes),
         ("inspect_process", true, inspect_process),
@@ -94,6 +299,10 @@ pub(crate) fn build_tools(shared: Arc<AuditShared>) -> Vec<Arc<dyn Tool>> {
         ("inspect_file", true, inspect_file),
         ("read_text_file", true, read_text_file),
         ("list_special_files", true, list_special_files),
+        ("review_logs", true, review_logs),
+        ("verify_packages", true, verify_packages),
+        ("collect_credentials", true, collect_credentials),
+        ("collect_exfiltration", true, collect_exfiltration),
         ("scan_with_clamav", true, scan_with_clamav),
         ("report_findings", false, report_findings),
     ];
@@ -116,47 +325,80 @@ fn description(name: &str) -> &'static str {
     match name {
         "system_overview" => {
             "Return a compact snapshot of the machine: OS/kernel, hostname, current user, \
-             uptime, CPU/memory, logged-in sessions and package manager. Call this first."
+             uptime, CPU/memory, package manager. Call this first."
         }
         "list_processes" => {
-            "List running processes (pid, ppid, uid, name, executable, command line). \
-             Use name_contains to narrow results. Look for processes running from /tmp, \
-             /dev/shm, deleted executables, hidden names, or odd parent/child chains."
+            "List running processes (pid, ppid, uid, name, executable, command line, deleted \
+             flag). Use name_contains to narrow results. Look for processes running from /tmp, \
+             /dev/shm, /var/tmp, deleted executables, hidden names, or odd parent/child chains."
         }
         "inspect_process" => {
             "Deep-dive one pid: executable (including '(deleted)'), command line, cwd, root, \
-             uid/gid, thread count, open file/socket inodes and loaded libraries."
+             uid/gid, CapEff, Seccomp, NoNewPrivs, start time, cgroup, selective environment \
+             variables (LD_PRELOAD/HISTFILE/...), memfd mappings, parent chain with exes, \
+             open file/socket inodes and interesting mapped files."
         }
         "list_network_connections" => {
-            "List TCP/UDP sockets from /proc/net with local/remote address, state, uid and \
-             owning pid when resolvable. Focus on unexpected LISTEN sockets, outbound \
-             connections from suspicious processes, and odd ports."
+            "List TCP/UDP sockets from /proc/net and named UNIX sockets, with local/remote \
+             address, state, uid and owning process (pid, name, cmdline) when resolvable. \
+             Focus on unexpected LISTEN sockets, outbound connections from suspicious \
+             processes, and odd ports."
         }
         "list_persistence" => {
-            "Collect autostart/persistence surfaces: systemd units, XDG autostart entries, \
-             cron jobs, shell startup files, ld.so.preload and at jobs, with the suspicious \
-             lines only (downloaders, eval, base64, /dev/tcp, chmod +x, miners)."
+            "Collect autostart/persistence surfaces: systemd units/timers/drop-ins (system, \
+             vendor, runtime, user), XDG autostart, cron, shell/fish startup files, \
+             ld.so.preload, at jobs, SSH authorized_keys (current user, root, /home/*), \
+             sudoers, kernel modules, udev, PAM, environment files, init scripts and account \
+             anomalies."
         }
         "list_recent_files" => {
-            "List files modified within the last N hours under one directory (depth-limited). \
-             Use it on /tmp, /dev/shm, ~/.config/autostart, ~/.local/bin, /etc/cron.d, /var/tmp."
+            "List files modified or changed within the last N hours under any directory \
+             (depth-limited to 4 levels, includes ctime). Works on any path the agent can read."
         }
         "inspect_file" => {
-            "Inspect a file: type, size, permissions, owner, mtime, BLAKE3 hash and a printable \
-             string preview. Use it to triage executables/scripts found by other tools."
+            "Inspect any file the agent can access: type, format, size, permissions, owner, \
+             mtime/ctime, BLAKE3 hash, ELF metadata (interpreter/NEEDED/RPATH/entropy), \
+             shebang, file capabilities, package owner and a printable string preview."
         }
         "read_text_file" => {
-            "Read up to max_bytes of a text file under /etc, /var/log, /tmp, /dev/shm, /proc, \
-             /sys or the user's config dirs. Use it on a specific config/script, not for bulk reads."
+            "Read up to max_bytes of any text file the agent can access (default 256 KiB, up \
+             to 2 MiB). Credential values are redacted automatically; use it on specific \
+             configs, scripts, logs and evidence files."
         }
         "list_special_files" => {
-            "Find setuid/setgid/world-writable files under one directory (default: /usr/bin). \
-             Unexpected setuid binaries are a classic privilege-escalation persistence trick."
+            "Find setuid/setgid/world-writable files under any directory (default scans /usr, \
+             /bin, /sbin, /lib, /opt, /snap, /etc, /var, /home, /tmp, /dev/shm); supports \
+             offset/limit pagination."
+        }
+        "review_logs" => {
+            "Summarize recent authentication/privilege/service log events from common \
+             /var/log files: failed/accepted logins, sudo/su, account changes, crontab edits, \
+             web/transfer logs and package history."
+        }
+        "verify_packages" => {
+            "Run the system package manager's read-only verification (dpkg -V or rpm -Va) and \
+             list modified/missing packaged files (conffile deltas excluded). Use it to detect \
+             tampered system binaries."
+        }
+        "collect_credentials" => {
+            "Enumerate credential stores on the host with metadata and exposure flags (never \
+             plaintext values): /etc/shadow, SSH private keys/authorized_keys for all users, \
+             cloud/kube/docker/netrc/registry tokens, browser credential stores, GPG/password \
+             stores, shell histories and credential-looking files discovered under home \
+             directories. Flags world-readable/loose permissions, unencrypted private keys, \
+             empty-password/duplicate-UID-0 accounts and forced-command keys."
+        }
+        "collect_exfiltration" => {
+            "Collect data-exfiltration surfaces: non-loopback established/syn-sent egress \
+             connections with owning processes, /etc/resolv.conf and /etc/hosts, proxy \
+             settings, shell history commands matching upload/archive/credential-harvest \
+             patterns for all users, recent archives/large staged files (zip/tar/gz/7z/gpg/\
+             age/sql/dump/kdbx and >=min_size_mb), and running processes with upload-like \
+             command lines."
         }
         "scan_with_clamav" => {
-            "Ask CLV3000's own ClamAV engine to scan one file and return the verdict. Use it \
-             only for a concrete file you already consider suspicious; it is slow because the \
-             engine may load the signature database."
+            "Ask CLV3000's own ClamAV engine to scan one or more concrete files (path or \
+             paths) and return verdicts. Slow; batch suspicious files into one call."
         }
         "report_findings" => {
             "Submit the final audit result: one summary string plus zero or more findings. \
@@ -175,7 +417,7 @@ fn schema(name: &str) -> Value {
         "list_processes" => json!({
             "type": "object",
             "properties": {
-                "limit": { "type": "integer", "minimum": 1, "maximum": 300 },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 1000 },
                 "name_contains": { "type": "string" }
             },
             "additionalProperties": false
@@ -188,7 +430,7 @@ fn schema(name: &str) -> Value {
         }),
         "list_network_connections" => json!({
             "type": "object",
-            "properties": { "limit": { "type": "integer", "minimum": 1, "maximum": 400 } },
+            "properties": { "limit": { "type": "integer", "minimum": 1, "maximum": 2000 } },
             "additionalProperties": false
         }),
         "list_persistence" => {
@@ -198,8 +440,8 @@ fn schema(name: &str) -> Value {
             "type": "object",
             "properties": {
                 "directory": { "type": "string" },
-                "hours": { "type": "integer", "minimum": 1, "maximum": 720 },
-                "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+                "hours": { "type": "integer", "minimum": 1, "maximum": 8760 },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 2000 }
             },
             "required": ["directory"],
             "additionalProperties": false
@@ -217,20 +459,57 @@ fn schema(name: &str) -> Value {
             "type": "object",
             "properties": {
                 "path": { "type": "string" },
-                "max_bytes": { "type": "integer", "minimum": 256, "maximum": 65536 }
+                "max_bytes": { "type": "integer", "minimum": 256, "maximum": 2097152 }
             },
             "required": ["path"],
             "additionalProperties": false
         }),
         "list_special_files" => json!({
             "type": "object",
-            "properties": { "directory": { "type": "string" } },
+            "properties": {
+                "directory": { "type": "string" },
+                "offset": { "type": "integer", "minimum": 0 },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 2000 }
+            },
+            "additionalProperties": false
+        }),
+        "review_logs" => json!({
+            "type": "object",
+            "properties": {
+                "hours": { "type": "integer", "minimum": 1, "maximum": 2160 },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 1000 }
+            },
+            "additionalProperties": false
+        }),
+        "verify_packages" => json!({
+            "type": "object", "properties": {}, "additionalProperties": false
+        }),
+        "collect_credentials" => json!({
+            "type": "object",
+            "properties": {
+                "limit": { "type": "integer", "minimum": 1, "maximum": 1500 }
+            },
+            "additionalProperties": false
+        }),
+        "collect_exfiltration" => json!({
+            "type": "object",
+            "properties": {
+                "hours": { "type": "integer", "minimum": 1, "maximum": 2160 },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 1000 },
+                "min_size_mb": { "type": "integer", "minimum": 1, "maximum": 100000 }
+            },
             "additionalProperties": false
         }),
         "scan_with_clamav" => json!({
             "type": "object",
-            "properties": { "path": { "type": "string" } },
-            "required": ["path"],
+            "properties": {
+                "path": { "type": "string" },
+                "paths": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "maxItems": 50
+                }
+            },
             "additionalProperties": false
         }),
         "report_findings" => json!({
@@ -273,12 +552,25 @@ fn schema(name: &str) -> Value {
 /// list_persistence` 就要好几十秒；把最有价值的线索直接放进系统提示词，
 /// 模型可以立刻聚焦可疑项，用工具去验证而不是重新发现。
 ///
-/// 快照只放"已经值得解释"的条目（临时目录里的可执行进程、非回环监听、
-/// 可疑持久化行、临时目录里新出现的可执行文件），总量截断到 ~4.5KB。
-pub(crate) fn baseline_snapshot() -> String {
-    let processes = procfs::suspicious_processes(12);
+/// 快照按类别做条目级裁剪后输出完整 JSON（不再按字符硬切，避免截断成坏
+/// JSON）；同时把观测到的路径/PID 登记到共享状态，供证据闭环校验使用。
+pub(crate) fn baseline_snapshot(shared: &AuditShared) -> String {
+    let processes = procfs::suspicious_processes(30);
+    for row in &processes {
+        if let Some(pid) = row.get("pid").and_then(Value::as_u64) {
+            shared.record_pid(pid as u32);
+        }
+        if let Some(exe) = row.get("exe").and_then(Value::as_str) {
+            shared.record_path(exe);
+        }
+    }
 
-    let connections = network::list_connections(400);
+    let connections = network::list_connections(1200);
+    if let Some(notes) = connections.get("coverage").and_then(Value::as_array) {
+        for note in notes.iter().filter_map(Value::as_str) {
+            shared.push_coverage(format!("baseline network: {note}"));
+        }
+    }
     let interesting_connections: Vec<Value> = connections
         .get("connections")
         .and_then(Value::as_array)
@@ -301,48 +593,163 @@ pub(crate) fn baseline_snapshot() -> String {
                         .unwrap_or(false);
                     (listening && wildcard) || (established && !loopback)
                 })
-                .take(15)
+                .take(40)
                 .cloned()
                 .collect()
         })
         .unwrap_or_default();
+    for row in &interesting_connections {
+        if let Some(holders) = row.get("processes").and_then(Value::as_array) {
+            for holder in holders {
+                if let Some(pid) = holder.get("pid").and_then(Value::as_u64) {
+                    shared.record_pid(pid as u32);
+                }
+            }
+        }
+    }
+
+    let interesting_unix: Vec<Value> = connections
+        .get("unix")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter(|row| {
+                    let path = row.get("path").and_then(Value::as_str).unwrap_or("");
+                    path.starts_with('/') || path.starts_with('@')
+                })
+                .take(40)
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    for row in &interesting_unix {
+        if let Some(path) = row.get("path").and_then(Value::as_str) {
+            shared.record_path(path);
+        }
+        if let Some(holders) = row.get("processes").and_then(Value::as_array) {
+            for holder in holders {
+                if let Some(pid) = holder.get("pid").and_then(Value::as_u64) {
+                    shared.record_pid(pid as u32);
+                }
+            }
+        }
+    }
 
     let persistence = persist::list_persistence();
-    let persistence_entries: Vec<Value> = persistence
+    if let Some(notes) = persistence.get("coverage").and_then(Value::as_array) {
+        for note in notes.iter().filter_map(Value::as_str) {
+            shared.push_coverage(format!("baseline persistence: {note}"));
+        }
+    }
+    let mut persistence_entries: Vec<Value> = persistence
         .get("entries")
         .and_then(Value::as_array)
-        .map(|rows| rows.iter().take(15).cloned().collect())
+        .map(|rows| rows.iter().cloned().collect())
         .unwrap_or_default();
+    let source_priority = |source: &str| -> u8 {
+        match source {
+            "ld-preload" => 0,
+            "ssh-authorized-keys" => 1,
+            "sudoers" => 2,
+            "account" => 3,
+            "privileged-group" => 4,
+            "cron" => 5,
+            "shell-startup" => 6,
+            "systemd-user" | "systemd-system" | "systemd-runtime" => 7,
+            "systemd-vendor" | "systemd-vendor-user" | "systemd-user-system" => 8,
+            "xdg-autostart" | "xdg-autostart-user" => 9,
+            "at-jobs" => 10,
+            "kernel-modules" => 11,
+            "pam" => 12,
+            "udev" => 13,
+            "environment" | "environment-user" => 14,
+            "rc-local" => 15,
+            "init-script" => 16,
+            _ => 17,
+        }
+    };
+    persistence_entries.sort_by_key(|row| {
+        source_priority(row.get("source").and_then(Value::as_str).unwrap_or(""))
+    });
+    persistence_entries.truncate(120);
+    for row in &persistence_entries {
+        if let Some(path) = row.get("path").and_then(Value::as_str) {
+            shared.record_path(path);
+            if let Some((base, suffix)) = path.rsplit_once(':')
+                && suffix.chars().all(|c| c.is_ascii_digit())
+            {
+                shared.record_path(base);
+            }
+        }
+    }
 
     let mut recent_executables = Vec::new();
     for directory in ["/tmp", "/dev/shm", "/var/tmp"] {
         let value = files::list_recent_files(&json!({
             "directory": directory,
             "hours": 48,
-            "limit": 40,
+            "limit": 80,
         }));
+        if let Some(notes) = value.get("coverage").and_then(Value::as_array) {
+            for note in notes.iter().filter_map(Value::as_str) {
+                shared.push_coverage(format!("baseline recent files: {note}"));
+            }
+        }
         if let Some(rows) = value.get("files").and_then(Value::as_array) {
             for row in rows {
                 if row
                     .get("executable")
                     .and_then(Value::as_bool)
                     .unwrap_or(false)
-                    && recent_executables.len() < 12
+                    && recent_executables.len() < 40
                 {
+                    if let Some(path) = row.get("path").and_then(Value::as_str) {
+                        shared.record_path(path);
+                    }
                     recent_executables.push(row.clone());
                 }
             }
         }
     }
 
-    let snapshot = json!({
+    let mut snapshot = json!({
         "suspicious_processes": processes,
         "interesting_network": interesting_connections,
+        "interesting_unix_sockets": interesting_unix,
         "persistence": persistence_entries,
         "recent_executables_in_temp": recent_executables,
     });
-    let encoded = serde_json::to_string(&snapshot).unwrap_or_default();
-    truncate(&encoded, 4_500)
+    // 完整 JSON 的保底体积控制：超出时从最大的数组尾部收缩，而不是切坏字符串。
+    const MAX_SNAPSHOT_CHARS: usize = 300_000;
+    loop {
+        let encoded = serde_json::to_string(&snapshot).unwrap_or_default();
+        if encoded.chars().count() <= MAX_SNAPSHOT_CHARS {
+            return encoded;
+        }
+        let Some(object) = snapshot.as_object_mut() else {
+            return encoded;
+        };
+        let key = object
+            .iter()
+            .filter_map(|(key, value)| {
+                value
+                    .as_array()
+                    .map(|array| (key.clone(), array.len()))
+            })
+            .filter(|(_, len)| *len > 5)
+            .max_by_key(|(_, len)| *len)
+            .map(|(key, _)| key);
+        match key {
+            Some(key) => {
+                if let Some(array) = object.get_mut(&key).and_then(Value::as_array_mut) {
+                    array.pop();
+                } else {
+                    return encoded;
+                }
+            }
+            None => return encoded,
+        }
+    }
 }
 
 // ─────────────────────── 活动时间线的语意化描述 ───────────────────────
@@ -379,10 +786,22 @@ fn step_label(tool: &str, args: &Value) -> String {
             Some(directory) => format!("Check special-permission files in {directory}"),
             None => "Check setuid and world-writable files".to_string(),
         },
-        "scan_with_clamav" => match path {
-            Some(path) => format!("Scan {path} with ClamAV"),
-            None => "Scan a file with ClamAV".to_string(),
-        },
+        "review_logs" => "Review authentication and privilege logs".to_string(),
+        "verify_packages" => "Verify installed package integrity".to_string(),
+        "collect_credentials" => "Collect credential stores and exposure flags".to_string(),
+        "collect_exfiltration" => "Collect data-exfiltration surfaces".to_string(),
+        "scan_with_clamav" => {
+            if let Some(paths) = args.get("paths").and_then(Value::as_array)
+                && !paths.is_empty()
+            {
+                format!("Scan {} files with ClamAV", paths.len())
+            } else {
+                match path {
+                    Some(path) => format!("Scan {path} with ClamAV"),
+                    None => "Scan file(s) with ClamAV".to_string(),
+                }
+            }
+        }
         "report_findings" => "Submit the audit findings".to_string(),
         _ => "Run a read-only check".to_string(),
     }
@@ -395,7 +814,7 @@ fn step_input(args: &Value) -> Option<String> {
         return None;
     }
     let pretty = serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string());
-    Some(truncate(&pretty, 1_400))
+    Some(truncate(&pretty, 2_000))
 }
 
 /// 把工具 JSON 结果压成一句可读的完成摘要；`error` 字段视为失败。
@@ -422,9 +841,10 @@ fn summarize_result(tool: &str, value: &Value) -> (AuditStepStatus, String) {
             number("open_fds")
         ),
         "list_network_connections" => format!(
-            "Reviewed {} of {} sockets",
+            "Reviewed {} of {} sockets plus {} UNIX sockets",
             number("returned"),
-            number("total")
+            number("total"),
+            number("unix_returned")
         ),
         "list_persistence" => format!("Collected {} persistence entries", number("returned")),
         "list_recent_files" => format!(
@@ -433,16 +853,43 @@ fn summarize_result(tool: &str, value: &Value) -> (AuditStepStatus, String) {
             text("directory")
         ),
         "inspect_file" => format!(
-            "{} · {} bytes · mode {}",
+            "{} · {} · {} bytes · mode {}",
             text("type"),
+            text("format"),
             number("size"),
             text("mode")
         ),
         "read_text_file" => format!("Read {} bytes", number("bytes_read")),
         "list_special_files" => format!("Found {} special-permission files", number("returned")),
-        "scan_with_clamav" => text("verdict").to_string(),
+        "review_logs" => format!(
+            "Collected {} log event(s) from {} readable log file(s)",
+            number("returned"),
+            number("readable_files")
+        ),
+        "verify_packages" => system::summarize(value),
+        "collect_credentials" => format!(
+            "Collected {} credential store(s)",
+            number("returned")
+        ),
+        "collect_exfiltration" => format!(
+            "Collected {} egress connection(s), {} staged file(s), {} history match(es)",
+            number("egress_connections_total"),
+            number("staged_files_total"),
+            number("shell_history_matched_total")
+        ),
+        "scan_with_clamav" => {
+            if let Some(results) = value.get("results").and_then(Value::as_array) {
+                format!(
+                    "Scanned {} file(s), {} infected",
+                    results.len(),
+                    number("infected")
+                )
+            } else {
+                text("verdict").to_string()
+            }
+        }
         "report_findings" => format!("Recorded {} finding(s)", number("recorded")),
-        _ => truncate(&value.to_string(), 220),
+        _ => truncate(&value.to_string(), 400),
     };
     (AuditStepStatus::Succeeded, summary)
 }
@@ -463,7 +910,7 @@ fn inspect_process(_shared: &AuditShared, args: Value) -> Value {
 }
 
 fn list_network_connections(_shared: &AuditShared, args: Value) -> Value {
-    let limit = util::arg_u64(&args, "limit").unwrap_or(150).min(400) as usize;
+    let limit = util::arg_u64(&args, "limit").unwrap_or(500).min(2000) as usize;
     network::list_connections(limit)
 }
 
@@ -487,22 +934,101 @@ fn list_special_files(_shared: &AuditShared, args: Value) -> Value {
     files::list_special_files(&args)
 }
 
+fn review_logs(_shared: &AuditShared, args: Value) -> Value {
+    logs::review_logs(&args)
+}
+
+fn verify_packages(_shared: &AuditShared, _args: Value) -> Value {
+    system::verify_packages()
+}
+
+fn collect_credentials(_shared: &AuditShared, args: Value) -> Value {
+    credentials::collect_credentials(&args)
+}
+
+fn collect_exfiltration(_shared: &AuditShared, args: Value) -> Value {
+    exfil::collect_exfiltration(&args)
+}
+
 fn scan_with_clamav(shared: &AuditShared, args: Value) -> Value {
-    let Some(path) = arg_str(&args, "path") else {
-        return error("path is required");
-    };
-    let Ok(path) = util::absolute(path) else {
-        return error("invalid path");
-    };
     let Some(scan) = shared.scan_file.clone() else {
         return error("ClamAV integration is unavailable in this build");
     };
-    match scan(&path) {
-        Ok(verdict) => {
-            json!({ "path": path.display().to_string(), "verdict": truncate(&verdict, util::MAX_TEXT) })
-        }
-        Err(e) => error(e),
+    let mut requested: Vec<String> = Vec::new();
+    if let Some(path) = arg_str(&args, "path") {
+        requested.push(path.to_string());
     }
+    if let Some(paths) = args.get("paths").and_then(Value::as_array) {
+        for item in paths.iter().filter_map(Value::as_str) {
+            let trimmed = item.trim();
+            if !trimmed.is_empty() {
+                requested.push(trimmed.to_string());
+            }
+        }
+    }
+    // 去重并限制批量大小。
+    let mut unique = Vec::new();
+    for path in requested {
+        if !unique.iter().any(|existing: &String| existing == &path) {
+            unique.push(path);
+        }
+        if unique.len() >= 50 {
+            break;
+        }
+    }
+    if unique.is_empty() {
+        return error("path or paths is required");
+    }
+
+    let cancel = shared.cancelled_flag();
+    let mut results = Vec::new();
+    let mut infected_count = 0usize;
+    for raw in unique {
+        if shared.cancelled() {
+            results.push(json!({ "path": raw, "error": "audit cancelled" }));
+            break;
+        }
+        let Ok(path) = util::absolute(&raw) else {
+            results.push(json!({ "path": raw, "error": "invalid path" }));
+            continue;
+        };
+        let rendered = path.display().to_string();
+        match scan(&path, &cancel) {
+            Ok(verdict) => {
+                if verdict.to_ascii_lowercase().contains("infected") {
+                    infected_count += 1;
+                }
+                results.push(json!({
+                    "path": rendered,
+                    "verdict": truncate(&verdict, util::MAX_TEXT),
+                }));
+            }
+            Err(e) => {
+                results.push(json!({
+                    "path": rendered,
+                    "error": truncate(&sanitize(&e), 600),
+                }));
+            }
+        }
+    }
+    let single = results.len() == 1;
+    let mut value = json!({
+        "scanned": results.iter().filter(|row| row.get("verdict").is_some()).count(),
+        "infected": infected_count,
+        "results": results,
+    });
+    if single
+        && let Some(row) = value["results"].as_array().and_then(|rows| rows.first()).cloned()
+    {
+        value["path"] = row.get("path").cloned().unwrap_or(Value::Null);
+        if let Some(verdict) = row.get("verdict") {
+            value["verdict"] = verdict.clone();
+        }
+        if let Some(err) = row.get("error") {
+            value["error"] = err.clone();
+        }
+    }
+    value
 }
 
 /// `report_findings`：把模型输出转成结构化 finding。
@@ -511,7 +1037,7 @@ fn scan_with_clamav(shared: &AuditShared, args: Value) -> Value {
 /// enum 大小写、别名（`quarantine` vs `quarantine_file`）的写法不一致，直接
 /// 反序列化失败会让整次审计只剩一句 "bad arguments"。
 fn report_findings(shared: &AuditShared, args: Value) -> Value {
-    let Some(summary) = arg_str(&args, "summary").map(str::to_string) else {
+    let Some(summary) = arg_str(&args, "summary").map(|text| sanitize(text)) else {
         return error("summary is required");
     };
     let Some(items) = args.get("findings").and_then(Value::as_array) else {

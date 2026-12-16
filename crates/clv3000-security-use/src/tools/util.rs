@@ -1,10 +1,13 @@
-//! 工具实现共用的小工具：JSON 参数提取、输出截断、路径策略。
+//! 工具实现共用的小工具：JSON 参数提取、输出截断、脱敏与路径策略。
 
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
-/// 单条文本证据/输出的最大长度，避免把整个 `/proc` 塞回模型上下文。
-pub(crate) const MAX_TEXT: usize = 1_500;
+/// 单条文本证据/输出的最大长度。
+///
+/// 主流推理模型上下文都在 300K 以上，单条截断过短会把关键证据切掉；
+/// 这里放宽到 4K 字符，同时仍保留总量上限避免极端输出撑爆上下文。
+pub(crate) const MAX_TEXT: usize = 8_000;
 
 pub(crate) fn arg_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key).and_then(Value::as_str).map(str::trim)
@@ -65,76 +68,60 @@ pub(crate) fn absolute(path: &str) -> Result<PathBuf, String> {
     Ok(cwd.join(p))
 }
 
-/// 只读文本文件的允许范围：系统配置、用户配置、日志与 `/proc` 概况。
-///
-/// 不做成"任意文件可读"是刻意的：模型一旦被诱导去读 `~/.ssh/id_*` 或浏览器
-/// Cookie，就会把密钥送进推理端点。工具只提供安全审计需要的配置面。
-pub(crate) fn text_read_allowed(path: &Path) -> bool {
-    let s = path.to_string_lossy();
-    // 明确拒绝密钥/影子口令类文件：审计不需要它们，而一旦被提示注入诱导读取，
-    // 内容就会被送到推理端点。`/etc` 的其它配置仍然允许。
-    const DENY: [&str; 6] = [
-        "/etc/shadow",
-        "/etc/gshadow",
-        "/etc/ssl/private/",
-        "/etc/ssh/ssh_host_",
-        "/etc/pki/private/",
-        "/etc/clamav/",
-    ];
-    if DENY.iter().any(|deny| s.starts_with(deny)) {
-        return false;
+/// 用于「忽略/隔离路径」比较的规范化形式：解析符号链接、去掉末尾斜杠。
+/// 解析失败（路径已不存在）时退化为字面裁剪，仍然比裸字符串比较稳。
+pub(crate) fn normalize_path_for_match(path: &str) -> String {
+    let trimmed = path.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return "/".to_string();
     }
-    const SYSTEM_ROOTS: [&str; 9] = [
-        "/etc/",
-        "/var/log/",
-        "/var/spool/cron/",
-        "/usr/lib/systemd/",
-        "/usr/local/etc/",
-        "/proc/",
-        "/sys/",
-        "/tmp/",
-        "/dev/shm/",
-    ];
-    if SYSTEM_ROOTS.iter().any(|root| s.starts_with(root)) {
-        return true;
+    let candidate = Path::new(trimmed);
+    let resolved = std::fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+    let mut out = resolved.to_string_lossy().to_string();
+    while out.len() > 1 && out.ends_with('/') {
+        out.pop();
     }
-    if let Some(home) = home_dir() {
-        let home = home.to_string_lossy().to_string();
-        if s.starts_with(&home) {
-            // shell 启动文件：逐个精确匹配（避免把整个家目录当成可读）。
-            const USER_FILES: [&str; 5] = [
-                "/.bashrc",
-                "/.bash_profile",
-                "/.profile",
-                "/.zshrc",
-                "/.zprofile",
-            ];
-            if USER_FILES.iter().any(|file| s == format!("{home}{file}")) {
-                return true;
-            }
-            // 只放行配置与用户级可执行目录；下载/文档目录不在此列。
-            const USER_DIRS: [&str; 2] = ["/.config/", "/.local/bin/"];
-            if USER_DIRS
-                .iter()
-                .any(|dir| s.starts_with(&format!("{home}{dir}")))
-            {
-                return true;
-            }
-            // `.ssh` 只读 authorized_keys / known_hosts / config，私钥不进入推理端点。
-            const SSH_FILES: [&str; 3] = ["authorized_keys", "known_hosts", "config"];
-            if let Some(name) = s.strip_prefix(&format!("{home}/.ssh/"))
-                && !name.contains('/')
-                && SSH_FILES.contains(&name)
-            {
-                return true;
-            }
-        }
+    if out.is_empty() {
+        out.push('/');
     }
-    false
+    out
 }
 
-/// 模型建议「永久删除」时不允许落在这些目录：删掉系统文件比留下可疑文件更糟。
-/// 命中的建议会被降级为隔离（可恢复）。
+/// 只接受真正的普通文件（不跟随符号链接指向目录/设备）。
+pub(crate) fn is_regular_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|meta| meta.file_type().is_file())
+        .unwrap_or(false)
+}
+
+/// 是否属于 CLV3000 自身安装产物：这些路径是宿主安全产品的一部分，
+/// 正常升级会重写它们，不应被当成入侵 finding（可写入摘要提示）。
+pub(crate) fn is_clv3000_artifact(path: &str) -> bool {
+    let path = path.trim();
+    if path.is_empty() {
+        return false;
+    }
+    const PREFIXES: [&str; 9] = [
+        "/usr/bin/clv3000",
+        "/usr/sbin/clv3000",
+        "/usr/local/bin/clv3000",
+        "/usr/lib/clv3000/",
+        "/etc/clv3000/",
+        "/etc/systemd/system/clv3000-",
+        "/usr/lib/systemd/system/clv3000-",
+        "/var/log/clv3000/",
+        "/var/lib/clv3000/",
+    ];
+    if PREFIXES.iter().any(|prefix| path.starts_with(prefix)) {
+        return true;
+    }
+    path.ends_with("/clv3000-agent.desktop")
+        || path.contains("/.config/autostart/clv3000")
+        || path == "/etc/resolv.conf.clv3000.bak"
+}
+
+/// 模型建议「永久删除」或「隔离」时不允许落在这些目录：移走系统文件比留下
+/// 可疑文件更糟。命中时动作会被清空为 `none`（不再降级成另一种破坏性动作）。
 pub(crate) fn protected_from_delete(path: &Path) -> bool {
     let s = path.to_string_lossy();
     const ROOTS: [&str; 12] = [
@@ -169,11 +156,186 @@ pub(crate) fn protected_from_delete(path: &Path) -> bool {
     )
 }
 
-/// 最近的扫描/审计输出里把控制字符换成空格，避免污染 JSON 展示。
+/// 最近的扫描/审计输出里把控制字符换成空格，并脱敏疑似凭据。
 pub(crate) fn sanitize(text: &str) -> String {
-    text.chars()
+    redact_secrets(text)
+        .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()
+}
+
+/// 敏感键名关键词：命中后把等号右侧的值替换为 `[REDACTED]`。
+const SECRET_KEY_HINTS: [&str; 14] = [
+    "password",
+    "passwd",
+    "passphrase",
+    "secret",
+    "token",
+    "api_key",
+    "apikey",
+    "api-key",
+    "access_key",
+    "secret_key",
+    "credential",
+    "auth",
+    "private_key",
+    "cookie",
+];
+
+fn looks_sensitive_key(raw: &str) -> bool {
+    let lower = raw.trim().trim_matches('"').trim_matches('\'').to_ascii_lowercase();
+    if lower.is_empty() || lower.len() > 80 {
+        return false;
+    }
+    SECRET_KEY_HINTS.iter().any(|hint| lower.contains(hint))
+}
+
+fn redact_line(line: &str) -> String {
+    // 1) KEY=VALUE / Environment="KEY=VALUE" 这类赋值。
+    let mut owned = line.to_string();
+    if let Some(eq) = owned.find('=') {
+        let left = &owned[..eq];
+        let key = left
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .rsplit(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+            .next()
+            .unwrap_or("");
+        if looks_sensitive_key(key) {
+            let value = &owned[eq + 1..];
+            let trailing_quote = value.trim_end().ends_with('"') || value.trim_end().ends_with('\'');
+            let trailing = value
+                .chars()
+                .rev()
+                .take_while(|c| c.is_whitespace() || *c == '"' || *c == '\'')
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect::<String>();
+            let replacement = if trailing_quote {
+                format!("[REDACTED]{}", trailing)
+            } else if trailing.is_empty() {
+                "[REDACTED]".to_string()
+            } else {
+                format!("[REDACTED]{}", trailing)
+            };
+            owned = format!("{}{}", &owned[..=eq], replacement);
+        }
+    }
+
+    // 2) Authorization: Bearer <token>
+    let lower = owned.to_ascii_lowercase();
+    if let Some(index) = lower.find("bearer ") {
+        let start = index + "bearer ".len();
+        let end = owned[start..]
+            .find(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+            .map(|offset| start + offset)
+            .unwrap_or(owned.len());
+        if end > start {
+            owned.replace_range(start..end, "[REDACTED]");
+        }
+    }
+
+    // 3) 常见 CLI 参数 --password VALUE / --token=VALUE。
+    for hint in SECRET_KEY_HINTS {
+        for prefix in [format!("--{hint}"), format!("--{}", hint.replace('_', "-"))] {
+            let lower_now = owned.to_ascii_lowercase();
+            if let Some(index) = lower_now.find(&prefix) {
+                let after = index + prefix.len();
+                let rest = &owned[after..];
+                if rest.starts_with('=') {
+                    let value_start = after + 1;
+                    let value_end = owned[value_start..]
+                        .find(|c: char| c.is_whitespace())
+                        .map(|offset| value_start + offset)
+                        .unwrap_or(owned.len());
+                    if value_end > value_start {
+                        owned.replace_range(value_start..value_end, "[REDACTED]");
+                    }
+                } else if rest.starts_with(' ') {
+                    let value_start = after + 1;
+                    let value_end = owned[value_start..]
+                        .find(|c: char| c.is_whitespace())
+                        .map(|offset| value_start + offset)
+                        .unwrap_or(owned.len());
+                    if value_end > value_start && !owned[value_start..].starts_with('-') {
+                        owned.replace_range(value_start..value_end, "[REDACTED]");
+                    }
+                }
+            }
+        }
+    }
+
+    // 4) 裸露的 sk-/ghp_/xoxb- 风格令牌。
+    for marker in ["sk-", "ghp_", "xoxb-", "AKIA"] {
+        let mut search_from = 0;
+        while let Some(rel) = owned[search_from..].find(marker) {
+            let start = search_from + rel;
+            let boundary_ok = start == 0
+                || !owned[..start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_alphanumeric());
+            let token_end = owned[start..]
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+                .map(|offset| start + offset)
+                .unwrap_or(owned.len());
+            if boundary_ok && token_end - start > marker.len() + 4 {
+                owned.replace_range(start..token_end, "[REDACTED]");
+                search_from = start + "[REDACTED]".len();
+            } else {
+                search_from = start + marker.len();
+            }
+        }
+    }
+
+    owned
+}
+
+/// 对文本做凭据脱敏：赋值、Bearer、CLI 参数、常见令牌格式与 PEM 私钥块。
+pub(crate) fn redact_secrets(text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut in_private_key = false;
+    for line in text.split_inclusive('\n') {
+        let has_newline = line.ends_with('\n');
+        let body = if has_newline {
+            &line[..line.len() - 1]
+        } else {
+            line
+        };
+        let upper = body.to_ascii_uppercase();
+        if !in_private_key && upper.contains("-----BEGIN") && upper.contains("PRIVATE KEY") {
+            in_private_key = true;
+            out.push_str("[REDACTED PRIVATE KEY BLOCK]");
+            if has_newline {
+                out.push('\n');
+            }
+            continue;
+        }
+        if in_private_key {
+            if upper.contains("-----END") && upper.contains("PRIVATE KEY") {
+                in_private_key = false;
+            }
+            if has_newline {
+                out.push('\n');
+            }
+            continue;
+        }
+        out.push_str(&redact_line(body));
+        if has_newline {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// 当前有效用户 id：用于提示"非 root 覆盖范围有限"。
+pub(crate) fn current_euid() -> u32 {
+    unsafe { libc::geteuid() }
 }
 
 #[cfg(test)]
@@ -181,19 +343,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn text_read_denies_secret_material_but_allows_configs() {
-        assert!(!text_read_allowed(Path::new("/etc/shadow")));
-        assert!(!text_read_allowed(Path::new("/etc/gshadow")));
-        assert!(!text_read_allowed(Path::new("/etc/ssl/private/server.key")));
-        assert!(text_read_allowed(Path::new("/etc/crontab")));
-        assert!(text_read_allowed(Path::new("/etc/profile.d/x.sh")));
-    }
-
-    #[test]
     fn delete_is_protected_for_system_roots() {
         assert!(protected_from_delete(Path::new("/etc/profile.d/x.sh")));
         assert!(protected_from_delete(Path::new("/usr/bin/ls")));
         assert!(!protected_from_delete(Path::new("/tmp/dropper.sh")));
         assert!(!protected_from_delete(Path::new("/home/u/.local/bin/tool")));
+    }
+
+    #[test]
+    fn redacts_common_credential_shapes() {
+        let text = "TOKEN=abc123\npassword = hunter2\nAuthorization: Bearer eyJabc\n\
+                    --api-key=sk-1234567890abcdef\nkey sk-abcdefghijklmnop";
+        let redacted = redact_secrets(text);
+        assert!(!redacted.contains("abc123"), "{redacted}");
+        assert!(!redacted.contains("hunter2"), "{redacted}");
+        assert!(!redacted.contains("eyJabc"), "{redacted}");
+        assert!(!redacted.contains("sk-1234567890abcdef"), "{redacted}");
+        assert!(!redacted.contains("sk-abcdefghijklmnop"), "{redacted}");
+        assert!(redacted.contains("[REDACTED]"), "{redacted}");
+    }
+
+    #[test]
+    fn redacts_private_key_blocks() {
+        let text = "before\n-----BEGIN OPENSSH PRIVATE KEY-----\nAAAAB3NzaC1yc2E\n-----END OPENSSH PRIVATE KEY-----\nafter";
+        let redacted = redact_secrets(text);
+        assert!(!redacted.contains("AAAAB3NzaC1yc2E"), "{redacted}");
+        assert!(redacted.contains("before"));
+        assert!(redacted.contains("after"));
+    }
+
+    #[test]
+    fn normalizes_paths_for_matching() {
+        assert_eq!(normalize_path_for_match("/tmp/"), "/tmp");
+        assert_eq!(normalize_path_for_match(""), "/");
     }
 }

@@ -823,11 +823,14 @@ impl Agent {
         let environment = self.ai_environment(&config);
         let options = AuditOptions {
             // 模型可能并行调用多个工具，预算是"软上限"：超出的调用会收到错误并
-            // 被要求立即 report_findings，不会无限消耗端点。
-            max_tool_calls: 10,
+            // 被要求立即 report_findings，不会无限消耗端点。主流模型上下文在
+            // 300K 以上，30 次调用足以覆盖全部攻击面。
+            max_tool_calls: 50,
             timeout_secs: config.ai.timeout_secs(),
-            max_findings: 12,
-            scan_file: Some(clamav_scan_callback(config.scan_options.database_profile)),
+            max_findings: 40,
+            scan_file: Some(clamav_scan_callback(
+                config.scan_options.database_profile,
+            )),
             cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         let cancel = options.cancelled.clone();
@@ -954,8 +957,12 @@ impl Agent {
         let recent_realtime = config
             .realtime_history
             .iter()
-            .take(6)
+            .take(20)
             .map(|item| format!("{} — {}", item.path, item.virus_name))
+            .collect();
+        let integrity_alerts = crate::selfprotect::verify_all()
+            .into_iter()
+            .map(|item| item.describe())
             .collect();
         let last_scan = config.scan_history.first().map(|record| {
             format!(
@@ -983,6 +990,7 @@ impl Agent {
             ignored_paths,
             quarantined_paths,
             recent_realtime,
+            integrity_alerts,
         }
     }
 
@@ -1853,9 +1861,24 @@ fn update_check_due(last: Option<&Timestamp>, now: &Timestamp) -> bool {
 /// 给 AI 的 ClamAV 单文件扫描回调：复用代理自己的扫描引擎（文件基因缓存 +
 /// clamd/clamscan），与按需扫描保持同一套病毒库档位与错误口径。
 fn clamav_scan_callback(profile: crate::config::DatabaseProfile) -> ScanFn {
-    std::sync::Arc::new(move |path: &std::path::Path| {
+    std::sync::Arc::new(move |path: &std::path::Path, audit_cancel: &Arc<std::sync::atomic::AtomicBool>| {
         let (tx, rx) = channel();
         let cancel = crate::scan::new_cancel_flag();
+        // 枚举扫描事件前先跑完扫描；审计取消/超时标志在扫描期间也要透传，
+        // 否则用户点了 Cancel 仍会阻塞在长扫描上。
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let scan_cancel = cancel.clone();
+        let audit_cancel = audit_cancel.clone();
+        let watcher_done = done.clone();
+        let watcher = std::thread::spawn(move || {
+            while !watcher_done.load(std::sync::atomic::Ordering::SeqCst) {
+                if audit_cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    scan_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(120));
+            }
+        });
         crate::scan::engine::run(
             crate::scan::PathSource::InMemory(vec![path.to_path_buf()]),
             tx,
@@ -1864,6 +1887,8 @@ fn clamav_scan_callback(profile: crate::config::DatabaseProfile) -> ScanFn {
             true,
             profile,
         );
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = watcher.join();
         let mut infected = None;
         let mut incomplete = None;
         let mut error = None;

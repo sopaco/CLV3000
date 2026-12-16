@@ -14,6 +14,7 @@
 
 mod engine;
 mod prompt;
+mod rules;
 mod shared;
 mod tools;
 mod types;

@@ -160,6 +160,17 @@ pub(crate) fn apply_action(
 
     match action {
         FindingAction::Quarantine => {
+            // 与删除同一套保护：系统目录不允许被移走，只允许用户忽略或人工处理。
+            if clv3000_security_use::is_protected_from_delete(Path::new(&path)) {
+                return Err(format!(
+                    "Refusing to quarantine a file under a protected system directory: {path}."
+                ));
+            }
+            let meta = std::fs::symlink_metadata(&path)
+                .map_err(|e| format!("cannot access {path}: {e}"))?;
+            if !meta.file_type().is_file() {
+                return Err("refusing to quarantine a non-regular file".to_string());
+            }
             let entry = crate::quarantine::quarantine_file(Path::new(&path), &tag)?;
             AppConfig::update(|config| {
                 config.add_quarantined(entry);
@@ -168,17 +179,16 @@ pub(crate) fn apply_action(
             Ok(format!("Moved to quarantine: {path}"))
         }
         FindingAction::Delete => {
-            // 与引擎的规则一致：系统目录不做永久删除，宁可让用户去隔离区。
+            // 与引擎的规则一致：系统目录不做永久删除。
             if clv3000_security_use::is_protected_from_delete(Path::new(&path)) {
                 return Err(format!(
-                    "Refusing to delete a file under a protected system directory: {path}. \
-                     Use Quarantine instead."
+                    "Refusing to delete a file under a protected system directory: {path}."
                 ));
             }
             let meta = std::fs::symlink_metadata(&path)
                 .map_err(|e| format!("cannot access {path}: {e}"))?;
-            if meta.is_dir() {
-                return Err("refusing to delete a directory".to_string());
+            if !meta.file_type().is_file() {
+                return Err("refusing to delete a non-regular file".to_string());
             }
             std::fs::remove_file(&path).map_err(|e| format!("cannot delete {path}: {e}"))?;
             AppConfig::update(|config| remove_finding(config, &finding.id));
@@ -213,6 +223,7 @@ mod tests {
             started_unix: 0,
             finished_unix: 0,
             error: None,
+            coverage: Vec::new(),
         }
     }
 

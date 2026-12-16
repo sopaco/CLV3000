@@ -43,6 +43,103 @@ fn proc_uid(pid: u32) -> Option<u32> {
     line.split_whitespace().nth(1)?.parse().ok()
 }
 
+fn boot_time_unix() -> Option<i64> {
+    let text = read("/proc/stat")?;
+    text.lines()
+        .find(|line| line.starts_with("btime "))
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|value| value.parse::<i64>().ok())
+}
+
+/// 进程启动的 UNIX 时间（秒）。依赖 `/proc/<pid>/stat` 的 starttime 与 btime。
+fn proc_start_unix(pid: u32) -> Option<i64> {
+    let text = read(&format!("/proc/{pid}/stat"))?;
+    let close = text.rfind(')')?;
+    let rest: Vec<&str> = text.get(close + 1..)?.split_whitespace().collect();
+    // rest[0] 是 field 3 (state)，starttime 是 field 22 → rest[19]。
+    let ticks: i64 = rest.get(19)?.parse().ok()?;
+    let ticks_per_sec = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    if ticks_per_sec <= 0 {
+        return None;
+    }
+    Some(boot_time_unix()? + ticks / ticks_per_sec)
+}
+
+/// 只取与入侵排查相关的环境变量，并且整体走 `sanitize`（含凭据脱敏）。
+/// 不返回完整 environ，避免把用户密钥送给推理端点。
+fn selective_env(pid: u32) -> Vec<String> {
+    const KEYS: [&str; 9] = [
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "HISTFILE",
+        "SHELL",
+        "PATH",
+        "PYTHONPATH",
+        "PERL5LIB",
+        "GCONV_PATH",
+        "WGETRC",
+    ];
+    let Ok(raw) = fs::read(format!("/proc/{pid}/environ")) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for part in raw.split(|b| *b == 0) {
+        if part.is_empty() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(part);
+        let Some((key, _)) = text.split_once('=') else {
+            continue;
+        };
+        if KEYS.contains(&key) {
+            out.push(truncate(&sanitize(&text), 300));
+            if out.len() >= 12 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// 进程是否映射了**可执行** memfd。
+///
+/// 现代 GLib/pipewire/Electron 等正常运行时会映射非可执行的 memfd 共享内存，
+/// 只看 `memfd:` 关键字会把整个桌面会话都误报成 fileless 注入。只有带 `x`
+/// 权限的 memfd 映射才作为线索，且仅作为 lead 交给模型验证，不再直接定为风险。
+fn proc_memfd_exec_names(pid: u32) -> Vec<String> {
+    let Some(maps) = read(&format!("/proc/{pid}/maps")) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = Vec::new();
+    for line in maps.lines() {
+        if !line.contains("memfd:") {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        let _address = fields.next();
+        let perms = fields.next().unwrap_or("");
+        if !perms.contains('x') {
+            continue;
+        }
+        let path = fields
+            .nth(3)
+            .unwrap_or("memfd")
+            .trim_end_matches(" (deleted)")
+            .to_string();
+        if !names.contains(&path) {
+            names.push(truncate(&sanitize(&path), 120));
+            if names.len() >= 4 {
+                break;
+            }
+        }
+    }
+    names
+}
+
+fn proc_has_memfd(pid: u32) -> bool {
+    !proc_memfd_exec_names(pid).is_empty()
+}
+
 fn proc_exe(pid: u32) -> Option<String> {
     fs::read_link(format!("/proc/{pid}/exe"))
         .ok()
@@ -129,9 +226,9 @@ pub(crate) fn system_overview(_shared: &AuditShared) -> Value {
     })
 }
 
-/// 进程列表。默认 120 条，上限 300；按 pid 升序，保证结果可复现。
+/// 进程列表。默认 300 条，上限 1000；按 pid 升序，保证结果可复现。
 pub(crate) fn list_processes(args: &Value) -> Value {
-    let limit = arg_u64(args, "limit").unwrap_or(120).clamp(1, 300) as usize;
+    let limit = arg_u64(args, "limit").unwrap_or(300).clamp(1, 1000) as usize;
     let needle = args
         .get("name_contains")
         .and_then(Value::as_str)
@@ -139,8 +236,10 @@ pub(crate) fn list_processes(args: &Value) -> Value {
 
     let mut rows = Vec::new();
     let mut total = 0usize;
+    let mut unreadable = 0usize;
     for pid in proc_pids() {
         let Some((comm, state, ppid)) = proc_stat(pid) else {
+            unreadable += 1;
             continue;
         };
         let exe = proc_exe(pid);
@@ -169,15 +268,27 @@ pub(crate) fn list_processes(args: &Value) -> Value {
             "state": state.to_string(),
             "exe": exe.map(|e| truncate(&sanitize(&e), MAX_TEXT)),
             "exe_deleted": exe_deleted,
-            "cmdline": cmdline.map(|c| truncate(&sanitize(&c), 300)),
+            "cmdline": cmdline.map(|c| truncate(&sanitize(&c), 600)),
         }));
     }
 
-    json!({ "total": total, "returned": rows.len(), "truncated": total > rows.len(), "processes": rows })
+    let mut value = json!({
+        "total": total,
+        "returned": rows.len(),
+        "truncated": total > rows.len(),
+        "unreadable": unreadable,
+        "processes": rows
+    });
+    if unreadable > 0 {
+        value["coverage"] = json!([format!(
+            "{unreadable} process(es) in /proc could not be read (permission or exited)"
+        )]);
+    }
+    value
 }
 
-/// 预筛选：可执行文件位于临时目录、或镜像已被删除的进程。作为上下文注入，
-/// 让模型一上来就有具体线索，而不是先花一轮工具调用做同样的扫描。
+/// 预筛选：可执行文件位于临时目录、镜像已被删除、或映射了 memfd 的进程。
+/// 作为上下文注入，让模型一上来就有具体线索，而不是先花一轮工具调用做同样的扫描。
 pub(crate) fn suspicious_processes(limit: usize) -> Vec<Value> {
     let mut rows = Vec::new();
     for pid in proc_pids() {
@@ -189,21 +300,38 @@ pub(crate) fn suspicious_processes(limit: usize) -> Vec<Value> {
         };
         let exe = proc_exe(pid);
         let cmdline = proc_cmdline(pid);
-        let suspicious = exe.as_deref().is_some_and(|e| {
-            e.starts_with("/tmp/")
-                || e.starts_with("/dev/shm/")
-                || e.starts_with("/var/tmp/")
-                || e.contains("(deleted)")
-        });
-        if !suspicious {
+        let memfd_names = proc_memfd_exec_names(pid);
+        let mut reasons = Vec::new();
+        if let Some(path) = exe.as_deref() {
+            if path.starts_with("/tmp/") {
+                reasons.push("exe_in_tmp");
+            }
+            if path.starts_with("/dev/shm/") {
+                reasons.push("exe_in_dev_shm");
+            }
+            if path.starts_with("/var/tmp/") {
+                reasons.push("exe_in_var_tmp");
+            }
+            if path.contains("(deleted)") {
+                reasons.push("exe_deleted");
+            }
+        }
+        if !memfd_names.is_empty() {
+            reasons.push("memfd_executable");
+        }
+        if reasons.is_empty() {
             continue;
         }
         rows.push(json!({
             "pid": pid,
             "ppid": ppid,
+            "uid": proc_uid(pid),
             "name": sanitize(&comm),
             "exe": exe.map(|e| truncate(&sanitize(&e), 300)),
-            "cmdline": cmdline.map(|c| truncate(&sanitize(&c), 240)),
+            "cmdline": cmdline.map(|c| truncate(&sanitize(&c), 300)),
+            "memfd": !memfd_names.is_empty(),
+            "memfd_names": memfd_names,
+            "reasons": reasons,
         }));
     }
     rows
@@ -286,9 +414,22 @@ pub(crate) fn inspect_process(pid: u32) -> Value {
         let Some((parent_comm, _, parent_ppid)) = proc_stat(cursor) else {
             break;
         };
-        chain.push(json!({ "pid": cursor, "name": sanitize(&parent_comm) }));
+        chain.push(json!({
+            "pid": cursor,
+            "name": sanitize(&parent_comm),
+            "exe": proc_exe(cursor).map(|e| truncate(&sanitize(&e), 300)),
+        }));
         cursor = parent_ppid;
     }
+
+    let start_unix = proc_start_unix(pid);
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let cgroup = read(&format!("/proc/{pid}/cgroup"))
+        .map(|text| truncate(&sanitize(text.trim()), 400))
+        .unwrap_or_default();
 
     json!({
         "pid": pid,
@@ -300,6 +441,14 @@ pub(crate) fn inspect_process(pid: u32) -> Value {
         "gid": status_value("Gid:"),
         "threads": status_value("Threads:"),
         "vm_rss": status_value("VmRSS:"),
+        "cap_eff": status_value("CapEff:"),
+        "seccomp": status_value("Seccomp:"),
+        "no_new_privs": status_value("NoNewPrivs:"),
+        "start_unix": start_unix,
+        "age_secs": start_unix.map(|start| (now_unix - start).max(0)),
+        "cgroup": cgroup,
+        "interesting_env": selective_env(pid),
+        "memfd": proc_has_memfd(pid),
         "exe": exe.map(|e| truncate(&sanitize(&e), MAX_TEXT)),
         "exe_deleted": exe_deleted,
         "cmdline": cmdline.map(|c| truncate(&sanitize(&c), MAX_TEXT)),
