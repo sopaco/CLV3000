@@ -75,7 +75,7 @@ flowchart TD
 
 ## 与其他模块的协作
 
-`quarantine` 依赖 `paths` 定位隔离目录、`config::QuarantineEntry` 与 `Timestamp` 构造记录，文件移动本身不依赖 UI。调用方包括 `app` 的扫描页威胁处置、设置页隔离区管理，以及 `ai-audit` 处置路径（`src/app/core/ai.rs::apply_action`）：AI 的 Quarantine 调用同一个 `quarantine::quarantine_file`，Delete 则先检查 `clv3000_security_use::is_protected_from_delete`，拒绝删除系统目录文件并拒绝删除目录，再 `std::fs::remove_file` 并在成功后从报告中移除 finding；Ignore 走 `AppConfig::add_ignored`。这样确保“AI 的隔离”和“扫描的隔离”是同一个概念，不会出现两套互不相认的隔离区。
+`quarantine` 依赖 `paths` 定位隔离目录、`config::QuarantineEntry` 与 `Timestamp` 构造记录，文件移动本身不依赖 UI。调用方包括 `app` 的扫描页威胁处置、设置页隔离区管理，以及 `ai-audit` 处置路径（`src/app/core/ai.rs::apply_action`）：AI 的 Quarantine 调用同一个 `quarantine::quarantine_file`，隔离与 Delete 都先拒绝系统保护目录（`clv3000_security_use::is_protected_from_delete`）并通过 `verify_file_fingerprint` 重验审计结束时记录的文件指纹，Delete 还拒绝目录，再 `std::fs::remove_file` 并在成功后从报告中移除 finding；Ignore 写入独立的 `AppConfig.ai_ignored`（`AiIgnoredEntry`），避免污染扫描忽略表。这样确保“AI 的隔离”和“扫描的隔离”是同一个概念，不会出现两套互不相认的隔离区。
 
 ## 在核心业务流程中的角色
 
