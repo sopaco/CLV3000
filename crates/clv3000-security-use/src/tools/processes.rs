@@ -4,6 +4,7 @@
 //! 空数组，而不是伪造数据。
 
 use crate::shared::AuditShared;
+use crate::tools::redact::redact_text;
 use crate::tools::util::{MAX_TEXT, arg_u64, error, sanitize, temp_dirs, truncate, under_any};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -150,7 +151,7 @@ pub(crate) fn list_processes(args: &Value) -> Value {
             "state": format!("{:?}", process.status()),
             "exe": exe.as_deref().map(|e| truncate(&sanitize(e), MAX_TEXT)),
             "exe_deleted": exe_deleted(&exe),
-            "cmdline": cmdline.as_deref().map(|c| truncate(&sanitize(c), 300)),
+            "cmdline": cmdline.as_deref().map(|c| truncate(&sanitize(&redact_text(c)), 300)),
         }));
     }
 
@@ -185,7 +186,7 @@ pub(crate) fn suspicious_processes(limit: usize) -> Vec<Value> {
             "ppid": process.parent().map(|p| p.as_u32()),
             "name": sanitize(&process.name().to_string_lossy()),
             "exe": exe.as_deref().map(|e| truncate(&sanitize(e), 300)),
-            "cmdline": cmdline_string(process).as_deref().map(|c| truncate(&sanitize(c), 240)),
+            "cmdline": cmdline_string(process).as_deref().map(|c| truncate(&sanitize(&redact_text(c)), 240)),
         }));
     }
     rows
@@ -239,7 +240,7 @@ pub(crate) fn inspect_process(pid: u32) -> Value {
     fields.insert("exe_deleted", json!(exe_deleted(&exe)));
     fields.insert(
         "cmdline",
-        json!(cmdline.as_deref().map(|c| truncate(&sanitize(c), MAX_TEXT))),
+        json!(cmdline.as_deref().map(|c| truncate(&sanitize(&redact_text(c)), MAX_TEXT))),
     );
     fields.insert(
         "cwd",

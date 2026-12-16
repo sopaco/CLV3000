@@ -4,6 +4,7 @@
 //! - macOS：LaunchAgents / LaunchDaemons plist、shell 启动文件、SSH authorized_keys；
 //! - Windows：注册表 Run/RunOnce、启动文件夹、PowerShell profile 里的可疑行。
 
+use crate::tools::redact::redact_text;
 use crate::tools::util::{home_dir, sanitize, truncate};
 use serde_json::{Value, json};
 use std::fs;
@@ -43,7 +44,7 @@ pub(crate) fn list_persistence() -> Value {
             json!({
                 "source": entry.source,
                 "path": entry.path,
-                "detail": truncate(&sanitize(&entry.detail), 500),
+                "detail": truncate(&sanitize(&redact_text(&entry.detail)), 500),
             })
         })
         .collect();

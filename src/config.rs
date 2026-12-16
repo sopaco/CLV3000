@@ -157,7 +157,7 @@ pub struct QuarantineEntry {
 ///
 /// 空字段回退到 `CLV3000_AI_URL` / `CLV3000_AI_K` / `CLV3000_AI_MODELNAME`
 /// 环境变量，方便无 GUI 的测试与命令行环境；三项都齐全才算配置完成。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AiOptions {
     #[serde(default)]
     pub base_url: String,
@@ -165,13 +165,24 @@ pub struct AiOptions {
     pub api_key: String,
     #[serde(default)]
     pub model: String,
-    /// 单次审计的超时（分钟）。默认 7 分钟：推理模型 + 多轮工具调用需要留余量。
+    /// 单次审计的超时（分钟）。默认 12 分钟：20 次工具调用 + 多轮推理需要留余量。
     #[serde(default = "default_ai_timeout_minutes")]
     pub timeout_minutes: u32,
 }
 
+impl std::fmt::Debug for AiOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AiOptions")
+            .field("base_url", &self.base_url)
+            .field("api_key", &"[REDACTED]")
+            .field("model", &self.model)
+            .field("timeout_minutes", &self.timeout_minutes)
+            .finish()
+    }
+}
+
 fn default_ai_timeout_minutes() -> u32 {
-    7
+    12
 }
 
 impl Default for AiOptions {
@@ -222,6 +233,15 @@ impl AiOptions {
     }
 }
 
+/// AI Audit 忽略记录：与 ClamAV 的 `IgnoredEntry`（路径 + 病毒名）分开存放，
+/// 避免把 `AI: <title>` 塞进设置页的扫描忽略列表、也避免影响 `is_ignored`。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AiIgnoredEntry {
+    pub path: String,
+    pub title: String,
+    pub category: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub last_quick_scan: Option<ScanRecord>,
@@ -258,6 +278,9 @@ pub struct AppConfig {
     /// 最近一次 AI 审计结果。审计结束时由应用写入；处置 finding 后更新。
     #[serde(default)]
     pub last_ai_audit: Option<AuditReport>,
+    /// 用户对 AI Audit finding 选择"Ignore"后记录的路径（独立于扫描忽略表）。
+    #[serde(default)]
+    pub ai_ignored: Vec<AiIgnoredEntry>,
 }
 
 fn default_true() -> bool {
@@ -283,6 +306,7 @@ impl Default for AppConfig {
             scan_history: Vec::new(),
             ai: AiOptions::default(),
             last_ai_audit: None,
+            ai_ignored: Vec::new(),
         }
     }
 }
@@ -300,7 +324,14 @@ impl AppConfig {
         let dir = paths::app_data_dir();
         paths::ensure_dir(&dir);
         if let Ok(text) = toml::to_string_pretty(self) {
-            let _ = std::fs::write(paths::config_file_path(), text);
+            let path = paths::config_file_path();
+            if std::fs::write(&path, text).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+                }
+            }
         }
     }
 
@@ -355,5 +386,23 @@ impl AppConfig {
         let entry = self.quarantined.remove(idx);
         self.save();
         Some(entry)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ai_options_debug_redacts_api_key() {
+        let options = AiOptions {
+            base_url: "https://example.test/v1".to_string(),
+            api_key: "sk-super-secret-key".to_string(),
+            model: "m".to_string(),
+            timeout_minutes: 12,
+        };
+        let text = format!("{options:?}");
+        assert!(!text.contains("sk-super-secret-key"));
+        assert!(text.contains("[REDACTED]"));
     }
 }

@@ -18,9 +18,10 @@ adk-rust = { version = "3.0.0", default-features = false, features = [
 blake3 = "1"
 futures = "0.3"
 # 仅用于「Test connection」的最小探针；正式审计走 adk-rust 的模型客户端。
-# 保持最小特性集：不加 system-proxy —— 连接是直连的，不读系统/环境代理，
-# 避免把代理配置问题掺进探测结果（探针里显式 `.no_proxy()`）。
+# 保持最小特性集：不加 system-proxy —— reqwest 默认只读 HTTP(S)_PROXY / NO_PROXY
+# 等环境变量，不读系统级代理设置；探针使用该默认代理策略并校验 function calling。
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # 进程/系统概况：跨平台只读采集（Windows / macOS），替代 Linux 专属的 /proc 读取。

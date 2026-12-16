@@ -30,16 +30,13 @@ pub(in crate::app) fn ai_audit_page(ui: &mut egui::Ui, app: &mut App) {
     let actions = ai_audit_ui(ui, configured, &mut app.core.ai);
     for action in actions {
         match action {
-            AiPageAction::Run => match app.core.start_ai_audit() {
-                Ok(()) => {}
-                Err(error) => {
-                    if error.to_ascii_lowercase().contains("not configured") {
-                        app.core.ai.guide_open = true;
-                    } else {
-                        app.toast(error);
-                    }
+            AiPageAction::Run => {
+                if app.core.config.ai.resolved().is_none() {
+                    app.core.ai.guide_open = true;
+                } else if let Err(error) = app.core.start_ai_audit() {
+                    app.toast(error);
                 }
-            },
+            }
             AiPageAction::Cancel => app.core.cancel_ai_audit(),
             AiPageAction::Configure => {
                 app.navigate(Page::Settings);
@@ -111,11 +108,19 @@ pub(crate) fn ai_audit_ui(
                 inset_row(ui, |ui| not_configured_card(ui, &mut actions));
                 section_gap(ui);
             }
+            if let Some(notice) = state.last_attempt_notice.clone() {
+                inset_row(ui, |ui| attempt_notice_card(ui, &notice));
+                section_gap(ui);
+            }
 
             match &state.report.clone() {
                 Some(report) => {
                     inset_row(ui, |ui| report_card(ui, report));
                     section_gap(ui);
+                    if !state.steps.is_empty() {
+                        inset_row(ui, |ui| timeline_card(ui, state));
+                        section_gap(ui);
+                    }
                     if !report.findings.is_empty() {
                         inset_row(ui, |ui| findings_header(ui, report));
                         section_gap(ui);
@@ -139,6 +144,11 @@ pub(crate) fn ai_audit_ui(
                     section_gap(ui);
                 }
                 _ => {}
+            }
+            // 上一次尝试失败/取消但还没有完成报告时，仍保留它的时间线。
+            if state.report.is_none() && !state.steps.is_empty() {
+                inset_row(ui, |ui| timeline_card(ui, state));
+                section_gap(ui);
             }
         });
     }
@@ -235,6 +245,48 @@ fn first_run_card(ui: &mut egui::Ui) {
              system configuration for signs a signature scanner can miss. It runs only when \
              you ask, and complements — not replaces — ClamAV.",
         );
+    });
+}
+
+fn attempt_notice_card(ui: &mut egui::Ui, notice: &str) {
+    card_frame()
+        .stroke(Stroke::new(1.0, colors::AMBER))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(egui::RichText::new(notice).color(colors::TEXT_PRIMARY).small());
+        });
+}
+
+/// 完成/失败后保留的时间线：可展开查看每一步调用了什么、返回了什么（已脱敏）。
+fn timeline_card(ui: &mut egui::Ui, state: &mut AiAuditState) {
+    card_frame().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        title(ui, "Audit timeline");
+        ui.add_space(4.0);
+        muted(
+            ui,
+            "Tool calls and parameters from this audit (secrets are redacted before display).",
+        );
+        ui.add_space(8.0);
+        let mut toggled = None;
+        egui::ScrollArea::vertical()
+            .id_salt("ai_audit_timeline_done")
+            .max_height(220.0)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                for (position, step) in state.steps.iter().rev().enumerate() {
+                    if position > 0 {
+                        ui.add_space(6.0);
+                    }
+                    if step_row(ui, step) {
+                        toggled = Some(step.id);
+                    }
+                }
+            });
+        if let Some(id) = toggled {
+            state.toggle_step(id);
+        }
     });
 }
 
@@ -575,6 +627,35 @@ fn report_card(ui: &mut egui::Ui, report: &clv3000_security_use::AuditReport) {
             }
             ui.add_space(6.0);
             muted(ui, &format!("Model: {}", report.model));
+            if !report.tools_used.is_empty() {
+                muted(
+                    ui,
+                    &format!(
+                        "Surfaces probed: {}{}",
+                        report.tools_used.join(", "),
+                        if report.truncated_results {
+                            " · some results were truncated"
+                        } else {
+                            ""
+                        }
+                    ),
+                );
+            }
+            muted(
+                ui,
+                &format!(
+                    "Audited {}. Evidence may be stale if files changed afterwards.",
+                    finish_time(report)
+                ),
+            );
+            if report.findings.is_empty() {
+                ui.add_space(4.0);
+                muted(
+                    ui,
+                    "No findings were reported for the surfaces probed above; unprobed \
+                     surfaces were not assessed.",
+                );
+            }
         });
 }
 
@@ -728,10 +809,21 @@ fn detail_modal(ctx: &egui::Context, state: &mut AiAuditState) {
                     muted(
                         ui,
                         &format!(
-                            "{} · confidence follows the evidence below",
+                            "{} · review the evidence below before acting",
                             finding.category.label()
                         ),
                     );
+                    if finding.observed_unix > 0 {
+                        let when = Timestamp::from_unix(finding.observed_unix)
+                            .map(|time| time.display_relative_to(&Timestamp::now()))
+                            .unwrap_or_else(|| "at audit time".to_string());
+                        muted(
+                            ui,
+                            &format!(
+                                "Evidence observed {when} · may be stale if the file changed"
+                            ),
+                        );
+                    }
                     ui.add_space(10.0);
                     if !finding.detail.trim().is_empty() {
                         ui.label(
@@ -937,6 +1029,8 @@ mod tests {
             pids: vec![4242],
             recommendation: "Quarantine the file.".to_string(),
             action,
+            fingerprint: None,
+            observed_unix: 1_700_000_020,
         }
     }
 
@@ -951,6 +1045,9 @@ mod tests {
             started_unix: 1_700_000_000,
             finished_unix: 1_700_000_020,
             error: None,
+            tools_used: vec!["inspect_file".to_string()],
+            truncated_results: false,
+            trail: Vec::new(),
         }
     }
 

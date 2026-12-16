@@ -108,6 +108,18 @@ impl SuggestedAction {
     }
 }
 
+/// 审计结束时记录的文件身份：处置动作执行前用它重验文件是否已变化。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileFingerprint {
+    /// BLAKE3（≤64MiB 全量；更大文件只覆盖前缀，见 `files::hash_file`）。
+    #[serde(default)]
+    pub blake3: Option<String>,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub mtime_unix: i64,
+}
+
 /// 一条 AI 风险发现。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Finding {
@@ -133,6 +145,12 @@ pub struct Finding {
     pub recommendation: String,
     #[serde(default)]
     pub action: SuggestedAction,
+    /// 审计结束时的文件指纹（只有可处置的文件类 finding 才填充）。
+    #[serde(default)]
+    pub fingerprint: Option<FileFingerprint>,
+    /// 记录指纹的 UNIX 秒数；UI 用它提示"证据可能已过期"。
+    #[serde(default)]
+    pub observed_unix: i64,
 }
 
 impl Finding {
@@ -149,7 +167,9 @@ impl Finding {
     pub fn supports_file_action(&self) -> bool {
         self.category == Category::File
             && self.action.is_file_action()
-            && self.primary_path().is_some_and(|p| !p.trim().is_empty())
+            && self
+                .primary_path()
+                .is_some_and(|p| crate::tools::util::is_absolute_audit_path(p))
     }
 
     /// 计算稳定 id（模型没给或给空时由引擎补上）。
@@ -223,6 +243,15 @@ pub struct AuditReport {
     /// 失败原因（`status == Failed` 时非空）。
     #[serde(default)]
     pub error: Option<String>,
+    /// 本次审计实际执行过的工具名（机械记录的覆盖范围，不依赖模型自述）。
+    #[serde(default)]
+    pub tools_used: Vec<String>,
+    /// 是否有工具结果被截断（环境受限于预算/权限/条目上限）。
+    #[serde(default)]
+    pub truncated_results: bool,
+    /// 本次审计的步骤时间线（随报告持久化，供事后回看外发了什么）。
+    #[serde(default)]
+    pub trail: Vec<AuditStep>,
 }
 
 /// 审计过程中的进度快照。
@@ -337,8 +366,6 @@ pub struct AuditEnvironment {
     pub ignored_paths: Vec<String>,
     /// 已隔离的原始路径。
     pub quarantined_paths: Vec<String>,
-    /// 最近的实时防护检出（路径 + 病毒名）。
-    pub recent_realtime: Vec<String>,
 }
 
 #[cfg(test)]
@@ -358,6 +385,8 @@ mod tests {
             pids: vec![],
             recommendation: "Quarantine".to_string(),
             action: SuggestedAction::QuarantineFile,
+            fingerprint: None,
+            observed_unix: 0,
         };
         assert!(finding.supports_file_action());
         finding.ensure_id();
@@ -372,10 +401,16 @@ mod tests {
         finding.action = SuggestedAction::None;
         assert!(!finding.supports_file_action());
 
-        // 没有任何路径时也不提供。
+        // 没有路径时也不提供。
         finding.action = SuggestedAction::DeleteFile;
         finding.paths.clear();
         assert!(!finding.supports_file_action());
+
+        // 相对路径不提供文件动作。
+        finding.paths = vec!["relative/path.sh".to_string()];
+        assert!(!finding.supports_file_action());
+        finding.paths = vec!["/tmp/x".to_string()];
+        assert!(finding.supports_file_action());
     }
 
     #[test]
@@ -391,6 +426,8 @@ mod tests {
             pids: vec![],
             recommendation: String::new(),
             action: SuggestedAction::None,
+            fingerprint: None,
+            observed_unix: 0,
         };
         let mut a = base.clone();
         let mut b = base.clone();

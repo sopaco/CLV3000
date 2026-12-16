@@ -75,8 +75,10 @@ pub(crate) struct AiAuditState {
     pub(crate) steps: Vec<AiStep>,
     /// 本次审计的开始时刻（只用于展示已运行时长）。
     pub(crate) started_at: Option<Instant>,
-    /// 最近一次报告（持久化在 config.last_ai_audit）。
+    /// 最近一次报告（只在 `Completed` 时覆盖；持久化在 config.last_ai_audit）。
     pub(crate) report: Option<AuditReport>,
+    /// 最近一次失败/取消的提示；上一份完成报告仍保留在 `report` 里。
+    pub(crate) last_attempt_notice: Option<String>,
     /// 正在查看详情的 finding 下标。
     pub(crate) selected: Option<usize>,
     /// 等待用户确认的 `(finding 下标, 动作)`。
@@ -87,12 +89,33 @@ pub(crate) struct AiAuditState {
 
 impl AiAuditState {
     pub(crate) fn new(report: Option<AuditReport>) -> Self {
+        // 从持久化的报告恢复上次审计时间线（重启后仍可回看外发了什么）。
+        let steps = report
+            .as_ref()
+            .map(|report| {
+                report
+                    .trail
+                    .iter()
+                    .map(|step| AiStep {
+                        id: step.id,
+                        kind: step.kind.clone(),
+                        label: step.label.clone(),
+                        status: step.status.clone(),
+                        input: step.input.clone(),
+                        output: step.output.clone(),
+                        duration_ms: step.duration_ms,
+                        expanded: false,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         Self {
             running: false,
             progress: AuditProgress::default(),
-            steps: Vec::new(),
+            steps,
             started_at: None,
             report,
+            last_attempt_notice: None,
             selected: None,
             confirm: None,
             guide_open: false,
@@ -143,7 +166,7 @@ impl AiAuditState {
             duration_ms: step.duration_ms,
             expanded: false,
         });
-        const MAX_STEPS: usize = 40;
+        const MAX_STEPS: usize = 80;
         if self.steps.len() > MAX_STEPS {
             let overflow = self.steps.len() - MAX_STEPS;
             self.steps.drain(0..overflow);
@@ -157,11 +180,14 @@ impl AiAuditState {
         }
     }
 
+    /// 一次审计成功完成：更新时间线/报告状态，但**保留**步骤时间线（操作
+    /// 完成后用户仍可回看每一步调用了什么、外发了什么）。
     pub(crate) fn apply_report(&mut self, report: AuditReport) {
         self.report = Some(report);
         self.running = false;
         self.started_at = None;
-        self.steps.clear();
+        self.last_attempt_notice = None;
+        self.settle_running_steps();
         self.progress = AuditProgress {
             phase: "done".to_string(),
             message: String::new(),
@@ -169,6 +195,28 @@ impl AiAuditState {
         };
         self.selected = None;
         self.confirm = None;
+    }
+
+    /// 失败/取消：不覆盖上一份完成报告，只记下本次失败原因并保留时间线。
+    pub(crate) fn apply_attempt_failed(&mut self, notice: String) {
+        self.running = false;
+        self.started_at = None;
+        self.settle_running_steps();
+        self.last_attempt_notice = Some(notice);
+        self.progress = AuditProgress {
+            phase: "done".to_string(),
+            message: String::new(),
+            tool_calls: self.progress.tool_calls,
+        };
+        self.confirm = None;
+    }
+
+    fn settle_running_steps(&mut self) {
+        for step in &mut self.steps {
+            if step.status == "running" {
+                step.status = "done".to_string();
+            }
+        }
     }
 
     /// 配置重载后同步报告（处置完一条 finding 后卡片立刻消失）。
@@ -211,8 +259,24 @@ pub(crate) fn apply_action(
         .primary_path()
         .ok_or_else(|| "this finding has no file path".to_string())?
         .to_string();
-    if !finding.supports_file_action() && action != FindingAction::Ignore {
-        return Err("this finding does not support file actions".to_string());
+    if action != FindingAction::Ignore {
+        if !finding.supports_file_action() {
+            return Err("this finding does not support file actions".to_string());
+        }
+        // 系统目录不允许自动隔离/删除（隔离同样是破坏性搬移），需人工处理。
+        if clv3000_security_use::is_protected_from_delete(Path::new(&path)) {
+            return Err(format!(
+                "Refusing to modify a protected system location: {path}. Handle it manually."
+            ));
+        }
+        // 陈旧证据防护：执行前重验文件身份，和审计结束时不一致就拒绝。
+        let Some(fingerprint) = &finding.fingerprint else {
+            return Err(format!(
+                "No file fingerprint was recorded for {path}; run the audit again before acting."
+            ));
+        };
+        clv3000_security_use::verify_file_fingerprint(Path::new(&path), fingerprint)
+            .map_err(|e| format!("Refusing to act on stale evidence: {e}"))?;
     }
     let tag = format!("AI: {}", finding.title);
 
@@ -225,13 +289,6 @@ pub(crate) fn apply_action(
             Ok(format!("Moved to quarantine: {path}"))
         }
         FindingAction::Delete => {
-            // 与引擎的规则一致：系统目录不做永久删除，宁可让用户去隔离区。
-            if clv3000_security_use::is_protected_from_delete(Path::new(&path)) {
-                return Err(format!(
-                    "Refusing to delete a file under a protected system directory: {path}. \
-                     Use Quarantine instead."
-                ));
-            }
             let meta = std::fs::symlink_metadata(&path)
                 .map_err(|e| format!("cannot access {path}: {e}"))?;
             if meta.is_dir() {
@@ -246,7 +303,14 @@ pub(crate) fn apply_action(
             if path.trim().is_empty() {
                 return Err("this finding has no path to ignore".to_string());
             }
-            config.add_ignored(path.clone(), tag);
+            let entry = crate::config::AiIgnoredEntry {
+                path: path.clone(),
+                title: finding.title.clone(),
+                category: finding.category.label().to_string(),
+            };
+            if !config.ai_ignored.contains(&entry) {
+                config.ai_ignored.push(entry);
+            }
             remove_finding(config, &finding.id);
             config.save();
             Ok(format!("Ignored: {path}"))
@@ -270,6 +334,9 @@ mod tests {
             started_unix: 0,
             finished_unix: 0,
             error: None,
+            tools_used: Vec::new(),
+            truncated_results: false,
+            trail: Vec::new(),
         }
     }
 
@@ -285,6 +352,8 @@ mod tests {
             pids: vec![],
             recommendation: "quarantine".to_string(),
             action: SuggestedAction::QuarantineFile,
+            fingerprint: None,
+            observed_unix: 0,
         }
     }
 
@@ -383,5 +452,53 @@ mod tests {
         assert!(state.finding(1).is_none());
         let empty = AiAuditState::new(None);
         assert!(empty.finding(0).is_none());
+    }
+
+    #[test]
+    fn action_rejects_missing_fingerprint_and_changed_file_before_touching_fs() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("clv3000_stale_test_{}.txt", std::process::id()));
+        std::fs::write(&path, b"original").unwrap();
+
+        // 没有指纹：拒绝，不落盘、不隔离。
+        let mut no_fp = finding();
+        no_fp.paths = vec![path.display().to_string()];
+        let rep = report(vec![no_fp]);
+        let mut config = AppConfig::default();
+        let err = apply_action(0, FindingAction::Quarantine, Some(&rep), &mut config).unwrap_err();
+        assert!(err.contains("fingerprint"), "{err}");
+
+        // 指纹与当前文件不一致：拒绝，文件仍然在原位。
+        let mut stale = finding();
+        stale.paths = vec![path.display().to_string()];
+        stale.fingerprint = Some(clv3000_security_use::FileFingerprint {
+            blake3: Some("0000".to_string()),
+            size: 999,
+            mtime_unix: 0,
+        });
+        let rep = report(vec![stale]);
+        let err = apply_action(0, FindingAction::Delete, Some(&rep), &mut config).unwrap_err();
+        assert!(err.contains("stale evidence"), "{err}");
+        assert!(path.exists(), "校验失败时不应删除文件");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn failed_attempt_keeps_previous_report_and_timeline() {
+        let state = &mut AiAuditState::new(Some(report(vec![finding()])));
+        state.apply_step(step_event(1, "done", "", "{}"));
+        state.apply_attempt_failed("boom".to_string());
+        assert_eq!(state.report.as_ref().unwrap().summary, "summary");
+        assert_eq!(state.last_attempt_notice.as_deref(), Some("boom"));
+        assert_eq!(state.steps.len(), 1, "失败后保留本次时间线");
+        assert!(!state.running);
+
+        // 完成时同样保留时间线，并清掉上一次失败提示。
+        let mut completed = report(vec![finding()]);
+        completed.summary = "fresh".to_string();
+        state.apply_report(completed);
+        assert_eq!(state.report.as_ref().unwrap().summary, "fresh");
+        assert!(state.last_attempt_notice.is_none());
+        assert_eq!(state.steps.len(), 1, "完成后不丢弃时间线");
     }
 }

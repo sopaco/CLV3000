@@ -18,7 +18,6 @@ use adk_rust::runner::Runner;
 use adk_rust::session::{CreateRequest, InMemorySessionService, SessionService};
 use futures::StreamExt;
 use serde_json::json;
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -37,8 +36,8 @@ pub struct AuditOptions {
 impl Default for AuditOptions {
     fn default() -> Self {
         Self {
-            max_tool_calls: 12,
-            timeout_secs: 420,
+            max_tool_calls: 20,
+            timeout_secs: 720,
             max_findings: 12,
             scan_file: None,
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -87,7 +86,7 @@ pub fn run_blocking(
         }
     };
 
-    runtime.block_on(async move {
+    let report = runtime.block_on(async move {
         run_async(
             config,
             environment,
@@ -97,7 +96,11 @@ pub fn run_blocking(
             started,
         )
         .await
-    })
+    });
+    // 卡在 spawn_blocking 的旧工具（如刚被取消的 ClamAV 扫描）可能还在收尾：
+    // 最多等 1 秒，别让 GUI 一直停在"运行中"。
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    report
 }
 
 async fn run_async(
@@ -115,11 +118,13 @@ async fn run_async(
         tool_calls: 0,
     }));
 
+    let hard_timeout_secs = options.timeout_secs.clamp(30, 3_600);
+    let hard_timeout = Duration::from_secs(hard_timeout_secs);
     let shared = Arc::new(AuditShared::new(
         options.max_tool_calls,
         options.max_findings,
         // 软截止：留出 25% 的时间让模型收尾并调用 report_findings。
-        Some(Instant::now() + Duration::from_secs(options.timeout_secs * 3 / 4)),
+        Some(Instant::now() + Duration::from_secs(hard_timeout_secs * 3 / 4)),
         progress.clone(),
         options.scan_file.clone(),
         options.cancelled.clone(),
@@ -154,13 +159,15 @@ async fn run_async(
             &environment,
             options.max_tool_calls,
             options.max_findings,
-            options.timeout_secs,
+            hard_timeout_secs,
             &baseline,
         ))
         .model(Arc::new(client))
-        // 每一步都可能调用工具；10 轮覆盖"验证快照 → 深挖进程/文件 → 收尾"，
-        // 同时把失控循环挡在预算之外。
-        .max_iterations(10)
+        // adk 的 max_iterations 按"模型调用次数"计数：每次调查工具占一轮，
+        // report_findings 本身占一轮，之后还要一轮自由文本收尾；再留 2 轮给
+        // 解析失败重试/收尾余量。预算 20 次调查 → 至少 24 轮，否则模型提交完
+        // 完整报告仍会因为第 25 次模型调用超过上限而被判失败。
+        .max_iterations(options.max_tool_calls.saturating_add(4) as u32)
         .tool_timeout(Duration::from_secs(120));
     for tool in tools::build_tools(shared.clone()) {
         builder = builder.tool(tool);
@@ -225,7 +232,7 @@ async fn run_async(
     // 会再开一条推理步骤，模型回复文本或下一个工具开始时收尾。
     shared.start_reasoning("Analyzing the system snapshot");
 
-    let timeout = Duration::from_secs(options.timeout_secs.clamp(30, 1_800));
+    let timeout = hard_timeout;
     // 取消要区分「事件流自然结束」与「用户取消」：只 break 循环会让 select 的
     // run 分支以 Ok 结束，被误判成 Completed（观察到的真实 bug）。
     const CANCELLED_SENTINEL: &str = "__clv3000_audit_cancelled__";
@@ -298,20 +305,25 @@ async fn run_async(
     let tool_calls = shared.tool_calls();
     let mut findings = finalize_findings(shared.findings(), &environment, options.max_findings);
     let model_summary = shared.summary();
-    let (status, summary, error) = match outcome {
-        RunOutcome::Completed(last_text) => {
-            let summary = if model_summary.trim().is_empty() {
-                if last_text.trim().is_empty() {
+    let reported = shared.reported();
+    let (tools_used, truncated_results) = shared.coverage();
+    let trail = shared.trail();
+    let (status, summary, error) = if reported {
+        // 模型已经调用过 report_findings：即使收尾文本阶段超时/迭代上限/连接断开，
+        // 结论也已完整提交，按 Completed 落库，不把完整报告误判为失败。
+        (
+            AuditStatus::Completed,
+            fallback_summary(&model_summary),
+            None,
+        )
+    } else {
+        match outcome {
+            RunOutcome::Completed(last_text) => {
+                let summary = if last_text.trim().is_empty() {
                     "The model finished without returning a summary.".to_string()
                 } else {
                     truncate(&last_text, 1_200)
-                }
-            } else {
-                model_summary
-            };
-            if shared.reported() {
-                (AuditStatus::Completed, summary, None)
-            } else {
+                };
                 // 流结束了但模型从没调用 report_findings：可能是推理端点提前
                 // 断开，也可能是模型只回了半句开场白。不能谎报"没有风险"。
                 (
@@ -323,36 +335,36 @@ async fn run_async(
                     ),
                 )
             }
+            RunOutcome::Cancelled => {
+                findings.clear();
+                (
+                    AuditStatus::Cancelled,
+                    "The audit was cancelled before it finished.".to_string(),
+                    None,
+                )
+            }
+            RunOutcome::Timeout => (
+                AuditStatus::Failed,
+                fallback_summary(&model_summary),
+                Some(format!(
+                    "The audit exceeded its {} second budget and was stopped.",
+                    timeout.as_secs()
+                )),
+            ),
+            RunOutcome::Failed(error) if error == CANCELLED_SENTINEL => {
+                findings.clear();
+                (
+                    AuditStatus::Cancelled,
+                    "The audit was cancelled before it finished.".to_string(),
+                    None,
+                )
+            }
+            RunOutcome::Failed(error) => (
+                AuditStatus::Failed,
+                fallback_summary(&model_summary),
+                Some(truncate(&error, 600)),
+            ),
         }
-        RunOutcome::Cancelled => {
-            findings.clear();
-            (
-                AuditStatus::Cancelled,
-                "The audit was cancelled before it finished.".to_string(),
-                None,
-            )
-        }
-        RunOutcome::Timeout => (
-            AuditStatus::Failed,
-            fallback_summary(&model_summary),
-            Some(format!(
-                "The audit exceeded its {} second budget and was stopped.",
-                timeout.as_secs()
-            )),
-        ),
-        RunOutcome::Failed(error) if error == CANCELLED_SENTINEL => {
-            findings.clear();
-            (
-                AuditStatus::Cancelled,
-                "The audit was cancelled before it finished.".to_string(),
-                None,
-            )
-        }
-        RunOutcome::Failed(error) => (
-            AuditStatus::Failed,
-            fallback_summary(&model_summary),
-            Some(truncate(&error, 600)),
-        ),
     };
 
     progress(AuditUpdate::Progress(AuditProgress {
@@ -375,6 +387,9 @@ async fn run_async(
         started_unix,
         finished_unix: unix_now(),
         error,
+        tools_used,
+        truncated_results,
+        trail,
     }
 }
 
@@ -405,7 +420,7 @@ fn finalize_findings(
             .ignored_paths
             .iter()
             .chain(environment.quarantined_paths.iter())
-            .any(|candidate| candidate == path)
+            .any(|candidate| crate::tools::util::same_path(candidate, path))
     };
 
     let mut out: Vec<Finding> = findings
@@ -418,17 +433,30 @@ fn finalize_findings(
             finding.action = SuggestedAction::None;
         }
         if finding.action.is_file_action() {
-            let single = finding.paths.len() == 1 && !finding.paths[0].trim().is_empty();
+            let single = finding.paths.len() == 1;
             if !single {
                 finding.action = SuggestedAction::None;
-            } else if finding.action == SuggestedAction::DeleteFile
-                && crate::tools::util::protected_from_delete(Path::new(&finding.paths[0]))
+            } else if let Some(absolute) =
+                crate::tools::util::explicit_absolute(&finding.paths[0])
             {
-                finding.action = SuggestedAction::QuarantineFile;
+                finding.paths[0] = absolute.display().to_string();
+                if crate::tools::util::protected_from_delete(&absolute) {
+                    // 系统目录不做自动处置：既不允许删除，也不降级成隔离
+                    // （隔离对系统文件同样是破坏性搬移）。
+                    finding.action = SuggestedAction::None;
+                } else {
+                    finding.fingerprint = crate::tools::file_fingerprint(&absolute);
+                    finding.observed_unix = unix_now();
+                }
+            } else {
+                // 相对路径按进程 CWD 解析可能命中意外文件，直接不提供动作。
+                finding.action = SuggestedAction::None;
             }
         }
         finding.ensure_id();
     }
+    // 路径规范化后再比对一次忽略/隔离表（`~/x` → `/home/u/x` 的情况）。
+    out.retain(|finding| !finding.paths.iter().any(|path| suppressed(path)));
     out.truncate(max_findings);
     out
 }
@@ -458,6 +486,9 @@ fn failed_report(
         started_unix,
         finished_unix: unix_now(),
         error: Some(error.to_string()),
+        tools_used: Vec::new(),
+        truncated_results: false,
+        trail: Vec::new(),
     }
 }
 
@@ -476,11 +507,9 @@ pub fn probe_blocking(config: AiEngineConfig, timeout_secs: u64) -> Result<Strin
 
 async fn probe_async(config: AiEngineConfig, timeout_secs: u64) -> Result<String, String> {
     let url = format!("{}/chat/completions", config.base_url);
+    // reqwest 默认代理策略：读取 HTTP(S)_PROXY / NO_PROXY 等环境变量（未启用
+    // system-proxy 特性，不读系统级代理设置），不再强制直连。
     let client = reqwest::Client::builder()
-        // 直连：不读系统代理，也不读 HTTP(S)_PROXY 环境变量。探测的目的是回答
-        // "这个推理端点本身能不能连上"，代理（哪怕是过期/失效的环境变量）不该
-        // 把结论搅浑。
-        .no_proxy()
         .timeout(Duration::from_secs(timeout_secs.clamp(5, 60)))
         .build()
         .map_err(|e| format!("cannot build HTTP client: {e}"))?;
@@ -490,8 +519,17 @@ async fn probe_async(config: AiEngineConfig, timeout_secs: u64) -> Result<String
         .bearer_auth(&config.api_key)
         .json(&json!({
             "model": config.model,
-            "messages": [{ "role": "user", "content": "Reply with OK." }],
-            "max_tokens": 16,
+            "messages": [{ "role": "user", "content": "Call the ping tool to confirm function calling works." }],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "ping",
+                    "description": "Connectivity check used by the AI Audit connection test.",
+                    "parameters": { "type": "object", "properties": {}, "additionalProperties": false }
+                }
+            }],
+            "tool_choice": { "type": "function", "function": { "name": "ping" } },
+            "max_tokens": 64,
         }))
         .send()
         .await
@@ -518,8 +556,21 @@ async fn probe_async(config: AiEngineConfig, timeout_secs: u64) -> Result<String
             truncate(&body, 400)
         ));
     }
+    let parsed: serde_json::Value = serde_json::from_str(&body)
+        .map_err(|e| format!("endpoint returned invalid JSON: {e}: {}", truncate(&body, 200)))?;
+    let tool_called = parsed
+        .pointer("/choices/0/message/tool_calls")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|calls| !calls.is_empty());
+    if !tool_called {
+        return Err(format!(
+            "model `{}` responded, but did not return a function call. AI Audit needs a \
+             model/gateway that supports OpenAI-style tools/function calling.",
+            config.model
+        ));
+    }
     Ok(format!(
-        "Connected successfully. Model `{}` responded.",
+        "Connected successfully. Model `{}` supports function calling.",
         config.model
     ))
 }
@@ -578,27 +629,44 @@ mod tests {
             pids: Vec::new(),
             recommendation: "quarantine".to_string(),
             action,
+            fingerprint: None,
+            observed_unix: 0,
         }
     }
 
     #[test]
-    fn finalize_drops_ignored_and_downgrades_system_delete() {
+    fn finalize_drops_ignored_and_clears_system_and_relative_actions() {
         let env = AuditEnvironment {
             ignored_paths: vec!["/tmp/ignored".to_string()],
             quarantined_paths: vec!["/tmp/gone".to_string()],
             ..Default::default()
         };
+        #[cfg(windows)]
+        let system_path = r"C:\Windows\System32\evil.exe";
+        #[cfg(not(windows))]
+        let system_path = "/usr/bin/x";
         let findings = vec![
             file_finding("/tmp/ignored", SuggestedAction::QuarantineFile),
             file_finding("/tmp/gone", SuggestedAction::DeleteFile),
-            file_finding("/usr/bin/x", SuggestedAction::DeleteFile),
+            file_finding(system_path, SuggestedAction::DeleteFile),
+            file_finding(system_path, SuggestedAction::QuarantineFile),
+            file_finding("relative/evil.sh", SuggestedAction::QuarantineFile),
             file_finding("/tmp/evil", SuggestedAction::QuarantineFile),
         ];
         let out = finalize_findings(findings, &env, 12);
-        assert_eq!(out.len(), 2, "{out:?}");
-        assert!(out.iter().all(|f| f.paths[0] != "/tmp/ignored"));
-        let system = out.iter().find(|f| f.paths[0] == "/usr/bin/x").unwrap();
-        assert_eq!(system.action, SuggestedAction::QuarantineFile);
+        assert!(
+            out.iter()
+                .all(|f| !matches!(f.paths[0].as_str(), "/tmp/ignored" | "/tmp/gone")),
+            "{out:?}"
+        );
+        let system: Vec<&Finding> = out.iter().filter(|f| f.paths[0] == system_path).collect();
+        assert_eq!(system.len(), 2);
+        assert!(system.iter().all(|f| f.action == SuggestedAction::None));
+        let relative = out
+            .iter()
+            .find(|f| f.paths[0] == "relative/evil.sh")
+            .unwrap();
+        assert_eq!(relative.action, SuggestedAction::None);
         let evil = out.iter().find(|f| f.paths[0] == "/tmp/evil").unwrap();
         assert_eq!(evil.action, SuggestedAction::QuarantineFile);
     }

@@ -22,8 +22,16 @@ pub use engine::{AuditOptions, probe_blocking, run_blocking};
 pub use shared::{ProgressFn, ScanFn};
 pub use types::{
     AiEngineConfig, AuditEnvironment, AuditProgress, AuditReport, AuditStatus, AuditStep,
-    AuditUpdate, Category, Finding, Severity, SuggestedAction,
+    AuditUpdate, Category, FileFingerprint, Finding, Severity, SuggestedAction,
 };
+
+/// 处置前重验：文件必须仍存在、且大小/修改时间/哈希与审计结束时一致。
+pub fn verify_file_fingerprint(
+    path: &std::path::Path,
+    expected: &FileFingerprint,
+) -> Result<(), String> {
+    tools::verify_file_fingerprint(path, expected)
+}
 
 /// GUI 侧处置前的最后一道保护：系统目录里的文件不允许「永久删除」建议
 /// （引擎已把模型给的 delete 降级为 quarantine，这里供上层再校验一次，

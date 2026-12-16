@@ -126,11 +126,38 @@ fn main() {
         ..Default::default()
     };
 
-    let _ = eframe::run_native(
+    if let Err(error) = eframe::run_native(
         "CLV3000",
         native_options,
         Box::new(move |cc| Ok(Box::new(app::App::new(&cc.egui_ctx, tray, initial)))),
-    );
+    ) {
+        report_startup_error(&error.to_string());
+        std::process::exit(1);
+    }
+}
+
+/// GUI 子系统下 eprintln 看不到：落一份启动错误日志并（Windows）弹原生错误框，
+/// 避免"一启动就静默退出"这种无从排查的现象。
+fn report_startup_error(error: &str) {
+    eprintln!("CLV3000 failed to start: {error}");
+    let dir = paths::app_data_dir();
+    paths::ensure_dir(&dir);
+    let log = dir.join("startup_error.log");
+    let _ = std::fs::write(&log, format!("CLV3000 failed to start: {error}\n"));
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+        use windows::core::HSTRING;
+        let text = HSTRING::from(format!(
+            "CLV3000 failed to start:\n{error}\n\nDetails written to:\n{}",
+            log.display()
+        ));
+        let caption = HSTRING::from("CLV3000");
+        // SAFETY: 窗口句柄传 None 归桌面所有；文字都是有效 HSTRING。
+        unsafe {
+            let _ = MessageBoxW(None, &text, &caption, MB_OK | MB_ICONERROR);
+        }
+    }
 }
 
 /// 决定 eframe 启动时的初始模式。

@@ -123,7 +123,7 @@ impl AppCore {
         if let Some(kind) = self.auto_scan.poll(&self.config) {
             self.start_auto_scan(kind, &mut toasts);
         }
-        self.poll_ai(ctx);
+        self.poll_ai(ctx, &mut toasts);
         toasts
     }
 
@@ -243,14 +243,17 @@ impl AppCore {
             );
         };
         let environment = self.ai_environment();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let scan_cancel = cancelled.clone();
         let options = AuditOptions {
             // 模型可能并行调用多个工具，预算是"软上限"：超出的调用会收到错误并
-            // 被要求立即 report_findings，不会无限消耗端点。
-            max_tool_calls: 10,
+            // 被要求立即 report_findings，不会无限消耗端点。`report_findings`
+            // 不占预算，也不计入 `tool_calls`。
+            max_tool_calls: 20,
             timeout_secs: self.config.ai.timeout_secs(),
             max_findings: 12,
-            scan_file: Some(clamav_scan_callback()),
-            cancelled: Arc::new(AtomicBool::new(false)),
+            scan_file: Some(clamav_scan_callback(scan_cancel)),
+            cancelled,
         };
         let cancel = options.cancelled.clone();
         let (progress_tx, progress_rx) = channel();
@@ -270,6 +273,7 @@ impl AppCore {
         self.ai_result_rx = Some(result_rx);
         self.ai_cancel = Some(cancel);
         self.ai.reset_steps();
+        self.ai.last_attempt_notice = None;
         self.ai.running = true;
         self.ai.started_at = Some(std::time::Instant::now());
         self.ai.progress = AuditProgress {
@@ -313,7 +317,7 @@ impl AppCore {
     }
 
     /// 排空 AI 审计进度/结果与设置页探测结果。报告落盘在这里完成。
-    fn poll_ai(&mut self, ctx: &egui::Context) {
+    fn poll_ai(&mut self, ctx: &egui::Context, toasts: &mut Vec<String>) {
         if let Some(rx) = &self.ai_progress_rx {
             let mut events = Vec::new();
             while let Ok(event) = rx.try_recv() {
@@ -332,17 +336,39 @@ impl AppCore {
                     self.ai_result_rx = None;
                     self.ai_progress_rx = None;
                     self.ai_cancel = None;
-                    self.config.last_ai_audit = Some(report.clone());
-                    self.config.save();
-                    self.ai.apply_report(report);
+                    if report.status == clv3000_security_use::AuditStatus::Completed {
+                        // 只有完成的审计才覆盖上一份好报告。
+                        self.config.last_ai_audit = Some(report.clone());
+                        self.config.save();
+                        self.ai.apply_report(report);
+                    } else {
+                        // 失败/取消保留上一份完成报告，并在页面顶部提示本次原因。
+                        let notice = match report.status {
+                            clv3000_security_use::AuditStatus::Cancelled => {
+                                "The audit was cancelled. The previous completed report is unchanged."
+                                    .to_string()
+                            }
+                            _ => format!(
+                                "The last audit attempt failed ({}). The previous completed report is unchanged.",
+                                report
+                                    .error
+                                    .as_deref()
+                                    .unwrap_or("no error detail was returned")
+                            ),
+                        };
+                        toasts.push(notice.clone());
+                        self.ai.apply_attempt_failed(notice);
+                    }
                 }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
                     self.ai_result_rx = None;
                     self.ai_progress_rx = None;
                     self.ai_cancel = None;
-                    self.ai.running = false;
-                    self.ai.started_at = None;
+                    let notice = "The AI audit thread stopped unexpectedly. The previous completed report is unchanged."
+                        .to_string();
+                    toasts.push(notice.clone());
+                    self.ai.apply_attempt_failed(notice);
                 }
             }
         }
@@ -380,6 +406,7 @@ impl AppCore {
             .ignored
             .iter()
             .map(|entry| entry.path.clone())
+            .chain(self.config.ai_ignored.iter().map(|entry| entry.path.clone()))
             .collect();
         ignored_paths.sort();
         ignored_paths.dedup();
@@ -419,22 +446,47 @@ impl AppCore {
             last_scan,
             ignored_paths,
             quarantined_paths,
-            recent_realtime: Vec::new(),
         }
     }
 }
 
 /// 给 AI 的 ClamAV 单文件扫描回调：复用本进程的扫描引擎，与按需扫描保持
 /// 同一套错误口径。
-fn clamav_scan_callback() -> ScanFn {
-    Arc::new(|path: &std::path::Path| {
+///
+/// 取消标记与审计共用：用户点 Cancel 后 watchdog 会杀掉在跑的 clamscan 子进程，
+/// 回调也会尽快返回错误，避免审计线程在 `spawn_blocking` 上卡到病毒库加载完。
+fn clamav_scan_callback(cancelled: Arc<AtomicBool>) -> ScanFn {
+    Arc::new(move |path: &std::path::Path| {
+        if cancelled.load(Ordering::SeqCst) {
+            return Err("scan cancelled by the user".to_string());
+        }
         let (tx, rx) = channel();
         let cancel = crate::scan::new_cancel_flag();
+        // 把审计取消标记接到 scan engine 的取消标记上：扫描线程/watchdog 轮询
+        // 同一个 flag，取消时 kill clamscan。
+        let cancel_for_scan = cancel.clone();
+        let audit_cancel = cancelled.clone();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_for_watcher = done.clone();
+        let watcher = std::thread::spawn(move || {
+            while !done_for_watcher.load(Ordering::SeqCst) {
+                if audit_cancel.load(Ordering::SeqCst) {
+                    cancel_for_scan.store(true, Ordering::SeqCst);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
         crate::scan::engine::run(
             crate::scan::PathSource::InMemory(vec![path.to_path_buf()]),
             tx,
             cancel,
         );
+        done.store(true, Ordering::SeqCst);
+        let _ = watcher.join();
+        if cancelled.load(Ordering::SeqCst) {
+            return Err("scan cancelled by the user".to_string());
+        }
         let mut infected = None;
         let mut error = None;
         let mut saw_result = false;

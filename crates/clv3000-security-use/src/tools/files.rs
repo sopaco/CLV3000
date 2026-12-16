@@ -7,6 +7,8 @@ use crate::tools::util::{
     absolute_path as absolute, arg_bool, arg_str, arg_u64, error, home_dir, protected_from_delete,
     sanitize, temp_dirs, text_read_allowed, truncate, under_any,
 };
+use crate::tools::redact::{is_credential_path, redact_text};
+use crate::types::FileFingerprint;
 use serde_json::{Value, json};
 use std::fs::{self, File};
 use std::io::Read;
@@ -65,6 +67,7 @@ fn is_executable(path: &Path, meta: &fs::Metadata) -> bool {
     }
     #[cfg(not(unix))]
     {
+        let _ = meta;
         has_ext(path, &EXEC_EXTS)
     }
 }
@@ -132,9 +135,12 @@ fn recent_roots() -> Vec<String> {
 
 /// 深度受限的目录遍历。`visit` 返回 `false` 表示停止。
 ///
+/// 返回 `true` 表示达到 `max_entries` 上限、遍历被截断（调用方要把"看不全"
+/// 报给上层，不能把"没找到"当成"不存在"）。
+///
 /// 用 `DirEntry::file_type()`（不跟随符号链接）判断目录：否则临时目录里一个
 /// 指向 `/` 的链接就能把遍历带出允许根目录，变成整盘扫描。
-fn walk_files(root: &Path, max_depth: usize, max_entries: usize, mut visit: impl FnMut(&Path)) {
+fn walk_files(root: &Path, max_depth: usize, max_entries: usize, mut visit: impl FnMut(&Path)) -> bool {
     let mut stack = vec![(root.to_path_buf(), 0usize)];
     let mut seen = 0usize;
     while let Some((dir, depth)) = stack.pop() {
@@ -144,7 +150,7 @@ fn walk_files(root: &Path, max_depth: usize, max_entries: usize, mut visit: impl
         for entry in list.filter_map(Result::ok) {
             seen += 1;
             if seen > max_entries {
-                return;
+                return true;
             }
             let Ok(file_type) = entry.file_type() else {
                 continue;
@@ -161,6 +167,7 @@ fn walk_files(root: &Path, max_depth: usize, max_entries: usize, mut visit: impl
             }
         }
     }
+    false
 }
 
 /// `inspect_file` 的读取范围：拒绝凭据/密钥与系统伪文件。
@@ -237,7 +244,7 @@ pub(crate) fn list_recent_files(args: &Value) -> Value {
 
     let mut found: Vec<(i64, Value)> = Vec::new();
     let mut total = 0usize;
-    walk_files(&root, 3, 6_000, |path| {
+    let walk_truncated = walk_files(&root, 3, 6_000, |path| {
         let Ok(meta) = fs::symlink_metadata(path) else {
             return;
         };
@@ -285,6 +292,7 @@ pub(crate) fn list_recent_files(args: &Value) -> Value {
         "total_recent": total,
         "returned": rows.len(),
         "truncated": total > rows.len(),
+        "walk_truncated": walk_truncated,
         "files": rows,
     })
 }
@@ -332,8 +340,12 @@ pub(crate) fn inspect_file(args: &Value) -> Value {
         (None, None)
     };
 
-    let preview = if meta.is_file() && meta.len() <= 2 * 1024 * 1024 {
-        readable_strings(&path, 4_096)
+    // 凭据/密钥载体只回元数据（权限、大小、时间、哈希），内容一律不出本机。
+    let credential_material = is_credential_path(&path.to_string_lossy());
+    let preview = if credential_material {
+        String::new()
+    } else if meta.is_file() && meta.len() <= 2 * 1024 * 1024 {
+        redact_text(&readable_strings(&path, 4_096))
     } else {
         String::new()
     };
@@ -379,8 +391,53 @@ pub(crate) fn inspect_file(args: &Value) -> Value {
         "blake3": digest,
         "hash_note": digest_note,
         "delete_protected": protected_from_delete(&path),
+        "credential_material": credential_material,
         "string_preview": preview,
     })
+}
+
+/// 给处置前校验用的文件指纹（大小 + mtime + BLAKE3）。
+pub(crate) fn file_fingerprint(path: &Path) -> Option<FileFingerprint> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let (blake3, _) = hash_file(path, meta.len());
+    Some(FileFingerprint {
+        blake3,
+        size: meta.len(),
+        mtime_unix: mtime_unix(&meta),
+    })
+}
+
+/// 处置前重验：文件必须仍存在、且大小/修改时间/哈希与审计结束时一致。
+pub(crate) fn verify_file_fingerprint(
+    path: &Path,
+    expected: &FileFingerprint,
+) -> Result<(), String> {
+    let meta = fs::metadata(path)
+        .map_err(|e| format!("file {} is no longer accessible: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is no longer a regular file", path.display()));
+    }
+    let size = meta.len();
+    let mtime = mtime_unix(&meta);
+    if size != expected.size || mtime != expected.mtime_unix {
+        return Err(format!(
+            "{} changed since the audit (size/mtime differ). Run the audit again before acting.",
+            path.display()
+        ));
+    }
+    if let Some(expected_hash) = &expected.blake3 {
+        let (current, _) = hash_file(path, size);
+        if current.as_deref() != Some(expected_hash.as_str()) {
+            return Err(format!(
+                "{} changed since the audit (content hash differs). Run the audit again before acting.",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// BLAKE3：超过 64 MiB 只哈希前 8 MiB 并注明，避免一次工具调用把审计拖住。
@@ -448,7 +505,7 @@ fn readable_strings(path: &Path, max_bytes: usize) -> String {
     if run.len() >= 4 {
         out.push_str(&run);
     }
-    truncate(&sanitize(out.trim()), 600)
+    truncate(&sanitize(&redact_text(out.trim())), 600)
 }
 
 pub(crate) fn read_text_file(args: &Value) -> Value {
@@ -459,6 +516,13 @@ pub(crate) fn read_text_file(args: &Value) -> Value {
         return error("invalid path");
     };
     let resolved = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+    if is_credential_path(&resolved.to_string_lossy()) {
+        return error(format!(
+            "{} holds credential or key material; its content is not sent to the model \
+             (inspect_file can still return metadata and permissions)",
+            path.display()
+        ));
+    }
     if !text_read_allowed(&resolved) {
         return error(format!(
             "{} is outside the readable audit surface (system config, logs, startup \
@@ -488,7 +552,7 @@ pub(crate) fn read_text_file(args: &Value) -> Value {
         .unwrap_or(0);
     let truncated = data.len() > max_bytes;
     data.truncate(max_bytes);
-    let text = String::from_utf8_lossy(&data).to_string();
+    let text = redact_text(&String::from_utf8_lossy(&data));
     json!({
         "path": path.display().to_string(),
         "bytes_read": read.min(max_bytes),
@@ -521,11 +585,12 @@ pub(crate) fn list_special_files(args: &Value) -> Value {
 
     let mut rows = Vec::new();
     let mut total = 0usize;
+    let mut walk_truncated = false;
     for root in roots {
         if !root.is_dir() {
             continue;
         }
-        walk_files(&root, 3, 20_000, |path| {
+        if walk_files(&root, 3, 20_000, |path| {
             let Ok(meta) = fs::symlink_metadata(path) else {
                 return;
             };
@@ -578,10 +643,18 @@ pub(crate) fn list_special_files(args: &Value) -> Value {
                     "size": meta.len(),
                 }));
             }
-        });
+        }) {
+            walk_truncated = true;
+        }
     }
 
-    json!({ "total": total, "returned": rows.len(), "truncated": total > rows.len(), "files": rows })
+    json!({
+        "total": total,
+        "returned": rows.len(),
+        "truncated": total > rows.len(),
+        "walk_truncated": walk_truncated,
+        "files": rows
+    })
 }
 
 fn default_special_roots() -> Vec<PathBuf> {
@@ -647,5 +720,51 @@ mod tests {
             "/private/tmp"
         ));
         assert!(!crate::tools::util::under(Path::new("/tmpfoo"), "/tmp"));
+    }
+
+    #[test]
+    fn credential_files_expose_metadata_but_not_content() {
+        let root = std::env::temp_dir().join(format!(
+            "clv3000_cred_test_{}_{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let dir = root.join(".aws");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("credentials");
+        fs::write(
+            &file,
+            "[default]\naws_access_key_id = AKIAIOSFODNN7EXAMPLE\naws_secret_access_key = super-secret-value\n",
+        )
+        .unwrap();
+
+        let value = inspect_file(&json!({"path": file.display().to_string()}));
+        assert_eq!(value["credential_material"], true);
+        assert_eq!(value["string_preview"], "");
+        assert!(value["size"].as_u64().unwrap() > 0);
+        assert!(value.get("error").is_none(), "{value}");
+
+        let read = read_text_file(&json!({"path": file.display().to_string()}));
+        assert!(
+            read.get("error")
+                .and_then(Value::as_str)
+                .is_some_and(|e| e.contains("credential")),
+            "{read}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fingerprint_detects_file_changes() {
+        let root = std::env::temp_dir();
+        let file = root.join(format!("clv3000_fp_test_{}.txt", std::process::id()));
+        fs::write(&file, b"hello world").unwrap();
+        let fp = file_fingerprint(&file).expect("fingerprint");
+        assert!(verify_file_fingerprint(&file, &fp).is_ok());
+
+        fs::write(&file, b"tampered").unwrap();
+        let err = verify_file_fingerprint(&file, &fp).unwrap_err();
+        assert!(err.contains("changed"), "{err}");
+        let _ = fs::remove_file(&file);
     }
 }

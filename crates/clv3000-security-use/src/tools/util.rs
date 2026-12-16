@@ -90,6 +90,41 @@ pub(crate) fn under_any(candidate: &Path, roots: &[String]) -> bool {
     roots.iter().any(|root| under(candidate, root))
 }
 
+/// 跨平台"绝对路径"判定：Unix 以 `/` 开头；Windows 盘符/UNC 绝对路径，另外接受
+/// 以 `/` 或 `\` 开头的根路径（模型常给 `/tmp/x` 这类写法）。
+pub(crate) fn is_absolute_audit_path(path: &str) -> bool {
+    let p = path.trim();
+    if p.is_empty() {
+        return false;
+    }
+    p.starts_with('/') || p.starts_with('\\') || Path::new(p).is_absolute()
+}
+
+/// 文件动作允许的路径：只接受显式绝对路径（`~`/`~/` 会展开到家目录），
+/// 绝不按进程 CWD 解析相对路径。
+pub(crate) fn explicit_absolute(path: &str) -> Option<PathBuf> {
+    let path = path.trim();
+    if path.is_empty() || path.contains('\0') {
+        return None;
+    }
+    if path == "~" || path.starts_with("~/") || path.starts_with("~\\") {
+        let home = home_dir()?;
+        let rest = path.trim_start_matches('~').trim_start_matches(['/', '\\']);
+        return Some(if rest.is_empty() { home } else { home.join(rest) });
+    }
+    if is_absolute_audit_path(path) {
+        return Some(PathBuf::from(path));
+    }
+    None
+}
+
+/// 路径字符串规范化比较（Windows/macOS 大小写与分隔符不敏感，忽略末尾分隔符）。
+pub(crate) fn same_path(a: &str, b: &str) -> bool {
+    let a = norm(a.trim());
+    let b = norm(b.trim());
+    a.trim_end_matches(['/', '\\']) == b.trim_end_matches(['/', '\\'])
+}
+
 /// 把用户/模型给的路径规范成绝对路径，不做 canonicalize（避免符号链接被解析到
 /// 意外位置后绕过策略判断）。支持 `~` / `~/` 前缀（AI 模型经常这样写家目录）。
 pub(crate) fn absolute_path(path: &str) -> Result<PathBuf, String> {
@@ -235,8 +270,11 @@ pub(crate) fn text_read_allowed(path: &Path) -> bool {
     }
 }
 
-/// 密钥/凭据类文件：审计不需要它们，一旦被提示注入诱导读取就会外泄。
+/// 密钥/凭据类文件：审计不需要它们的内容，一旦被读取就会外泄。
 fn is_secret_material(s: &str) -> bool {
+    if super::redact::is_credential_path(s) {
+        return true;
+    }
     const DENY_FRAGMENTS: [&str; 9] = [
         "/etc/shadow",
         "/etc/master.passwd",

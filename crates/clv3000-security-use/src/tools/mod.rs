@@ -10,7 +10,10 @@ mod files;
 mod network;
 mod persist;
 mod processes;
+pub(crate) mod redact;
 pub(crate) mod util;
+
+pub(crate) use files::{file_fingerprint, verify_file_fingerprint};
 
 use crate::shared::AuditShared;
 use crate::types::{AuditStep, AuditUpdate, Category, Finding, Severity, SuggestedAction};
@@ -94,7 +97,11 @@ impl Tool for SecurityTool {
         let handler = self.handler;
         let shared_for_handler = shared.clone();
         let joined = tokio::task::spawn_blocking(move || handler(&shared_for_handler, args)).await;
-        let output = joined.unwrap_or_else(|e| error(format!("tool panicked: {e}")));
+        let mut output = joined.unwrap_or_else(|e| error(format!("tool panicked: {e}")));
+        // 唯一出口脱敏：所有工具结果（不论直接回给模型还是写进 UI 步骤）都先过
+        // 敏感数据替换，避免任何工具漏掉某类密钥。
+        redact::redact_value(&mut output);
+        shared.record_output(self.name, &output);
         let failed = output.get("error").is_some();
         shared.emit_step(AuditStep {
             id: step_id,
@@ -383,7 +390,7 @@ pub(crate) fn baseline_snapshot() -> String {
         "recent_executables_in_temp": recent_executables,
     });
     let encoded = serde_json::to_string(&snapshot).unwrap_or_default();
-    truncate(&encoded, 4_500)
+    truncate(&redact::redact_text(&encoded), 4_500)
 }
 
 /// 给步骤列表用的语义化标签：用户不展开也能看出"现在在干什么"。
@@ -429,7 +436,7 @@ fn describe_tool(name: &str, args: &Value) -> String {
 fn render_json(value: &Value) -> String {
     const STEP_TEXT_LIMIT: usize = 1_600;
     let raw = serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
-    truncate(&sanitize(&raw), STEP_TEXT_LIMIT)
+    truncate(&sanitize(&redact::redact_text(&raw)), STEP_TEXT_LIMIT)
 }
 
 fn system_overview(shared: &AuditShared, _args: Value) -> Value {
@@ -540,14 +547,19 @@ fn parse_finding(value: &Value) -> Result<Finding, String> {
         .get("title")
         .and_then(Value::as_str)
         .map(sanitize)
+        .map(|s| redact::redact_text(&s))
         .filter(|s| !s.trim().is_empty())
         .ok_or("title is required")?;
     let detail = value
         .get("detail")
         .and_then(Value::as_str)
         .map(sanitize)
+        .map(|s| redact::redact_text(&s))
         .unwrap_or_default();
-    let evidence = string_list(value.get("evidence"), 8, 400);
+    let evidence = string_list(value.get("evidence"), 8, 400)
+        .into_iter()
+        .map(|item| redact::redact_text(&item))
+        .collect();
     let paths = string_list(value.get("paths"), 6, 512);
     let pids = value
         .get("pids")
@@ -564,6 +576,7 @@ fn parse_finding(value: &Value) -> Result<Finding, String> {
         .get("recommendation")
         .and_then(Value::as_str)
         .map(sanitize)
+        .map(|s| redact::redact_text(&s))
         .unwrap_or_default();
     let action = parse_action(
         value
@@ -583,6 +596,8 @@ fn parse_finding(value: &Value) -> Result<Finding, String> {
         pids,
         recommendation: truncate(&recommendation, 600),
         action,
+        fingerprint: None,
+        observed_unix: 0,
     })
 }
 
@@ -629,5 +644,125 @@ fn parse_action(raw: &str) -> SuggestedAction {
         "delete" | "delete_file" | "remove" => SuggestedAction::DeleteFile,
         "ignore" | "ignore_path" | "ignore_file" => SuggestedAction::IgnorePath,
         _ => SuggestedAction::None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::{AuditShared, ProgressFn};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    fn shared() -> Arc<AuditShared> {
+        let progress: ProgressFn = Arc::new(|_| {});
+        Arc::new(AuditShared::new(
+            20,
+            12,
+            None,
+            progress,
+            None,
+            Arc::new(AtomicBool::new(false)),
+        ))
+    }
+
+    #[test]
+    fn parse_enums_accept_aliases_and_reject_unknown() {
+        assert_eq!(parse_severity("Critical").unwrap(), Severity::Critical);
+        assert_eq!(parse_severity("moderate").unwrap(), Severity::Medium);
+        assert_eq!(parse_severity("informational").unwrap(), Severity::Info);
+        assert!(parse_severity("urgent").is_err());
+
+        assert_eq!(parse_category("autorun").unwrap(), Category::Persistence);
+        assert_eq!(parse_category("configuration").unwrap(), Category::Config);
+        assert!(parse_category("kernel").is_err());
+
+        assert_eq!(parse_action("quarantine"), SuggestedAction::QuarantineFile);
+        assert_eq!(parse_action("DELETE"), SuggestedAction::DeleteFile);
+        assert_eq!(parse_action("ignore_path"), SuggestedAction::IgnorePath);
+        assert_eq!(parse_action("whatever"), SuggestedAction::None);
+    }
+
+    #[test]
+    fn parse_finding_redacts_secrets_and_defaults_optional_fields() {
+        let raw = json!({
+            "severity": "high",
+            "category": "file",
+            "title": "Script uses token=abc123456789",
+            "detail": "contains AWS key AKIAIOSFODNN7EXAMPLE",
+            "evidence": ["Authorization: Bearer abcdefghijklmnopqrstuvwx"],
+            "paths": ["/tmp/x"],
+            "recommendation": "password=hunter2 should be rotated"
+        });
+        let finding = parse_finding(&raw).unwrap();
+        assert!(!finding.title.contains("abc123456789"));
+        assert!(!finding.detail.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(!finding.evidence[0].contains("abcdefghijklmnopqrstuvwx"));
+        assert!(!finding.recommendation.contains("hunter2"));
+        assert!(finding.fingerprint.is_none());
+        assert_eq!(finding.observed_unix, 0);
+        assert_eq!(finding.pids.len(), 0);
+    }
+
+    #[test]
+    fn report_findings_records_valid_payload_and_reports_bad_items() {
+        let shared = shared();
+        let bad = json!({
+            "summary": "done",
+            "findings": [
+                { "severity": "high", "category": "file", "title": "ok", "detail": "d" },
+                { "severity": "banana", "category": "file", "title": "bad", "detail": "d" }
+            ]
+        });
+        let out = report_findings(&shared, bad);
+        assert!(out.get("error").is_some());
+        assert!(out.get("problems").is_some());
+        assert!(!shared.reported());
+
+        let good = json!({
+            "summary": "one suspicious script",
+            "findings": [{
+                "severity": "HIGH",
+                "category": "File",
+                "title": "Dropper in temp",
+                "detail": "recent executable",
+                "paths": ["/tmp/dropper.sh"],
+                "action": "quarantine"
+            }]
+        });
+        let out = report_findings(&shared, good);
+        assert_eq!(out["recorded"], 1);
+        assert!(shared.reported());
+        assert_eq!(shared.summary(), "one suspicious script");
+        let findings = shared.findings();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].action, SuggestedAction::QuarantineFile);
+    }
+
+    #[test]
+    fn describe_tool_labels_include_key_arguments() {
+        assert_eq!(
+            describe_tool("inspect_file", &json!({"path": "/tmp/a.sh"})),
+            "Inspecting file /tmp/a.sh"
+        );
+        assert_eq!(
+            describe_tool("inspect_process", &json!({"pid": 4242})),
+            "Inspecting process 4242"
+        );
+        assert_eq!(
+            describe_tool("list_processes", &json!({"name_contains": "curl"})),
+            "Listing processes matching \"curl\""
+        );
+    }
+
+    #[test]
+    fn render_json_redacts_and_truncates() {
+        let value = json!({
+            "cmdline": "app --password supersecret",
+            "long": "x".repeat(4000)
+        });
+        let rendered = render_json(&value);
+        assert!(!rendered.contains("supersecret"));
+        assert!(rendered.chars().count() <= 1_601);
     }
 }

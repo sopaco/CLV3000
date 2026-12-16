@@ -57,6 +57,7 @@ fn normalize_tcp_state(raw: &str) -> String {
 }
 
 /// 把 `127.0.0.1.8080` / `::1.8080` / `*.5353` 这类 netstat 形式转成 `addr:port`。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn normalize_netstat_addr(raw: &str) -> String {
     if raw == "*.*" || raw == "*:*" {
         return raw.replace('.', ":").to_string();
@@ -116,6 +117,7 @@ fn parse_netstat_windows(text: &str) -> Vec<RawConn> {
 }
 
 /// 解析 `lsof -nP -iTCP -iUDP`（macOS）输出。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn parse_lsof_output(text: &str) -> Vec<RawConn> {
     let mut out = Vec::new();
     for line in text.lines().skip(1) {
@@ -175,6 +177,7 @@ fn parse_lsof_output(text: &str) -> Vec<RawConn> {
 }
 
 /// 解析 `netstat -an`（macOS）输出（无 pid）。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn parse_netstat_macos(text: &str) -> Vec<RawConn> {
     let mut out = Vec::new();
     for line in text.lines() {

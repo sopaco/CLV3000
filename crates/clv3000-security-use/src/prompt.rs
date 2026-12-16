@@ -51,9 +51,10 @@ pub(crate) fn system_instruction(
             a concrete absolute path you inspected. For processes, network, persistence and \
             config findings set action to 'none' — the GUI will not offer destructive actions \
             for them.\n\
-         5. Never suggest deleting anything under system directories (on macOS: /System, /usr, \
-            /bin, /sbin, /Library, /Applications, /etc; on Windows: the Windows, Program Files \
-            and ProgramData folders); prefer quarantine for those paths.\n\
+         5. Never suggest 'quarantine_file' or 'delete_file' for paths under system directories \
+            (on macOS: /System, /usr, /bin, /sbin, /Library, /Applications, /etc; on Windows: \
+            the Windows, Program Files and ProgramData folders). For those paths set action \
+            to 'none' and explain that the user should inspect them manually.\n\
          6. Do not speculate about the user's identity or data. Do not include secrets in \
             evidence; SSH keys are only shown as type/comment.\n\
          7. If everything looks normal, report zero findings and say so in the summary. Do not \
@@ -63,9 +64,11 @@ pub(crate) fn system_instruction(
     );
     out.push_str(&format!(
         "\nBUDGET: at most {max_calls} tool calls, at most {max_findings} findings, and about \
-         {timeout_secs} seconds of total wall-clock time. Prefer 8–12 well-chosen calls over a \
-         full sweep. When the budget is exhausted, stop investigating and call report_findings \
-         immediately.\n\n"
+         {timeout_secs} seconds of total wall-clock time. The machine context below is only a \
+         starting reference: investigate autonomously and use as many calls as the evidence \
+         warrants — dig deeper into suspicious places instead of stopping early, but stop once \
+         the picture is clear and do not repeat identical calls. When the budget is exhausted, \
+         stop investigating and call report_findings immediately.\n\n"
     ));
     out.push_str("SEVERITY RUBRIC:\n");
     for severity in Severity::ALL {

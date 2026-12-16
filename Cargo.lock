@@ -804,6 +804,7 @@ dependencies = [
  "adk-rust",
  "blake3",
  "futures",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",
