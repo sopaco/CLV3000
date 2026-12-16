@@ -41,9 +41,10 @@ container (`core/mod.rs`), with page renderers in `pages/` and a settings page i
    The AI tab edits endpoint settings in a draft with an explicit Save and a "Test connection"
    probe; the last tab is read-only: application and ClamAV versions, system specifications and
    project links, with the whole brand card and each link row opening a URL.
-5. **AI Audit page** — `ai_audit_page` renders run/cancel controls, progress phases and
-   severity-ordered finding cards, opening a configuration guide when no endpoint is set and a
-   confirmation modal before any quarantine, delete or ignore action.
+5. **AI Audit page** — `ai_audit_page` renders run/cancel controls, a spinner progress card with
+   an expandable activity timeline of tool/reasoning steps, and severity-ordered finding cards;
+   reports display coverage notes, and a configuration guide appears when no endpoint is set,
+   with a confirmation modal before any quarantine, delete or ignore action.
 6. **Forwarded-request handling** — `app/events.rs` consumes `--scan-path` requests pushed
    by the single-instance socket and opens the scan page for that target.
 7. **Realtime mirroring** — the GUI renders `RealtimeSnapshot` values but never owns the
@@ -66,9 +67,9 @@ that mutate the slice of state they are handed.
 | `apply_scan_event` | `src/app/core/scan_state.rs` | Pure reducer from `ScanEvent` to UI state |
 | `SettingsState` / `SettingsTab` | `src/app/core/settings_state.rs` | Settings tab selection, pending picker, confirmation dialog |
 | `RealtimeView` | `src/realtime_view.rs` | Read-only snapshot of real-time status for display |
-| `AiAuditState` / `FindingAction` | `src/app/core/ai.rs` | AI page progress/report state and confirmed dispositions |
+| `AiAuditState` / `FindingAction` | `src/app/core/ai.rs` | AI page progress/report state, activity timeline and confirmed dispositions |
 | `dashboard_page` | `src/app/pages/dashboard.rs` | Hero status, quick/full scan actions, recent activity |
-| `ai_audit_page` / `ai_audit_ui` | `src/app/pages/ai_audit.rs` | Run/cancel, progress, finding cards, guide and confirmation dialogs |
+| `ai_audit_page` / `ai_audit_ui` | `src/app/pages/ai_audit.rs` | Run/cancel, spinner + expandable activity timeline, finding cards, coverage notes, guide and confirmation dialogs |
 | `scan_page` | `src/app/pages/scan.rs` | Progress ring, threat list, auto-handled summary, threat modal |
 | `history_page` | `src/app/pages/history.rs` | Scan and real-time detection history tabs |
 | `chrome` | `src/app/chrome.rs` | Borderless title bar, nav rail (including the AI Audit spark icon), resource strip, resize grips, clickable version label that jumps to Settings → About |
@@ -178,9 +179,11 @@ own config directory, not privileged system state.
 
 **In the AI Audit workflow**, the GUI is the initiator, progress renderer and action
 confirmer. It sends `Request::StartAiAudit`, reduces `AgentEvent::AiAudit` through
-`AiAuditState::apply_progress`, renders the report from `AiAuditFinished`, and on a confirmed
-finding calls `AppCore::run_ai_action` → `core/ai.rs::apply_action` to quarantine, delete or
-ignore the path and re-sync the report from config.
+`AiAuditState::apply_progress`, renders the spinner and expandable timeline of `AuditStep`
+entries before the report arrives, renders the report and its coverage notes from
+`AiAuditFinished`, and on a confirmed finding calls `AppCore::run_ai_action` →
+`core/ai.rs::apply_action` to quarantine, delete or ignore the path and re-sync the report
+from config.
 
 ---
 
