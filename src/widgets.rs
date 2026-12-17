@@ -599,10 +599,10 @@ pub fn bold_label_nudged(
 /// 这里几层就够用，调用者要记得留够画布空间（半径 + 光晕扩散量），别被裁掉。
 pub fn paint_glow(painter: &egui::Painter, center: Pos2, radius: f32, color: Color32) {
     const LAYERS: i32 = 6;
-    const SPREAD: f32 = 0.6; // 光晕最外层比本体半径多出的比例
-    // 最内层（最浓）的透明度：故意压低避免糊成一片，但要肉眼可辨——
-    // 旧值 16 实测几乎看不见，等于白画（2026-10 评审）。
-    const MAX_ALPHA: u8 = 24;
+    const SPREAD: f32 = 0.5; // 光晕最外层比本体半径多出的比例
+    // 最内层（最浓）的透明度：保留可辨识的柔和光晕，但不再像霓虹灯。
+    // 状态主要靠圆环与图形表达，光晕只做氛围。
+    const MAX_ALPHA: u8 = 16;
 
     for i in (0..LAYERS).rev() {
         let t = i as f32 / LAYERS as f32; // 0 = 贴着本体，1 = 光晕最外圈
@@ -934,6 +934,8 @@ pub(crate) fn pill_button_tone(ui: &mut Ui, label: &str, filled: bool, tone: Pil
     let text_color = match (tone, filled) {
         (PillTone::Danger | PillTone::Primary, true) => Color32::WHITE,
         (PillTone::Neutral, true) => colors::TEXT_PRIMARY,
+        // 危险动作的描边形态用红色文字，明确"这是删除类操作"，但默认不填满。
+        (PillTone::Danger, false) => colors::RED,
         (_, false) => colors::TEXT_SECONDARY,
     };
     let font_id = FontId::proportional(13.0);
@@ -1107,11 +1109,18 @@ pub fn tab_button(ui: &mut Ui, label: &str, active: bool) -> bool {
     } else {
         Color32::TRANSPARENT
     };
+    // 选中态靠底色 + 蓝色描边强调；未选中态去掉描边，只保留 hover 底色，
+    // 一排 tab 不再像一排互相挨着的按钮，视觉噪音更低。
+    let stroke = if active {
+        Stroke::new(1.0, colors::ACCENT_BLUE)
+    } else {
+        Stroke::NONE
+    };
     let shape = egui::epaint::RectShape::new(
         bg_rect,
         crate::theme::radius::MD,
         fill,
-        Stroke::new(1.0, colors::BORDER),
+        stroke,
         egui::epaint::StrokeKind::Inside,
     );
     ui.painter().set(bg_idx, egui::Shape::Rect(shape));
@@ -1123,12 +1132,16 @@ pub fn tab_button(ui: &mut Ui, label: &str, active: bool) -> bool {
     interact.clicked()
 }
 
-/// 威胁详情卡片：红色警示样式 + 隔离/忽略按钮。
+/// 威胁详情卡片：中性面 + 红色警示图标/徽标 + 隔离/忽略按钮。
+///
+/// 旧版整卡红底红边，配上实心红按钮和大红弹窗框，整个界面全是红，反而
+/// 分不出哪一条才是真正的危险动作。现在容器保持中性底色，红色只留给
+/// 图标、风险徽标和 Quarantine 主按钮。
 pub fn threat_card(ui: &mut Ui, virus_name: &str, path: &str) -> ThreatAction {
     let mut action = ThreatAction::None;
     egui::Frame::default()
-        .fill(colors::RED_BG)
-        .stroke(Stroke::new(1.0, colors::RED_BORDER))
+        .fill(colors::BG_APP)
+        .stroke(Stroke::new(1.0, colors::BORDER))
         .corner_radius(crate::theme::radius::MD)
         .inner_margin(egui::Margin::same(14))
         .show(ui, |ui| {
@@ -1191,15 +1204,17 @@ pub fn threat_card(ui: &mut Ui, virus_name: &str, path: &str) -> ThreatAction {
                 });
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // 只有 Quarantine 是实心危险色；Re-scan / Ignore 是中性次操作，
+                    // 不再用红边，避免每行三个红色控件互相抢焦点。
                     if pill_button(ui, "Quarantine", true) {
                         action = ThreatAction::Quarantine;
                     }
                     ui.add_space(8.0);
-                    if pill_button(ui, "Re-scan", false) {
+                    if pill_button_tone(ui, "Re-scan", false, PillTone::Neutral) {
                         action = ThreatAction::Rescan;
                     }
                     ui.add_space(8.0);
-                    if pill_button(ui, "Ignore", false) {
+                    if pill_button_tone(ui, "Ignore", false, PillTone::Neutral) {
                         action = ThreatAction::Ignore;
                     }
                 });

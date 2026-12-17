@@ -368,11 +368,14 @@ pub fn minimize(painter: &Painter, rect: Rect, stroke: Stroke) {
 }
 
 /// 标题栏"最大化"按钮图标：一个空心方框。
+///
+/// 方框本身只有 ~8px 宽，套用 3px 圆角会圆到看起来像个圆圈，和最小化横线、
+/// 关闭叉号放在一起像"单选按钮"。窗口控制图标保持锐利小圆角。
 pub fn maximize(painter: &Painter, rect: Rect, stroke: Stroke) {
     let r = Rect::from_min_max(map(rect, 0.24, 0.24), map(rect, 0.76, 0.76));
     painter.rect_stroke(
         r,
-        crate::theme::radius::SM,
+        egui::CornerRadius::same(1),
         stroke,
         egui::epaint::StrokeKind::Inside,
     );
@@ -384,13 +387,13 @@ pub fn restore(painter: &Painter, rect: Rect, stroke: Stroke) {
     let front = Rect::from_min_max(map(rect, 0.2, 0.34), map(rect, 0.66, 0.8));
     painter.rect_stroke(
         back,
-        crate::theme::radius::SM,
+        egui::CornerRadius::same(1),
         stroke,
         egui::epaint::StrokeKind::Inside,
     );
     painter.rect_stroke(
         front,
-        crate::theme::radius::SM,
+        egui::CornerRadius::same(1),
         stroke,
         egui::epaint::StrokeKind::Inside,
     );

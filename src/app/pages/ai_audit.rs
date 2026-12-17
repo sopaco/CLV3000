@@ -419,7 +419,9 @@ fn report_card(ui: &mut egui::Ui, report: &clv3000_security_use::AuditReport) {
         AuditStatus::Cancelled => (colors::AMBER, "Cancelled"),
     };
     card_frame()
-        .stroke(Stroke::new(1.0, accent))
+        // 卡片本身保持中性，状态色只用于 Completed/Failed 徽标——整张绿框
+        // 会把长段报告文字夹在"警告"感很强的边框里，反而不利阅读。
+        .stroke(Stroke::new(1.0, colors::BORDER))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -644,6 +646,17 @@ fn detail_modal(ctx: &egui::Context, state: &mut AiAuditState) {
         return;
     };
     let mut close = false;
+    // 详情弹层按窗口尺寸放宽：旧版固定 380px 宽，证据/路径/建议全被挤成窄条，
+    // 阅读负担很重。现在桌面窗口下约占 2/3 宽（上限 720px），小窗自动收缩。
+    let screen = ctx.input(|i| i.viewport_rect());
+    let content_w = (screen.width() * 0.68)
+        .clamp(440.0, 720.0)
+        .min((screen.width() - 92.0).max(240.0));
+    let total_h = (screen.height() * 0.8)
+        .clamp(300.0, 620.0)
+        .min((screen.height() - 48.0).max(240.0));
+    // 扣掉内边距 44、底部间距 12 与关闭按钮行 ~36，剩余高度给内容滚动区。
+    let body_max_h = (total_h - 44.0 - 12.0 - 36.0).max(120.0);
     let modal = egui::Modal::new(egui::Id::new("ai_finding_detail"))
         .backdrop_color(egui::Color32::from_black_alpha(120))
         .frame(
@@ -654,11 +667,11 @@ fn detail_modal(ctx: &egui::Context, state: &mut AiAuditState) {
                 .inner_margin(egui::Margin::same(22)),
         )
         .show(ctx, |ui| {
-            ui.set_width(380.0);
+            ui.set_width(content_w);
             // 证据可能有多条长文本：限制高度并滚动，避免在 512px 高的最小窗口
             // 下把关闭按钮顶出窗框。
             egui::ScrollArea::vertical()
-                .max_height(340.0)
+                .max_height(body_max_h)
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         status_badge(
@@ -675,7 +688,7 @@ fn detail_modal(ctx: &egui::Context, state: &mut AiAuditState) {
                         egui::FontId::proportional(16.0),
                         colors::TEXT_PRIMARY,
                         true,
-                        360.0,
+                        content_w,
                     );
                     ui.add_space(6.0);
                     wrapped_paragraph(
@@ -687,7 +700,7 @@ fn detail_modal(ctx: &egui::Context, state: &mut AiAuditState) {
                         egui::FontId::proportional(12.0),
                         colors::TEXT_SECONDARY,
                         false,
-                        360.0,
+                        content_w,
                     );
                     ui.add_space(10.0);
                     if !finding.detail.trim().is_empty() {
@@ -697,7 +710,7 @@ fn detail_modal(ctx: &egui::Context, state: &mut AiAuditState) {
                             egui::FontId::proportional(14.0),
                             colors::TEXT_PRIMARY,
                             true,
-                            360.0,
+                            content_w,
                         );
                         ui.add_space(10.0);
                     }
@@ -711,7 +724,7 @@ fn detail_modal(ctx: &egui::Context, state: &mut AiAuditState) {
                                 egui::FontId::monospace(11.5),
                                 colors::TEXT_SECONDARY,
                                 true,
-                                360.0,
+                                content_w,
                             );
                         }
                         ui.add_space(10.0);
@@ -725,7 +738,7 @@ fn detail_modal(ctx: &egui::Context, state: &mut AiAuditState) {
                                 egui::FontId::monospace(11.5),
                                 colors::TEXT_MUTED,
                                 true,
-                                360.0,
+                                content_w,
                             );
                         }
                         ui.add_space(10.0);
@@ -738,7 +751,7 @@ fn detail_modal(ctx: &egui::Context, state: &mut AiAuditState) {
                             egui::FontId::proportional(14.0),
                             colors::TEXT_PRIMARY,
                             true,
-                            360.0,
+                            content_w,
                         );
                     }
                 });
@@ -1192,6 +1205,44 @@ mod tests {
                 rect.right()
             );
         }
+    }
+
+    /// 桌面窗口下详情弹层应利用窗口宽度：旧版固定 380px 宽，长文本被挤成
+    /// 窄条；现在内容区至少 ~440px 宽（900px 窗口下约 612px）。
+    #[test]
+    fn detail_modal_uses_wide_layout_on_desktop() {
+        let mut item = finding(Category::File, SuggestedAction::None);
+        item.title = "WIDEDETAIL".to_string() + &"x".repeat(300);
+        let mut state = AiAuditState::new(Some(report(vec![item])));
+        state.selected = Some(0);
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(900.0, 600.0))
+            .with_max_steps(12)
+            .build_ui_state(
+                |ui, state: &mut AiAuditState| {
+                    ai_audit_ui(ui, true, state);
+                },
+                state,
+            );
+        crate::theme::apply(&harness.ctx);
+        harness.run();
+
+        // 长标题会被拆成多个文本节点：取并集包围盒衡量内容区宽度。
+        let rects: Vec<egui::Rect> = harness
+            .get_all_by_label_contains("WIDEDETAIL")
+            .map(|n| n.rect())
+            .collect();
+        assert!(!rects.is_empty(), "详情弹层标题未进入无障碍树");
+        let left = rects.iter().map(|r| r.left()).fold(f32::INFINITY, f32::min);
+        let right = rects
+            .iter()
+            .map(|r| r.right())
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            right - left > 560.0,
+            "详情弹层内容宽度偏窄：{:.1}px（期望 > 560px）",
+            right - left
+        );
     }
 
     /// 最小窗口 440px 时内容区只有 ~256px：四个动作按钮必须换行而不是被裁掉。

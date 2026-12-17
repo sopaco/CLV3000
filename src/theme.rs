@@ -145,12 +145,30 @@ pub fn apply(ctx: &Context) {
 }
 
 /// 按百分比取强调色：正常蓝、偏高黄、超阈值红。
+///
+/// 阈值只在真正偏高时才变色：60% 内存属于正常占用，旧值 >60 就转黄会让用户
+/// 误以为系统异常。现在 <=75 保持中性蓝，>75 提醒，>90 告警。
 pub fn accent_for(cpu_or_mem_percent: f32) -> Color32 {
-    if cpu_or_mem_percent > 85.0 {
+    if cpu_or_mem_percent > 90.0 {
         colors::RED
-    } else if cpu_or_mem_percent > 60.0 {
+    } else if cpu_or_mem_percent > 75.0 {
         colors::AMBER
     } else {
         colors::ACCENT_BLUE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resource_meter_only_warns_when_actually_high() {
+        assert_eq!(accent_for(23.0), colors::ACCENT_BLUE);
+        assert_eq!(accent_for(60.0), colors::ACCENT_BLUE, "60% 不应显示成警告色");
+        assert_eq!(accent_for(75.0), colors::ACCENT_BLUE);
+        assert_eq!(accent_for(76.0), colors::AMBER);
+        assert_eq!(accent_for(90.0), colors::AMBER);
+        assert_eq!(accent_for(91.0), colors::RED);
     }
 }

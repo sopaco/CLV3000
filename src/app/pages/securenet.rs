@@ -64,6 +64,7 @@ fn status_card(ui: &mut egui::Ui, app: &mut App) {
         DnsStatus::Active { .. } | DnsStatus::Disabled { .. } => None,
     };
     let mut copy_command = false;
+    let mut copy_dns = false;
 
     egui::Frame::default()
         .fill(colors::BG_CARD)
@@ -109,6 +110,26 @@ fn status_card(ui: &mut egui::Ui, app: &mut App) {
                         .color(colors::TEXT_PRIMARY)
                         .small(),
                 );
+                if !snapshot.status.nameservers().is_empty() {
+                    ui.add_space(10.0);
+                    // 内联文字操作，不用 30px 高的描边按钮：同一行里小号文字 +
+                    // 大按钮会让按钮明显下沉、视觉重心偏下。文字链接与
+                    // "Current DNS" 共享同一行高，天然中线对齐。
+                    let resp = ui
+                        .add(
+                            egui::Label::new(
+                                RichText::new("Copy DNS")
+                                    .color(colors::ACCENT_BLUE)
+                                    .small(),
+                            )
+                            .sense(egui::Sense::click()),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Copy DNS servers");
+                    if resp.clicked() {
+                        copy_dns = true;
+                    }
+                }
             });
 
             if let Some(error) = &status_error {
@@ -173,6 +194,10 @@ fn status_card(ui: &mut egui::Ui, app: &mut App) {
 
     if copy_command && let Some(command) = manual {
         ui.ctx().copy_text(command);
+    }
+    if copy_dns {
+        ui.ctx().copy_text(nameservers);
+        app.toast("DNS servers copied");
     }
 }
 
@@ -501,6 +526,21 @@ mod tests {
                 node.rect().height()
             );
         }
+    }
+
+    /// Copy DNS 必须与 Current DNS 在同一水平中线上：之前用 ghost_button
+    /// （30px 高）混排小号文字行，按钮视觉重心比文字低一截。
+    #[test]
+    fn copy_dns_aligns_with_current_dns_row() {
+        let harness = page_harness();
+        let label = harness.get_by_label("Current DNS").rect();
+        let copy = harness.get_by_label("Copy DNS").rect();
+        assert!(
+            (copy.center().y - label.center().y).abs() < 1.0,
+            "Copy DNS 未与 Current DNS 对齐：copy.center={:.1} label.center={:.1}",
+            copy.center().y,
+            label.center().y
+        );
     }
 
     #[test]

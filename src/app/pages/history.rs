@@ -449,19 +449,44 @@ fn threat_snapshot(ui: &mut egui::Ui, r: &ScanRecord) {
             ui.set_min_width(ui.available_width());
             if !r.threats.is_empty() {
                 widgets::bold_label(ui, "Threats found", 13.0, colors::TEXT_PRIMARY);
-                ui.add_space(6.0);
-                for t in &r.threats {
-                    ui.label(
-                        egui::RichText::new(&t.virus_name)
-                            .color(colors::RED)
-                            .small(),
-                    );
-                    ui.label(
-                        egui::RichText::new(&t.path)
-                            .color(colors::TEXT_SECONDARY)
-                            .small(),
-                    );
-                    ui.add_space(4.0);
+                ui.add_space(8.0);
+                for (i, t) in r.threats.iter().enumerate() {
+                    if i > 0 {
+                        ui.add_space(6.0);
+                    }
+                    // 与威胁弹窗一致的"风险行"：图标 + 名称 + 路径，不再是
+                    // 两行散文字直接堆在面板里。
+                    egui::Frame::default()
+                        .fill(colors::BG_CARD)
+                        .stroke(Stroke::new(1.0, colors::BORDER))
+                        .corner_radius(crate::theme::radius::MD)
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                let (icon_resp, painter) =
+                                    ui.allocate_painter(egui::Vec2::splat(18.0), egui::Sense::hover());
+                                icons::warning_triangle(
+                                    &painter,
+                                    icon_resp.rect.shrink(1.5),
+                                    Stroke::new(1.6, colors::RED),
+                                    None,
+                                );
+                                ui.add_space(4.0);
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(&t.virus_name)
+                                            .color(colors::RED)
+                                            .small(),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(&t.path)
+                                            .color(colors::TEXT_SECONDARY)
+                                            .small(),
+                                    );
+                                });
+                            });
+                        });
                 }
             }
             if r.incomplete_count > 0 {

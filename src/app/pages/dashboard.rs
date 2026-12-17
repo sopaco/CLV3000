@@ -105,7 +105,8 @@ fn setup_strip(ui: &mut egui::Ui, app: &mut App, missing: &[&'static str]) {
     let mut review = false;
     egui::Frame::default()
         .fill(colors::BG_CARD)
-        .stroke(Stroke::new(1.0, colors::AMBER))
+        // 整框琥珀描边过于抢眼，像错误警报；改成中性描边，仅圆点保留琥珀色。
+        .stroke(Stroke::new(1.0, colors::BORDER))
         .corner_radius(crate::theme::radius::MD)
         .inner_margin(egui::Margin::symmetric(16, 4))
         .show(ui, |ui| {
@@ -127,9 +128,12 @@ fn setup_strip(ui: &mut egui::Ui, app: &mut App, missing: &[&'static str]) {
                     ui.add_space(8.0);
                     ui.add(
                         egui::Label::new(
-                            egui::RichText::new(format!("Missing: {}", missing.join(", ")))
-                                .color(colors::AMBER)
-                                .small(),
+                            egui::RichText::new(format!(
+                                "Missing: {}",
+                                missing.join(", ")
+                            ))
+                            .color(colors::TEXT_SECONDARY)
+                            .small(),
                         )
                         .truncate(),
                     );
@@ -393,13 +397,12 @@ fn hero_card(ui: &mut egui::Ui, app: &mut App) {
         }
         HeroFlavor::AtRisk => (
             colors::RED,
-            "System Status: At Risk".to_string(),
-            format!(
-                "{outstanding} threat{} still need{} your attention. Review and quarantine or \
-                 ignore them to restore protection.",
-                if outstanding == 1 { "" } else { "s" },
-                if outstanding == 1 { "s" } else { "" },
-            ),
+            if outstanding == 1 {
+                "1 threat needs review".to_string()
+            } else {
+                format!("{outstanding} threats need review")
+            },
+            "Quarantine or ignore them to restore protection.".to_string(),
         ),
         HeroFlavor::Incomplete => (
             colors::AMBER,
@@ -423,7 +426,7 @@ fn hero_card(ui: &mut egui::Ui, app: &mut App) {
             // 信息卡里已经有一份，英雄卡再写一遍就是同一件事说两次。
             (
                 colors::GREEN,
-                "System Status: Secure".to_string(),
+                "You're protected".to_string(),
                 "No threats in your last scan".to_string(),
             )
         }
@@ -1206,8 +1209,8 @@ mod tests {
                 );
             harness.run();
             for label in [
-                "System Status: Secure",
-                "System Status: At Risk",
+                "You're protected",
+                "1 threat needs review",
                 "No threats detected",
                 "Start with a full scan",
                 "Partially scanned",
@@ -1236,7 +1239,7 @@ mod tests {
         // 干净完整的全盘扫描：可以 Secure。
         let mut full_clean = crate::config::AppConfig::default();
         full_clean.last_full_scan = Some(clean_record(crate::scan::ScanKind::Full));
-        assert_eq!(hero_label(full_clean), "System Status: Secure");
+        assert_eq!(hero_label(full_clean), "You're protected");
 
         // 全盘扫描干净，但旧威胁仍未处置（新配置格式的显式集合）：仍 At Risk。
         let mut outstanding = crate::config::AppConfig::default();
@@ -1246,7 +1249,7 @@ mod tests {
             path: "/tmp/evil".to_string(),
             virus_name: "Eicar-Test-Signature".to_string(),
         }];
-        assert_eq!(hero_label(outstanding), "System Status: At Risk");
+        assert_eq!(hero_label(outstanding), "1 threat needs review");
     }
 
     /// 实时防护已经在跑时，首页不能再问一次"要授权吗"。

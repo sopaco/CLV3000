@@ -240,9 +240,9 @@ fn quarantine_row(ui: &mut egui::Ui, entry: &QuarantineEntry) -> RowAction {
             ui.horizontal(|ui| {
                 entry_text_block(ui, &entry.virus_name, &entry.original_path, text_w);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // 还原/删除里只有删除是破坏性动作：还原用蓝色描边（恢复性），
-                    // 删除才发红（不可撤销）。
-                    if widgets::pill_button(ui, "Delete", true) {
+                    // 每行常驻一颗实心红按钮太抢眼。Delete 改为红色描边文字按钮，
+                    // 悬停才加深；点击后仍有二次确认弹窗兜底。
+                    if widgets::pill_button_tone(ui, "Delete", false, PillTone::Danger) {
                         action = RowAction::Delete;
                     }
                     ui.add_space(8.0);

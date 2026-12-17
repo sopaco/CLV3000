@@ -392,46 +392,41 @@ fn scan_page(
                         Some(ScanAction::Delete) => "deleted",
                         _ => "quarantined",
                     };
-                    // 有威胁时结论不写成标题文字：入口按钮本身就是
-                    // "⚠ N threats found · View list"，上面再叠一行同样的话就是把
-                    // 同一句信息说两遍（按钮原先还排在胶囊行下面，与标题隔得老远，
-                    // 读起来像两处独立的信息）。现在按钮直接占据标题位，成为结果页
-                    // 的视觉重心。取消扫描例外——"Scan cancelled" 是结论本身，不能被
-                    // 数量盖掉，此时入口按钮仍留在胶囊行下方。
-                    let entry_in_heading = has_threats && !*cancelled;
-                    if entry_in_heading {
-                        if threats_entry_button(ui, state.threats.len()) {
-                            state.threats_modal_open = true;
-                        }
+                    // 结果页的结论与下一步分开：标题只陈述结果，主操作按钮给出
+                    // 最有价值的下一步。有威胁时主 CTA 是 "Review N threats"（打开
+                    // 弹窗处理），再次扫描降为次要 ghost 按钮；没有威胁时才把
+                    // "Run ... Again" 作为主操作。取消扫描的结论必须保留
+                    // "Scan cancelled"，威胁入口留在胶囊行下方。
+                    let has_heading_threats = has_threats && !*cancelled;
+                    let heading = if *cancelled {
+                        "Scan cancelled".to_string()
+                    } else if has_threats {
+                        format!(
+                            "{} threat{} found",
+                            state.threats.len(),
+                            if state.threats.len() == 1 { "" } else { "s" }
+                        )
+                    } else if auto_handled > 0 {
+                        // 威胁已被自动处置、列表清空：不能谎报"未发现威胁"。
+                        format!(
+                            "{} threat{} {}",
+                            auto_handled,
+                            if auto_handled == 1 { "" } else { "s" },
+                            auto_verb
+                        )
+                    } else if has_incomplete {
+                        "Partially scanned".to_string()
                     } else {
-                        let heading = if *cancelled {
-                            "Scan cancelled".to_string()
-                        } else if auto_handled > 0 {
-                            // 威胁已被自动处置、列表清空：不能谎报"未发现威胁"。
-                            format!(
-                                "{} threat{} {}",
-                                auto_handled,
-                                if auto_handled == 1 { "" } else { "s" },
-                                auto_verb
-                            )
-                        } else if has_incomplete {
-                            "Partially scanned".to_string()
-                        } else {
-                            "No threats found".to_string()
-                        };
-                        // 自绘标题默认不进 accesskit 树。结果标题是这一页唯一的结论，
-                        // 补一个 Label 语义让屏幕阅读器/UI 测试能读到；只在局部加，
-                        // 全局给 `bold_label` 加会与同名标准控件（如开关名）撞车。
-                        let heading_resp =
-                            widgets::bold_label(ui, &heading, 20.0, colors::TEXT_PRIMARY);
-                        heading_resp.widget_info(|| {
-                            egui::WidgetInfo::labeled(
-                                egui::WidgetType::Label,
-                                true,
-                                heading.clone(),
-                            )
-                        });
-                    }
+                        "No threats found".to_string()
+                    };
+                    // 自绘标题默认不进 accesskit 树。结果标题是这一页唯一的结论，
+                    // 补一个 Label 语义让屏幕阅读器/UI 测试能读到；只在局部加，
+                    // 全局给 `bold_label` 加会与同名标准控件（如开关名）撞车。
+                    let heading_resp =
+                        widgets::bold_label(ui, &heading, 20.0, colors::TEXT_PRIMARY);
+                    heading_resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::Label, true, heading.clone())
+                    });
                     ui.add_space(10.0);
                     // 结果摘要用胶囊行（原来是一行小字，扫了多少文件/花了多久读不出
                     // 层级）。
@@ -439,9 +434,9 @@ fn scan_page(
                         (scanned.to_string(), "files scanned"),
                         (format_duration(*elapsed), "duration"),
                     ];
-                    // 数量已经写在标题位的入口按钮上时，再来一颗 "2 threats" 就是
-                    // 同一句话第二遍；无威胁（0 threats）时保留这颗读数。
-                    if !entry_in_heading {
+                    // 数量已经写在标题里时不再重复 "N threats" 胶囊；无威胁
+                    // （0 threats）或取消时保留读数。
+                    if !has_heading_threats {
                         pills.push((state.threats.len().to_string(), "threats"));
                     }
                     if auto_handled > 0 {
@@ -517,28 +512,50 @@ fn scan_page(
                             );
                         });
                     }
-                    if entry_in_heading {
-                        // 入口按钮已上移到标题位（见上方 Done 分支），这里只留
-                        // 主操作按钮前的呼吸位。
+                    if has_heading_threats {
+                        // 有威胁时最有价值的下一步是处理它们，而不是马上再扫一遍：
+                        // Review 作为唯一实底主按钮，再次扫描降为 ghost。
                         ui.add_space(12.0);
-                    } else if has_threats {
-                        // 取消失败仍有威胁：标题让给了 "Scan cancelled"，入口按钮
-                        // 留在这里。
-                        ui.add_space(10.0);
-                        if threats_entry_button(ui, state.threats.len()) {
+                        let review_label = format!(
+                            "Review {} threat{}",
+                            state.threats.len(),
+                            if state.threats.len() == 1 { "" } else { "s" }
+                        );
+                        if widgets::primary_button(ui, &review_label, |p, r, s| {
+                            icons::warning_triangle(p, r, s, None)
+                        }) {
                             state.threats_modal_open = true;
                         }
-                        ui.add_space(10.0);
+                        ui.add_space(8.0);
+                        if widgets::ghost_button(ui, &format!("Run {title} Again"), false) {
+                            if other_running {
+                                toasts.push(Toast::new(
+                                    "Finish the current scan before starting another",
+                                ));
+                            } else {
+                                state.start(config);
+                            }
+                        }
                     } else {
-                        ui.add_space(12.0);
-                    }
-                    if widgets::primary_button(ui, &format!("Run {title} Again"), icon) {
-                        if other_running {
-                            toasts.push(Toast::new(
-                                "Finish the current scan before starting another",
-                            ));
+                        if has_threats {
+                            // 取消失败仍有威胁：标题让给了 "Scan cancelled"，入口按钮
+                            // 留在这里。
+                            ui.add_space(10.0);
+                            if threats_entry_button(ui, state.threats.len()) {
+                                state.threats_modal_open = true;
+                            }
+                            ui.add_space(10.0);
                         } else {
-                            state.start(config);
+                            ui.add_space(12.0);
+                        }
+                        if widgets::primary_button(ui, &format!("Run {title} Again"), icon) {
+                            if other_running {
+                                toasts.push(Toast::new(
+                                    "Finish the current scan before starting another",
+                                ));
+                            } else {
+                                state.start(config);
+                            }
                         }
                     }
                 }
@@ -719,6 +736,7 @@ fn threats_modal(
     let mut close_requested = false;
     let mut ignore_target: Option<usize> = None;
     let mut quarantine_target: Option<usize> = None;
+    let mut quarantine_all = false;
     let mut rescan_all = false;
     let mut rescan_target: Option<usize> = None;
 
@@ -742,14 +760,15 @@ fn threats_modal(
         .frame(
             egui::Frame::default()
                 .fill(colors::BG_CARD)
-                .stroke(Stroke::new(1.0, colors::RED_BORDER))
+                .stroke(Stroke::new(1.0, colors::BORDER))
                 .corner_radius(crate::theme::radius::LG),
         )
         .show(ctx, |ui| {
-            // ── 头部：红调底纹 + 警示图标 + 标题/副标题 + 右侧关闭按钮。
-            //    上圆角比外框 LG 小 1px（留给外框描边），下圆角为 0。
+            // ── 头部：中性表面 + 红色警示图标 + 标题/副标题 + 右侧关闭按钮。
+            //    整窗红底+红框会让界面像"警报故障"，红色只保留在图标/徽标/
+            //    危险按钮上，层级反而更清楚。
             egui::Frame::default()
-                .fill(colors::RED_BG)
+                .fill(colors::BG_CARD)
                 .corner_radius(crate::theme::radius::HEADER)
                 .inner_margin(egui::Margin::symmetric(20, 14))
                 .show(ui, |ui| {
@@ -764,7 +783,7 @@ fn threats_modal(
                         icons::warning_triangle(
                             &painter,
                             icon_resp.rect.shrink(ICON_BG * 0.25),
-                            Stroke::new(2.0, colors::RED_BG),
+                            Stroke::new(2.0, Color32::WHITE),
                             None,
                         );
                         ui.add_space(12.0);
@@ -798,7 +817,7 @@ fn threats_modal(
                                 painter.rect_filled(
                                     resp.rect,
                                     crate::theme::radius::SM,
-                                    colors::RED_BORDER,
+                                    colors::BG_APP,
                                 );
                             }
                             icons::close(
@@ -812,6 +831,8 @@ fn threats_modal(
                         });
                     });
                 });
+            // 头部与列表之间用一条细线分隔，替代原来的整块红底。
+            widgets::row_divider(ui);
 
             // ── 列表 + 底部关闭按钮。ScrollArea 必须预留出底部按钮的高度，
             //    否则会占满剩余空间把按钮顶出弹窗外（按钮实际高度是文字高
@@ -841,17 +862,28 @@ fn threats_modal(
                             }
                         });
                     ui.add_space(12.0);
-                    ui.horizontal_centered(|ui| {
+                    ui.horizontal(|ui| {
                         if widgets::ghost_button(ui, "Re-scan all", false) {
                             rescan_all = true;
                         }
-                        ui.add_space(12.0);
-                        // 用应用自己的 ghost_button，而不是 egui 标准 Button：
-                        // 标准 Button 的圆角是 egui 默认的 2~3px，跟全应用
-                        // 12px 圆角的按钮放在一起像个"外来件"（2026-10 视觉走查）。
-                        if widgets::ghost_button(ui, "Close", true) {
+                        ui.add_space(8.0);
+                        if widgets::ghost_button(ui, "Close", false) {
                             close_requested = true;
                         }
+                        // 批量处理：主操作钉在右缘，一次处理全部威胁，不必逐条点击。
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let label = format!(
+                                "Quarantine all ({count})"
+                            );
+                            if widgets::pill_button_tone(
+                                ui,
+                                &label,
+                                true,
+                                widgets::PillTone::Danger,
+                            ) {
+                                quarantine_all = true;
+                            }
+                        });
                     });
                 });
         });
@@ -879,6 +911,34 @@ fn threats_modal(
             Err(e) => {
                 toasts.push(Toast::new(e));
             }
+        }
+    }
+    if quarantine_all {
+        let pending = std::mem::take(&mut state.threats);
+        let mut moved = 0usize;
+        let mut failed = Vec::new();
+        for t in pending {
+            match crate::quarantine::quarantine_file(&t.path, &t.virus_name) {
+                Ok(entry) => {
+                    config.add_quarantined(entry);
+                    state.verification_queue.push(t.path);
+                    moved += 1;
+                }
+                Err(e) => {
+                    toasts.push(Toast::new(e));
+                    failed.push(t);
+                }
+            }
+        }
+        state.threats = failed;
+        if moved > 0 {
+            toasts.push(Toast::new(format!(
+                "{moved} file{} moved to quarantine — verifying…",
+                if moved == 1 { "" } else { "s" }
+            )));
+        }
+        if state.threats.is_empty() {
+            state.threats_modal_open = false;
         }
     }
     if rescan_all {
@@ -1396,13 +1456,15 @@ mod tests {
         );
     }
 
-    /// 回归测试：结果页有威胁时，"N threats found" 全页只说一次。
+    /// 回归测试：结果页有威胁时，标题只陈述结果，主 CTA 是 Review threats。
     ///
-    /// 原先标题行（20px 自绘标题）与胶囊行下方的入口按钮各写一遍
-    /// "2 threats found"，按钮还排在胶囊下面，两处读起来像独立信息。现在入口
-    /// 按钮占据标题位（结果环正下方），标题文字与 "2 threats" 胶囊一并去掉。
+    /// 旧版把入口按钮塞在标题位、主按钮却是 "Run ... Again"——用户看到威胁后
+    /// 最自然的下一步被降成了次操作。现在：
+    /// - 标题明确写 "2 threats found"，且不再重复 "N threats" 胶囊；
+    /// - 实底主按钮是 "Review 2 threats"（打开弹窗处理）；
+    /// - 再次扫描降为 ghost 次按钮。
     #[test]
-    fn quick_done_shows_threats_entry_in_heading_slot() {
+    fn quick_done_offers_review_as_primary_action() {
         let mut harness = Harness::builder()
             .with_size(egui::Vec2::new(900.0, 700.0))
             .with_max_steps(10)
@@ -1431,29 +1493,31 @@ mod tests {
         crate::theme::apply(&harness.ctx);
         harness.run();
 
-        // 同一句话只由入口按钮说一次：按钮自绘（galley 直画），页面里不再有
-        // 独立的 "2 threats found" 纯文本节点。
-        assert!(
-            harness.query_by_label("2 threats found").is_none(),
-            "入口按钮已占据标题位，不应再有同名的纯文本标题"
-        );
-        // "N threats" 胶囊与按钮重复，已去掉。
+        // 标题明确给出结论；"N threats" 胶囊不再重复。
+        let heading = harness.get_by_label("2 threats found");
         assert!(
             harness.query_by_label("threats").is_none(),
-            "入口按钮已在标题位，不应再有 \"N threats\" 胶囊"
+            "标题已写威胁数，不应再有 \"N threats\" 胶囊"
         );
 
-        // 按钮仍可点，且在胶囊行上方（标题位）——不是原来胶囊下方那个位置。
-        let entry = harness.get_by_label("2 threats found · View list");
+        // 主 CTA 是 Review，再次扫描是次按钮并排在它下面。
+        let review = harness.get_by_label("Review 2 threats");
+        let rerun = harness.get_by_label("Run Quick Scan Again");
         let pills = harness.get_by_label("files scanned");
         assert!(
-            entry.rect().center().y < pills.rect().min.y,
-            "入口按钮应在结果胶囊行上方，实际 y={} / 胶囊顶 y={}",
-            entry.rect().center().y,
-            pills.rect().min.y
+            heading.rect().center().y < pills.rect().min.y,
+            "结论标题应在摘要胶囊上方"
+        );
+        assert!(
+            review.rect().min.y > pills.rect().max.y,
+            "Review 按钮应在摘要胶囊下方"
+        );
+        assert!(
+            review.rect().bottom() <= rerun.rect().top() + 0.5,
+            "Review 主按钮应排在再次扫描之上，不重叠"
         );
 
-        entry.click();
+        review.click();
         harness.run();
         assert!(
             harness
@@ -1463,7 +1527,26 @@ mod tests {
                 .core
                 .quick
                 .threats_modal_open,
-            "点击入口按钮应打开威胁列表弹窗"
+            "点击 Review 应打开威胁列表弹窗"
+        );
+    }
+
+    /// 威胁弹窗必须提供批量隔离入口（处理多条威胁不必逐条点击），且按钮
+    /// 不超出弹窗右边界。这里只断言存在与几何，不点击（会动文件系统）。
+    #[test]
+    fn threats_modal_offers_batch_quarantine() {
+        let harness = modal_harness(threats_state());
+        let batch = harness.get_by_label("Quarantine all (2)").rect();
+        let window = harness.get_by_label("Threats Found").rect();
+        assert!(
+            batch.right() <= window.right() + 0.5,
+            "批量隔离按钮超出弹窗右边界：button.right={:.1} window.right={:.1}",
+            batch.right(),
+            window.right()
+        );
+        assert!(
+            batch.bottom() <= window.bottom() + 0.5,
+            "批量隔离按钮超出弹窗底边界"
         );
     }
 

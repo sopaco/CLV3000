@@ -654,6 +654,7 @@ fn db_card(ui: &mut egui::Ui, app: &mut App) {
         )
     };
     let mut clicked_install = false;
+    let mut clicked_update = false;
 
     egui::Frame::default()
         .fill(colors::BG_CARD)
@@ -740,11 +741,15 @@ fn db_card(ui: &mut egui::Ui, app: &mut App) {
                                 ui.add_space(4.0);
                                 ui.label(
                                     egui::RichText::new(format!(
-                                        "Definitions are {days} days old — update now."
+                                        "Definitions are {days} days old."
                                     ))
                                     .color(colors::AMBER)
                                     .small(),
                                 );
+                                ui.add_space(4.0);
+                                if widgets::ghost_button(ui, "Update now", false) {
+                                    clicked_update = true;
+                                }
                             }
                         }
                         None => {
@@ -817,7 +822,6 @@ fn db_card(ui: &mut egui::Ui, app: &mut App) {
                     };
                     let show_primary = !freshclam_missing || apt_available;
                     let mut primary_clicked = false;
-                    let mut clicked_update = false;
                     let mut clicked_open = false;
                     if ui.available_width() >= 380.0 {
                         ui.horizontal(|ui| {
