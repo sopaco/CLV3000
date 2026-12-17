@@ -666,21 +666,38 @@ fn detail_modal(ctx: &egui::Context, state: &mut AiAuditState) {
                             severity_color(finding.severity),
                             finding.severity.label(),
                         );
-                        ui.add_space(8.0);
-                        widgets::bold_label(ui, &finding.title, 16.0, colors::TEXT_PRIMARY);
                     });
+                    ui.add_space(4.0);
+                    // 标题单独成行并允许在任意字符处折行，避免长标题把弹窗撑宽。
+                    wrapped_paragraph(
+                        ui,
+                        &finding.title,
+                        egui::FontId::proportional(16.0),
+                        colors::TEXT_PRIMARY,
+                        true,
+                        360.0,
+                    );
                     ui.add_space(6.0);
-                    muted(
+                    wrapped_paragraph(
                         ui,
                         &format!(
                             "{} · confidence follows the evidence below",
                             finding.category.label()
                         ),
+                        egui::FontId::proportional(12.0),
+                        colors::TEXT_SECONDARY,
+                        false,
+                        360.0,
                     );
                     ui.add_space(10.0);
                     if !finding.detail.trim().is_empty() {
-                        ui.label(
-                            egui::RichText::new(finding.detail.trim()).color(colors::TEXT_PRIMARY),
+                        wrapped_paragraph(
+                            ui,
+                            finding.detail.trim(),
+                            egui::FontId::proportional(14.0),
+                            colors::TEXT_PRIMARY,
+                            true,
+                            360.0,
                         );
                         ui.add_space(10.0);
                     }
@@ -688,11 +705,13 @@ fn detail_modal(ctx: &egui::Context, state: &mut AiAuditState) {
                         widgets::bold_label(ui, "Evidence", 13.0, colors::TEXT_SECONDARY);
                         ui.add_space(4.0);
                         for item in &finding.evidence {
-                            ui.label(
-                                egui::RichText::new(format!("• {item}"))
-                                    .monospace()
-                                    .color(colors::TEXT_SECONDARY)
-                                    .small(),
+                            wrapped_paragraph(
+                                ui,
+                                &format!("• {item}"),
+                                egui::FontId::monospace(11.5),
+                                colors::TEXT_SECONDARY,
+                                true,
+                                360.0,
                             );
                         }
                         ui.add_space(10.0);
@@ -700,20 +719,26 @@ fn detail_modal(ctx: &egui::Context, state: &mut AiAuditState) {
                     if !finding.paths.is_empty() {
                         widgets::bold_label(ui, "Related paths", 13.0, colors::TEXT_SECONDARY);
                         for path in &finding.paths {
-                            ui.label(
-                                egui::RichText::new(path)
-                                    .monospace()
-                                    .color(colors::TEXT_MUTED)
-                                    .small(),
+                            wrapped_paragraph(
+                                ui,
+                                path,
+                                egui::FontId::monospace(11.5),
+                                colors::TEXT_MUTED,
+                                true,
+                                360.0,
                             );
                         }
                         ui.add_space(10.0);
                     }
                     if !finding.recommendation.trim().is_empty() {
                         widgets::bold_label(ui, "Recommendation", 13.0, colors::TEXT_SECONDARY);
-                        ui.label(
-                            egui::RichText::new(finding.recommendation.trim())
-                                .color(colors::TEXT_PRIMARY),
+                        wrapped_paragraph(
+                            ui,
+                            finding.recommendation.trim(),
+                            egui::FontId::proportional(14.0),
+                            colors::TEXT_PRIMARY,
+                            true,
+                            360.0,
                         );
                     }
                 });
@@ -1127,6 +1152,46 @@ mod tests {
             "长标题右边缘 {} 超出 {width}px 页面（标题被裁切或撑破卡片）",
             rect.right()
         );
+    }
+
+    /// 详情弹窗里的长标题同样必须换行留在窗口内，不能把弹窗撑出屏幕。
+    #[test]
+    fn long_detail_modal_title_stays_inside_the_window() {
+        let mut item = finding(Category::File, SuggestedAction::None);
+        item.title = "MODALLONGTITLE".repeat(30);
+        item.evidence = vec!["EVIDENCE".repeat(60)];
+        item.paths = vec!["/tmp/".to_string() + &"very-long-path/".repeat(20)];
+        let mut state = AiAuditState::new(Some(report(vec![item])));
+        state.selected = Some(0);
+        let width = 440.0;
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(width, 512.0))
+            .with_max_steps(12)
+            .build_ui_state(
+                |ui, state: &mut AiAuditState| {
+                    ai_audit_ui(ui, true, state);
+                },
+                state,
+            );
+        crate::theme::apply(&harness.ctx);
+        harness.run();
+
+        for title in harness.get_all_by_label_contains("MODALLONGTITLE") {
+            let rect = title.rect();
+            assert!(
+                rect.right() <= width + 1.0,
+                "详情弹窗标题右边缘 {} 超出窗口 {width}px",
+                rect.right()
+            );
+        }
+        for evidence in harness.get_all_by_label_contains("EVIDENCE") {
+            let rect = evidence.rect();
+            assert!(
+                rect.right() <= width + 1.0,
+                "详情弹窗证据右边缘 {} 超出窗口 {width}px",
+                rect.right()
+            );
+        }
     }
 
     /// 最小窗口 440px 时内容区只有 ~256px：四个动作按钮必须换行而不是被裁掉。
